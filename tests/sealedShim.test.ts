@@ -49,23 +49,31 @@ test("sealedEnabled defaults ON, and only an explicit 0/false opts out", () => {
 test("buildForward strips the provider prefix from the body model", () => {
   const plan = buildForward(
     "tinfoil",
-    JSON.stringify({ model: "tinfoil/glm-5-2", messages: [{ role: "user", content: "hi" }], stream: true }),
+    JSON.stringify({ model: "tinfoil/glm-5-3", messages: [{ role: "user", content: "hi" }], stream: true }),
     "Bearer abc.def",
   );
   const body = JSON.parse(plan.body);
   // The enclave wants the bare id; the body is encrypted so the relay can't strip it.
-  assert.equal(body.model, "glm-5-2");
+  assert.equal(body.model, "glm-5-3");
   assert.deepEqual(body.messages, [{ role: "user", content: "hi" }]);
   assert.equal(body.stream, true);
 });
 
 test("buildForward keeps the FULL prefixed id on the cleartext billing header", () => {
-  const plan = buildForward("tinfoil", JSON.stringify({ model: "tinfoil/glm-5-2", messages: [] }), undefined);
+  const plan = buildForward("tinfoil", JSON.stringify({ model: "tinfoil/glm-5-3", messages: [] }), undefined);
   // The relay prices billing off X-Sealed-Model (it never reads the sealed body),
   // and its pricing table is keyed by the prefixed id.
-  assert.equal(plan.headers["X-Sealed-Model"], "tinfoil/glm-5-2");
-  assert.equal(plan.sealedModel, "tinfoil/glm-5-2");
+  assert.equal(plan.headers["X-Sealed-Model"], "tinfoil/glm-5-3");
+  assert.equal(plan.sealedModel, "tinfoil/glm-5-3");
   assert.equal(plan.headers["Content-Type"], "application/json; charset=utf-8");
+});
+
+test("buildForward swaps a retired id before sealing, in the body and on the billing header", () => {
+  for (const [retired, current] of [["tinfoil/kimi-k2-6", "tinfoil/kimi-k3"], ["tinfoil/glm-5-2", "tinfoil/glm-5-3"]]) {
+    const plan = buildForward("tinfoil", JSON.stringify({ model: retired, messages: [] }), undefined);
+    assert.equal(plan.headers["X-Sealed-Model"], current);
+    assert.equal(JSON.parse(plan.body).model, current.replace("tinfoil/", ""));
+  }
 });
 
 test("buildForward sends a charset on Content-Type (the enclave rejects a bare application/json)", () => {

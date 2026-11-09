@@ -139,7 +139,18 @@ export interface ForwardPlan {
   sealedModel: string;
 }
 
+// Ids Tinfoil has retired, and what replaced them. Keep in step with
+// RETIRED_MODEL_ALIASES in the server's inferenceService: that table heals the
+// cleartext routes, but the relay can't read a sealed body, so the swap has to happen
+// here, before sealing. Pi resolves a saved default itself, so without this a user
+// whose default names one of these gets a 404 on every turn.
+const RETIRED_SEALED_MODELS = new Map([
+  ["tinfoil/kimi-k2-6", "tinfoil/kimi-k3"],
+  ["tinfoil/glm-5-2", "tinfoil/glm-5-3"],
+]);
+
 // Turn Pi's plain OpenAI request into what we seal to the relay:
+//   - swap a retired model id for its replacement,
 //   - strip the `${provider}/` prefix from the body model (the enclave wants the
 //     bare id; the body is encrypted so the relay can't strip it — we must),
 //   - keep the full prefixed id on the cleartext X-Sealed-Model header (the relay
@@ -156,6 +167,7 @@ export function buildForward(
   try {
     const parsed = JSON.parse(rawBody);
     if (parsed && typeof parsed.model === "string") {
+      parsed.model = RETIRED_SEALED_MODELS.get(parsed.model) ?? parsed.model;
       sealedModel = parsed.model;
       const prefix = `${provider}/`;
       if (parsed.model.startsWith(prefix)) parsed.model = parsed.model.slice(prefix.length);
