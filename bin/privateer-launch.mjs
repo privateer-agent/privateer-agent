@@ -903,7 +903,7 @@ else {
         savedDefault = `${s.defaultProvider}/${s.defaultModel}`;
       }
     } catch { /* absent/unreadable → no saved pick */ }
-    return modelArgs({ launchArgs, envModel: process.env.PRIVATEER_MODEL, savedDefault, signedIn, computed: MODEL });
+    return modelArgs({ launchArgs, envModel: process.env.PRIVATEER_MODEL, savedDefault, signedIn, computed: MODEL, tinfoilKey: haveTinfoilKey() });
   };
 
   // Dev convenience: load provider keys from the repo's .env if present.

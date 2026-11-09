@@ -9,7 +9,8 @@
 //   2. PRIVATEER_MODEL → the computed model
 //   3. a saved pick in settings.json → usually add nothing and let Pi resolve it, which
 //      falls back sanely when a BYO model has vanished from the registry. EXCEPT a
-//      `privateer/*` pick on a signed-in machine, which is passed explicitly (below).
+//      `privateer/*` pick on a signed-in machine, which is passed explicitly (below),
+//      and an own-key Tinfoil pick Tinfoil has delisted (DELISTED_TINFOIL).
 //   4. nothing saved → the computed model
 //
 // Why the exception. Pi resolves a saved default only when that provider HAS AUTH at
@@ -29,14 +30,28 @@
 // that is when arming will succeed; signed out, the saved pick couldn't run anyway and
 // Pi's own resolution is no worse.
 
+// Own-key Tinfoil picks Tinfoil no longer serves, and the closest model it does. These
+// ids left the provider's list, so left to Pi a saved one takes the same silent fall
+// described above: someone who chose an enclave lands on whichever provider has a key.
+// Passing the replacement keeps them on Tinfoil, and the status bar names it.
+// Kimi and GLM match the server's RETIRED_MODEL_ALIASES. DeepSeek has no alias there
+// because V4 Pro has no direct successor; V4.1 Flash is the DeepSeek Tinfoil still runs.
+export const DELISTED_TINFOIL = new Map([
+  ["tinfoil/kimi-k2-6", "tinfoil/kimi-k3"],
+  ["tinfoil/glm-5-2", "tinfoil/glm-5-3"],
+  ["tinfoil/deepseek-v4-pro", "tinfoil/deepseek-v4-1-flash"],
+]);
+
 /**
- * @param {{ launchArgs: string[], envModel?: string, savedDefault?: string | null, signedIn: boolean, computed: string }} o
+ * @param {{ launchArgs: string[], envModel?: string, savedDefault?: string | null, signedIn: boolean, computed: string, tinfoilKey?: boolean }} o
  * @returns {string[]} args to prepend: [] or ["--model", spec]
  */
-export function modelArgs({ launchArgs, envModel, savedDefault, signedIn, computed }) {
+export function modelArgs({ launchArgs, envModel, savedDefault, signedIn, computed, tinfoilKey }) {
   if (launchArgs.includes("--model")) return [];
   if (envModel) return ["--model", computed];
   if (savedDefault) {
+    const replacement = tinfoilKey ? DELISTED_TINFOIL.get(savedDefault) : undefined;
+    if (replacement) return ["--model", replacement];
     return signedIn && savedDefault.startsWith("privateer/") ? ["--model", savedDefault] : [];
   }
   return ["--model", computed];

@@ -6,6 +6,7 @@ process.env.PRIVATEER_SERVER_URL = "https://stub.privateer.test";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { rmSync } from "node:fs";
+import { DELISTED_TINFOIL } from "../bin/model-args.mjs";
 import privateerPrivacy from "../extensions/privateer-privacy.ts";
 import { ACCOUNT_DEFAULT_MODEL_ID, TINFOIL_DEFAULT_SPEC } from "../src/providers/defaultModel.ts";
 
@@ -82,4 +83,15 @@ test("the privacy extension widens the tinfoil catalog past pi-privacy's seed", 
     "the launcher default must resolve",
   );
   assert.ok(ids.length > 1, "more than pi-privacy's single seed model");
+});
+
+// A saved pick that moves to a replacement has to land on something the provider lists.
+test("the own-key list offers every replacement and no delisted id", () => {
+  const { pi, last } = fakePi();
+  privateerPrivacy(pi);
+  const specs = (last("tinfoil")?.models ?? []).map((m) => `tinfoil/${m.id}`);
+  for (const [dead, live] of DELISTED_TINFOIL) {
+    assert.ok(!specs.includes(dead), `${dead} is delisted`);
+    assert.ok(specs.includes(live), `${live} must resolve`);
+  }
 });

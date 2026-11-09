@@ -6,4 +6,7 @@ export function modelArgs(o: {
   savedDefault?: string | null;
   signedIn: boolean;
   computed: string;
+  tinfoilKey?: boolean;
 }): string[];
+
+export const DELISTED_TINFOIL: ReadonlyMap<string, string>;
