@@ -52,13 +52,13 @@ let installed: (typeof globalThis.fetch) | null = null;
 let enabled = true;
 
 /** Body shapes we can compress AND cheaply resend uncompressed if the valve trips. */
-function compressible(body: unknown): body is string | ArrayBuffer | ArrayBufferView {
+export function compressible(body: unknown): body is string | ArrayBuffer | ArrayBufferView {
   return (
     typeof body === "string" || body instanceof ArrayBuffer || ArrayBuffer.isView(body)
   );
 }
 
-function toBuffer(body: string | ArrayBuffer | ArrayBufferView): Buffer {
+export function toBuffer(body: string | ArrayBuffer | ArrayBufferView): Buffer {
   if (typeof body === "string") return Buffer.from(body, "utf8");
   if (body instanceof ArrayBuffer) return Buffer.from(body);
   return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
@@ -71,7 +71,7 @@ function toBuffer(body: string | ArrayBuffer | ArrayBufferView): Buffer {
  * it is read per request inside a try — a bad value means "not ours", never a crash on
  * somebody else's fetch.
  */
-function targetsInference(url: string): boolean {
+export function targetsInference(url: string): boolean {
   try {
     const base = new URL(serverBaseUrl());
     const u = new URL(url, base);
@@ -83,7 +83,7 @@ function targetsInference(url: string): boolean {
   }
 }
 
-function urlOf(input: Parameters<typeof fetch>[0]): string {
+export function urlOf(input: Parameters<typeof fetch>[0]): string {
   if (typeof input === "string") return input;
   if (input instanceof URL) return input.href;
   return (input as Request).url;

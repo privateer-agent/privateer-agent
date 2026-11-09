@@ -27,6 +27,7 @@ import { join } from "node:path";
 import { globalDir } from "../config/paths.ts";
 import { canOpenBrowser, openInBrowser } from "../util/openBrowser.ts";
 import { installGzipRequestBodies } from "../util/gzipRequestBody.ts";
+import { installSealedReroute } from "./sealedReroute.ts";
 import { describeAccountBalanceError, isConnectionFailureText } from "../engine/errors.ts";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { interpretReport, teePosture, tierFromTeePosture, type PrivacyTier } from "pi-privacy";
@@ -915,6 +916,8 @@ export function makeAccountProvider(opts: { armOnStart?: boolean } = {}) {
     // path or a shell command, which is most of a coding agent's traffic — see
     // util/gzipRequestBody.ts. Idempotent, and inert for every other fetch.
     installGzipRequestBodies();
+    // Second, so it runs first and hands the shim a plain body. See providers/sealedReroute.ts.
+    installSealedReroute();
     // Seed with the last live catalog when we have one (see seedCatalogIds): this is the
     // list Pi resolves a saved default / a restored session model against at launch,
     // before the live re-registration can reach the registry.
