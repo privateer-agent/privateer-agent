@@ -164,6 +164,9 @@ export interface RemoteBridgeConfig {
   onSkillCreate?: (skill: { name: string; description: string; instructions: string }, sig?: string, ts?: number) => void;
   onSkillDelete?: (name: string, sig?: string, ts?: number) => void;
   onSkillSetEnabled?: (name: string, enabled: boolean, sig?: string, ts?: number) => void;
+  // The app asked the desktop APP to check/download/install an update of itself.
+  // Already signature-verified by RelayClient (strict). Only a desktop tab sets it.
+  onAppUpdate?: (action: "check" | "download" | "install") => void;
   // The app is autocompleting an `@file` mention in its composer — the owner should
   // list the cwd files matching `query` and reply via sendFileMatches(id, …).
   onFilesSearch?: (id: string, query: string) => void;
@@ -285,6 +288,12 @@ export class RemoteBridge {
     onSkillCreate: (skill, sig, ts) => this.cfg.onSkillCreate?.(skill, sig, ts),
     onSkillDelete: (name, sig, ts) => this.cfg.onSkillDelete?.(name, sig, ts),
     onSkillSetEnabled: (name, enabled, sig, ts) => this.cfg.onSkillSetEnabled?.(name, enabled, sig, ts),
+    // A desktop tab wires this to its shell; a CLI terminal has no app to update,
+    // and says so rather than letting the button look like it did something.
+    onAppUpdate: (action) => {
+      if (this.cfg.onAppUpdate) this.cfg.onAppUpdate(action);
+      else this.relay?.sendNotice("This terminal isn't running in the Privateer desktop app, so there's no app here to update.");
+    },
     // Routines are owned by the harbor, not an interactive session, so its own relay
     // (not this bridge) handles routines_*. These no-ops just satisfy Required — an
     // interactive terminal never surfaces the routines manager in the app.

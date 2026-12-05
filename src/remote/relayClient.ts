@@ -131,6 +131,12 @@ export interface RelayCallbacks {
   // Dangerous/destructive actions still relay — they sit above bypass locally too.
   // `on: true` reaches here only once handle() has verified the account's signature.
   onNoQuarter?: (on: boolean) => void;
+  // The app asked the DESKTOP APP this terminal runs in to check for, download, or
+  // install an update of itself. Only a desktop tab wires this; a CLI terminal or
+  // a harbor leaves it unset and the frame is ignored. Reaches here only once
+  // handle() has verified the account's signature (strict: each one is fresh), so a
+  // relay can neither forge nor replay a restart.
+  onAppUpdate?: (action: AppUpdateAction) => void;
   // The app toggled the privacy filter. `off` true = pi-privacy is disabled for this
   // session, exactly as `/privacy off` does it: no outbound PII scan or prompt, no
   // tool-result credential redaction, no exfiltration or downgrade guard. The app is
@@ -334,6 +340,40 @@ const MAX_INFLIGHT_ATTACH = 8; // simultaneous transfers
 const FILE_CHUNK_CHARS = 180_000;
 // Coalesce streaming deltas so we don't emit one WS frame per token.
 const TEXT_FLUSH_MS = 60;
+
+
+/** What the app may ask a desktop tab's app to do about an update of itself. */
+export type AppUpdateAction = "check" | "download" | "install";
+
+const APP_PHASES = new Set(["idle", "available", "downloading", "ready", "error"]);
+const APP_MODES = new Set(["off", "notify", "download", "install"]);
+const APP_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+
+/**
+ * The desktop app's info block for a context frame, or null. Every field is
+ * re-validated: the desktop is trusted, but this is the last stop before a
+ * third-party wire, and a malformed value is dropped rather than relayed.
+ */
+export function appInfoFrame(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== "object") return null;
+  const a = raw as Record<string, any>;
+  const ver = (v: unknown) => (typeof v === "string" && v.length <= 40 && APP_VERSION.test(v) ? v : null);
+  const version = ver(a.version);
+  if (!version) return null;
+  const out: Record<string, unknown> = { version };
+  if (typeof a.platform === "string" && /^[a-z0-9-]{1,20}$/.test(a.platform)) out.platform = a.platform;
+  const u = a.update;
+  if (u && typeof u === "object") {
+    out.update = {
+      supported: u.supported === true,
+      phase: APP_PHASES.has(u.phase) ? u.phase : "idle",
+      available: ver(u.available),
+      installFailed: u.installFailed === true,
+      autoMode: APP_MODES.has(u.autoMode) ? u.autoMode : null,
+    };
+  }
+  return out;
+}
 
 function clip(s: string, max: number): string {
   if (s.length <= max) return s;
@@ -741,6 +781,8 @@ export class RelayClient {
       // chart_result (the app's answer to a chart op). Left `unknown` on purpose —
       // it has four shapes and parseChartResult is what decides which one arrived.
       result?: unknown;
+      // app_update: "check" | "download" | "install" (validated in the case).
+      action?: unknown;
     };
     try {
       frame = JSON.parse(data.toString());
@@ -821,6 +863,22 @@ export class RelayClient {
           break;
         }
         this.cb.onNoQuarter?.(true);
+        break;
+      }
+      case "app_update": {
+        // A terminal whose owner wired no handler (a harbor's own relay) ignores it
+        // before any verification work: there is nothing for a forgery to reach.
+        if (!this.cb.onAppUpdate) break;
+        const action = frame.action;
+        if (action !== "check" && action !== "download" && action !== "install") break;
+        // Strict: an install RESTARTS the app, and a relay that kept the last signed
+        // frame must not be able to replay it into a restart loop.
+        const auth = authorizeControl(this.termId, "app_update", { action }, sig(frame), tsOf(frame), { strict: true });
+        if (!auth.ok) {
+          this.refuseControl(auth.message);
+          break;
+        }
+        this.cb.onAppUpdate(action);
         break;
       }
       case "privacy":
@@ -1278,7 +1336,7 @@ export class RelayClient {
   // phone, which is the entire point of this transport.) It is home-collapsed (`~/…`)
   // on the way out, so the banner reads like the CLI's own and the OS username still
   // never crosses the relay.
-  sendContext(ctx: { model?: string; version?: string; cwd?: string; terminalPub?: string }): void {
+  sendContext(ctx: { model?: string; version?: string; cwd?: string; terminalPub?: string; app?: unknown }): void {
     const frame: Record<string, unknown> = { type: "context" };
     if (typeof ctx.model === "string" && ctx.model) frame.model = ctx.model;
     if (typeof ctx.version === "string" && ctx.version) frame.version = ctx.version;
@@ -1288,6 +1346,12 @@ export class RelayClient {
     // before sealing any secret to it (channel tokens). A malicious relay can swap
     // it, which is exactly why the app checks it against the link-time pin.
     if (typeof ctx.terminalPub === "string" && ctx.terminalPub) frame.terminalPub = ctx.terminalPub;
+    // The DESKTOP APP's own version and update state, sent only by a desktop tab
+    // (treeview desktop/src/main/appInfo.mjs). Rebuilt field by field like
+    // everything else here, so nothing the caller didn't mean to send can ride
+    // along: a version, a platform key, and a coarse update phase.
+    const app = appInfoFrame(ctx.app);
+    if (app) frame.app = app;
     this.rawSend(frame);
   }
 
