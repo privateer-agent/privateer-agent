@@ -371,6 +371,23 @@ export function classifyToolCall(
   // unlike save_cargo there is no source file, so there is no out-of-scope disclosure to
   // flag. A delete_node step is the one thing here that destroys something the user made,
   // so it is surfaced in the title rather than buried in the op list.
+  // The stored-file reads (src/tools/storedFiles.ts) — READS, for list_charts' reasons:
+  // nothing on this machine changes, and plan mode should be able to look. The read
+  // names the handle in the detail line, because it is the one that returns a decrypted
+  // file out of the user's account, so an approval is about a specific file.
+  if (name === "search_privateer_files") {
+    const q = str(obj.query);
+    return { tool: toolName, kind: "read", title: "Search files in the Privateer app", detail: q ? `names matching "${q}"` : "the newest stored files" };
+  }
+  if (name === "read_privateer_file") {
+    const handle = str(obj.handle);
+    return {
+      tool: toolName,
+      kind: "read",
+      title: "Read a file from the Privateer app",
+      detail: handle ? `${handle} — the app decrypts it on the device` : "a stored file",
+    };
+  }
   if (name === "list_charts") {
     return { tool: toolName, kind: "read", title: "List charts in the Privateer app", detail: "titles and card counts" };
   }

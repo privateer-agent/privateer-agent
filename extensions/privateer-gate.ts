@@ -24,6 +24,7 @@ import { transcriptSnapshot } from "../src/remote/transcriptSnapshot.ts";
 import { makeSendFileTool } from "../src/tools/sendFile.ts";
 import { makeSaveCargoTool } from "../src/tools/cargo.ts";
 import { makeChartTools } from "../src/tools/charts.ts";
+import { makeStoredFileTools } from "../src/tools/storedFiles.ts";
 import { makeSaveAttachmentTool } from "../src/tools/saveAttachment.ts";
 import { AttachmentStore, type StoredAttachment } from "../src/util/attachmentStore.ts";
 import { resolveMentions, searchFiles } from "../src/util/fileMentions.ts";
@@ -715,6 +716,9 @@ export default function privateerControl(pi: any): void {
   // them anywhere the relay isn't this file's would mean a session asking for decrypted
   // charts over a relay nobody is driving.
   for (const tool of makeChartTools(bridge)) pi.registerTool?.(tool);
+  // The stored-file reads, for the chart reads' "more" reason: they return the user's
+  // decrypted Library and project files, so only this file's relay may carry them.
+  for (const tool of makeStoredFileTools(bridge)) pi.registerTool?.(tool);
 
   // Subagents (and print/rpc) run as headless child `pi` processes with no UI. There
   // no one can approve, so a "default" gate would fail-closed on every tool and the

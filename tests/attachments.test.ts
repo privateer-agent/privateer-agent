@@ -100,20 +100,27 @@ test("relay file tools factory registers both directions against the given bridg
   let saved: unknown = null;
   let charted: unknown = null;
   let filed: unknown = null;
+  let storedReq: unknown = null;
   const bridge = {
     isConnected: () => true,
     sendFile: async (file: unknown) => { sent = file; return { ok: true }; },
     saveCargoRemote: async (req: unknown) => { saved = req; return { ok: true as const, cargoId: "c1", title: "Notes", storageType: "cloud" }; },
     chartOpRemote: async (req: unknown) => { charted = req; return { ok: true as const, op: "list" as const, charts: [] }; },
     saveToLibraryRemote: async (req: unknown) => { filed = req; return { ok: true as const, shelf: "document" as const, storageType: "cloud" as const, name: "Notes.md", bytes: 13 }; },
+    storedFilesRemote: async (req: unknown) => { storedReq = req; return { ok: true as const, text: "No stored files found.", isError: false }; },
   };
   const registered = new Map<string, any>();
   makeRelayFileTools(bridge, store)({ registerTool: (t: any) => registered.set(t.name, t) });
 
   assert.deepEqual([...registered.keys()].sort(), [
-    "create_chart", "edit_chart", "list_charts", "read_chart",
-    "save_attachment", "save_cargo", "save_to_library", "send_file_to_client",
+    "create_chart", "edit_chart", "list_charts", "read_chart", "read_privateer_file",
+    "save_attachment", "save_cargo", "save_to_library", "search_privateer_files", "send_file_to_client",
   ]);
+
+  // The stored-file reads ride the same bridge, for the chart reads' reasons.
+  const searchRes: any = await registered.get("search_privateer_files").execute("t", { query: "notes" });
+  assert.match(searchRes.content[0].text, /No stored files found/);
+  assert.deepEqual(storedReq, { op: "search", query: "notes" });
 
   // save_cargo rides with the pair and must be bound to the SAME bridge — the whole
   // point of this factory is that a live task spawn's tools talk to its own relay.

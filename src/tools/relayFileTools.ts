@@ -16,6 +16,7 @@ import { makeSaveAttachmentTool } from "./saveAttachment.ts";
 import { makeSaveCargoTool, type CargoSaveBridge } from "./cargo.ts";
 import { makeChartTools, type ChartOpBridge } from "./charts.ts";
 import { makeSaveToLibraryTool, type LibrarySaveBridge } from "./saveToLibrary.ts";
+import { makeStoredFileTools, type StoredFilesBridge } from "./storedFiles.ts";
 import type { AttachmentStore } from "../util/attachmentStore.ts";
 
 // save_cargo rides with the file pair because, in a session that HAS a relay, it should
@@ -35,8 +36,11 @@ import type { AttachmentStore } from "../util/attachmentStore.ts";
 // no controller and every call would fail. Their own reason: unlike cargo they also READ
 // the user's stored content, so an unattended session that could call them would be a
 // terminal asking for decrypted chat content with nobody watching the request.
+// The stored-file reads (search_privateer_files / read_privateer_file) ride here for the
+// chart reads' exact reasons: they need a connected app, and they return the user's
+// decrypted files, which an unattended session must never be able to ask for.
 export function makeRelayFileTools(
-  bridge: SendFileBridge & CargoSaveBridge & ChartOpBridge & LibrarySaveBridge,
+  bridge: SendFileBridge & CargoSaveBridge & ChartOpBridge & LibrarySaveBridge & StoredFilesBridge,
   attachments: AttachmentStore,
 ) {
   return function relayFileTools(pi: any): void {
@@ -45,5 +49,6 @@ export function makeRelayFileTools(
     pi.registerTool?.(makeSaveCargoTool(bridge));
     pi.registerTool?.(makeSaveToLibraryTool(bridge));
     for (const tool of makeChartTools(bridge)) pi.registerTool?.(tool);
+    for (const tool of makeStoredFileTools(bridge)) pi.registerTool?.(tool);
   };
 }

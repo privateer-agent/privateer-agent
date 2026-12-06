@@ -72,6 +72,22 @@ test("resolveMentions leaves the text unchanged when nothing resolves", async ()
   }
 });
 
+test("a Privateer file handle is described, never read off disk and never 'skipped'", async () => {
+  const { cwd, cleanup } = scratch();
+  try {
+    // Even a same-named path on disk must not be read in its place.
+    mkdirSync(join(cwd, "library:r1"), { recursive: true });
+    const r = await resolveMentions("summarise @library:r1, then compare @project:p1:f2.", cwd);
+    assert.deepEqual(r.skipped, []);
+    assert.deepEqual(r.resolved, []);
+    assert.match(r.text, /<privateer-file handle="library:r1">/);
+    assert.match(r.text, /<privateer-file handle="project:p1:f2">/);
+    assert.match(r.text, /read_privateer_file/);
+  } finally {
+    cleanup();
+  }
+});
+
 test("resolveMentions REFUSES paths that escape cwd (absolute + ..)", async () => {
   const { cwd, cleanup } = scratch();
   try {

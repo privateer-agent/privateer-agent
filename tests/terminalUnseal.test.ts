@@ -77,3 +77,46 @@ test("terminalUnseal: rejects a truncated blob", () => {
 });
 
 process.on("exit", () => rmSync(home, { recursive: true, force: true }));
+
+// ── Stored-file answers (src/remote/storedFiles.ts openStoredFilesFrame) ────────────
+
+test("stored files: a sealed answer for this request on this terminal opens", async () => {
+  const { openStoredFilesFrame } = await import("../src/remote/storedFiles.ts");
+  const { STORED_FILES_SEAL_INFO } = await import("../src/crypto/terminalUnseal.ts");
+  const pub = terminalPublicKeyBase64();
+  const result = { ok: true, text: '"notes.md" (Library):\n\nhello', isError: false };
+  const sealed = clientSeal(pub, enc.encode(JSON.stringify({ termId: "t1", id: "r1", result })), STORED_FILES_SEAL_INFO);
+  const open = (w: string) => openJsonFromApp(w, STORED_FILES_SEAL_INFO);
+  assert.deepEqual(openStoredFilesFrame({ id: "r1", sealed }, { id: "r1", termId: "t1" }, open), result);
+});
+
+test("stored files: replayed onto another request or terminal, it is discarded", async () => {
+  const { openStoredFilesFrame } = await import("../src/remote/storedFiles.ts");
+  const { STORED_FILES_SEAL_INFO } = await import("../src/crypto/terminalUnseal.ts");
+  const pub = terminalPublicKeyBase64();
+  const sealed = clientSeal(pub, enc.encode(JSON.stringify({ termId: "t1", id: "r1", result: { ok: true, text: "x", isError: false } })), STORED_FILES_SEAL_INFO);
+  const open = (w: string) => openJsonFromApp(w, STORED_FILES_SEAL_INFO);
+  assert.equal(openStoredFilesFrame({ id: "r2", sealed }, { id: "r2", termId: "t1" }, open).ok, false);
+  assert.equal(openStoredFilesFrame({ id: "r1", sealed }, { id: "r1", termId: "t2" }, open).ok, false);
+});
+
+test("stored files: a channel-secret blob can't pass as a stored-file answer (labels differ)", async () => {
+  const { openStoredFilesFrame } = await import("../src/remote/storedFiles.ts");
+  const { STORED_FILES_SEAL_INFO } = await import("../src/crypto/terminalUnseal.ts");
+  const pub = terminalPublicKeyBase64();
+  const wrongLabel = clientSeal(pub, enc.encode(JSON.stringify({ termId: "t1", id: "r1", result: { ok: true, text: "x", isError: false } })));
+  const r = openStoredFilesFrame({ id: "r1", sealed: wrongLabel }, { id: "r1", termId: "t1" }, (w) => openJsonFromApp(w, STORED_FILES_SEAL_INFO));
+  assert.equal(r.ok, false);
+  assert.match((r as { reason: string }).reason, /could not be opened/);
+});
+
+test("stored files: a plaintext success over the relay is refused; a plain refusal passes", async () => {
+  const { openStoredFilesFrame } = await import("../src/remote/storedFiles.ts");
+  const never = () => { throw new Error("must not open"); };
+  const plain = openStoredFilesFrame({ id: "r1", result: { ok: true, text: "secret", isError: false } }, { id: "r1", termId: "t1" }, never);
+  assert.equal(plain.ok, false);
+  assert.match((plain as { reason: string }).reason, /unsealed/);
+  assert.ok(!JSON.stringify(plain).includes("secret"));
+  const refusal = openStoredFilesFrame({ id: "r1", result: { ok: false, reason: "not signed in" } }, { id: "r1", termId: "t1" }, never);
+  assert.deepEqual(refusal, { ok: false, reason: "not signed in" });
+});

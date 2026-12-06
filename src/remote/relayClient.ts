@@ -34,6 +34,8 @@ import {
   type LibrarySaveResult,
 } from "./librarySave.ts";
 import { parseChartResult, type ChartOpRequest, type ChartOpResult } from "./chartOps.ts";
+import { openStoredFilesFrame, type StoredFilesRequest, type StoredFilesResult } from "./storedFiles.ts";
+import { openJsonFromApp, STORED_FILES_SEAL_INFO } from "../crypto/terminalUnseal.ts";
 
 // Display label for THIS running terminal. Deliberately NON-PII: we do NOT send
 // username@hostname or the working-directory name to the server/controller (the
@@ -174,6 +176,11 @@ export interface RelayCallbacks {
   // chart_request simply never answers, which the bridge's bounded wait turns into a
   // clean "this app can't do charts yet" rather than a wedged tool call.
   onChartResult?: (id: string, result: ChartOpResult) => void;
+  // The app answered a CLI-initiated read of the user's stored files (the id from
+  // requestStoredFiles): a search of their Library and project files, or one file's
+  // text. Optional for onChartResult's reason — an app too old to know the frame never
+  // answers, and the bridge's bounded wait says so.
+  onStoredFilesResult?: (id: string, result: StoredFilesResult) => void;
   // The app finished a CLI-initiated Library save (the id from requestLibrarySave):
   // it classified the file, encrypted it under the account master key and filed it on
   // the matching shelf — or refused. Optional for the same reason the two above are: a
@@ -963,6 +970,18 @@ export class RelayClient {
         this.cb.onChartResult?.(frame.id, parseChartResult(frame.result));
         break;
       }
+      // The app's answer to a stored-file read. Re-typed for chart_result's reason.
+      case "stored_files_result": {
+        if (typeof frame.id !== "string" || !frame.id) break;
+        // Sealed to this terminal; a plaintext success is refused (storedFiles.ts).
+        this.cb.onStoredFilesResult?.(
+          frame.id,
+          openStoredFilesFrame(frame, { id: frame.id, termId: this.termId }, (wire) =>
+            openJsonFromApp(wire, STORED_FILES_SEAL_INFO),
+          ),
+        );
+        break;
+      }
       case "files_search":
         if (typeof frame.id === "string") this.cb.onFilesSearch?.(frame.id, typeof frame.query === "string" ? frame.query : "");
         break;
@@ -1744,6 +1763,14 @@ export class RelayClient {
   requestChartOp(id: string, req: ChartOpRequest): void {
     this.flushDeltas(); // land the op in order relative to buffered text
     this.rawSend({ type: "chart_request", id, req });
+  }
+
+  // Ask the app to search or read the user's stored files (storedFiles.ts). One frame
+  // each way. Not run through `safe()`: the request is a search query or a handle the
+  // app itself minted, and redacting either would only make it miss.
+  requestStoredFiles(id: string, req: StoredFilesRequest): void {
+    this.flushDeltas();
+    this.rawSend({ type: "stored_files_request", id, req });
   }
 
   // A preview larger than this is dropped, not truncated — see requestApproval. 512 KB

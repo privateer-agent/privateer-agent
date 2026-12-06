@@ -28,6 +28,8 @@ const dec = new TextDecoder();
 
 // MUST match treeview/client/services/terminalSeal.ts.
 const KDF_SEAL = enc.encode("privateer-channel-seal-v1");
+/** A stored-file answer's label — STORED_FILES_SEAL_INFO in terminalSeal.ts. */
+export const STORED_FILES_SEAL_INFO = "privateer-stored-files-seal-v1";
 
 function concat(a: Uint8Array, b: Uint8Array): Uint8Array {
   const out = new Uint8Array(a.length + b.length);
@@ -42,7 +44,7 @@ function concat(a: Uint8Array, b: Uint8Array): Uint8Array {
  * tag check is the integrity guarantee). Uses this terminal's private key — which
  * never leaves the 0600 key file.
  */
-export function openFromApp(wireB64: string): Uint8Array {
+export function openFromApp(wireB64: string, info?: string): Uint8Array {
   const sk = terminalSecretKey();
   const recipientPub = x25519.getPublicKey(sk);
   const wire = new Uint8Array(Buffer.from(wireB64, "base64"));
@@ -52,11 +54,11 @@ export function openFromApp(wireB64: string): Uint8Array {
   const ct = wire.subarray(44);
   const shared = x25519.getSharedSecret(sk, epk);
   const salt = concat(epk, recipientPub); // binds ephemeral + this recipient
-  const key = hkdf(sha256, shared, salt, KDF_SEAL, 32);
+  const key = hkdf(sha256, shared, salt, info ? enc.encode(info) : KDF_SEAL, 32);
   return gcm(key, iv).decrypt(ct); // throws if the tag doesn't verify
 }
 
 /** Open + JSON-parse. Throws on tamper/wrong-key/invalid JSON. */
-export function openJsonFromApp<T = unknown>(wireB64: string): T {
-  return JSON.parse(dec.decode(openFromApp(wireB64))) as T;
+export function openJsonFromApp<T = unknown>(wireB64: string, info?: string): T {
+  return JSON.parse(dec.decode(openFromApp(wireB64, info))) as T;
 }

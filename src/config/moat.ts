@@ -47,6 +47,7 @@ import type { GateController } from "../ext/permissionGate.ts";
 import type { SendFileBridge } from "../tools/sendFile.ts";
 import type { CargoSaveBridge } from "../tools/cargo.ts";
 import type { ChartOpBridge } from "../tools/charts.ts";
+import type { StoredFilesBridge } from "../tools/storedFiles.ts";
 import type { LibrarySaveBridge } from "../tools/saveToLibrary.ts";
 import type { AttachmentStore } from "../util/attachmentStore.ts";
 
@@ -77,7 +78,7 @@ export interface MoatOptions {
    * pair is what the model gets (see tools/relayFileTools.ts).
    */
   relayFiles?: {
-    bridge: SendFileBridge & CargoSaveBridge & ChartOpBridge & LibrarySaveBridge;
+    bridge: SendFileBridge & CargoSaveBridge & ChartOpBridge & LibrarySaveBridge & StoredFilesBridge;
     attachments: AttachmentStore;
   };
   /**

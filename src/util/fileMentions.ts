@@ -20,6 +20,7 @@
 
 import { readFile, readdir, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { looksLikeHandle } from "../remote/storedFiles.ts";
 
 /** An image attachment, shaped for AgentSession.prompt()'s `images` option (Pi's ImageContent). */
 export interface MentionImage {
@@ -129,6 +130,19 @@ export async function resolveMentions(text: string, cwd: string): Promise<Resolv
   const realCwd = await realpath(cwd).catch(() => cwd);
 
   for (const raw of tokens) {
+    // `@library:…` / `@project:…:…` is a file in the user's Privateer app, picked from
+    // the app's @ menu — not a path on this disk. It is never resolved here (only the
+    // app holds the keys that open it) and never reported as skipped; the model is told
+    // what it is and how to read it, so it calls read_privateer_file rather than `read`.
+    // Trimmed form first: "@library:r1," at the end of a clause means the handle, not the comma.
+    const handle = [raw.replace(TRAIL_PUNCT, ""), raw].find(looksLikeHandle);
+    if (handle) {
+      blocks.push(
+        `<privateer-file handle="${handle.replace(/"/g, "&quot;")}">A file stored in the user's Privateer app, not on this disk. ` +
+          `Read it with read_privateer_file using this handle.</privateer-file>`,
+      );
+      continue;
+    }
     const abs = await resolveToken(raw, cwd);
     if (!abs) { skipped.push(raw); continue; }
     let st;

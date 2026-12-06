@@ -24,6 +24,7 @@ import { requestAttentionPush } from "./attentionPush.ts";
 import type { CargoSaveRequest, CargoSaveResult } from "./cargoSave.ts";
 import type { LibrarySaveRequest, LibrarySaveResult } from "./librarySave.ts";
 import type { ChartOpRequest, ChartOpResult } from "./chartOps.ts";
+import type { StoredFilesRequest, StoredFilesResult } from "./storedFiles.ts";
 
 // How much of a driven turn's reply we hold for possible outbox delivery. The
 // sealed item is capped at 45k plaintext anyway; this just stops a pathological
@@ -42,6 +43,12 @@ const cargoSaveTimeoutMs = (): number => Number(process.env.PRIVATEER_CARGO_TIME
 // device first, so a chart of a dozen cards over a phone link is several seconds of real
 // work, not a round trip.
 const chartOpTimeoutMs = (): number => Number(process.env.PRIVATEER_CHART_TIMEOUT_MS) || 60_000;
+
+// How long the app gets to answer a stored-file read. Usually seconds (a search reads the
+// app's on-device catalog; a read decrypts one file). The headroom is for a person: with
+// "Ask before reading my files" on, the app asks before opening a file, and someone at
+// the terminal may have to pick up their phone to answer.
+const storedFilesTimeoutMs = (): number => Number(process.env.PRIVATEER_STORED_FILES_TIMEOUT_MS) || 120_000;
 
 // How long the app gets to file a Library save. Longer than the two above, and the
 // difference is real work rather than slack: those move a document and a few cards,
@@ -83,6 +90,9 @@ export interface RelayLike {
   sendSkills(payload: SkillsPayload): void;
   requestCargoSave(id: string, req: CargoSaveRequest): void;
   requestChartOp(id: string, req: ChartOpRequest): void;
+  // Optional: a transport that predates stored-file reads simply lacks it, and the
+  // bridge refuses the call in words rather than throwing.
+  requestStoredFiles?(id: string, req: StoredFilesRequest): void;
   // Async, unlike its two siblings: a multi-megabyte send yields between frames so it
   // can't starve the event loop, so the transport has a promise to hand back.
   requestLibrarySave(id: string, req: LibrarySaveRequest): Promise<void>;
@@ -203,6 +213,7 @@ export class RemoteBridge {
   private questionGrace?: ReturnType<typeof setTimeout>;
   private readonly pendingCargo = new Map<string, (r: CargoSaveResult) => void>();
   private readonly pendingCharts = new Map<string, (r: ChartOpResult) => void>();
+  private readonly pendingStoredFiles = new Map<string, (r: StoredFilesResult) => void>();
   private readonly pendingLibrary = new Map<string, (r: LibrarySaveResult) => void>();
   private pendingAttachments: RemoteAttachment[] = [];
   // The driven turn in flight, kept only so it can be delivered to the outbox if it
@@ -348,6 +359,10 @@ export class RemoteBridge {
     },
     onChartResult: (id, result) => {
       const resolve = this.pendingCharts.get(id);
+      if (resolve) resolve(result);
+    },
+    onStoredFilesResult: (id, result) => {
+      const resolve = this.pendingStoredFiles.get(id);
       if (resolve) resolve(result);
     },
     onFilesSearch: (id, query) => this.cfg.onFilesSearch?.(id, query),
@@ -719,6 +734,43 @@ export class RemoteBridge {
     });
   };
 
+  // Search or read the user's stored files through the app (storedFiles.ts). The twin of
+  // chartOpRemote's read path: the app holds every key that opens them, so a read is a
+  // round trip, and a refusal comes back as words the model can act on.
+  storedFilesRemote = (req: StoredFilesRequest, signal?: AbortSignal): Promise<StoredFilesResult> => {
+    if (!this.relay) return Promise.resolve({ ok: false, reason: "remote access is not enabled — run /remote-access on and drive this terminal from the Privateer app" });
+    if (!this.relay.isConnected()) return Promise.resolve({ ok: false, reason: "the relay is not connected" });
+    if (this.relay.hasController && !this.relay.hasController()) {
+      return Promise.resolve({ ok: false, reason: "the Privateer app is not attached to this terminal — only the app holds the keys that open the user's files, so open it and attach first" });
+    }
+    if (!this.relay.requestStoredFiles) {
+      return Promise.resolve({ ok: false, reason: "this connection to the app cannot read stored files — update the Privateer desktop app" });
+    }
+    const id = randomUUID();
+    return new Promise<StoredFilesResult>((resolve) => {
+      const settle = (r: StoredFilesResult) => {
+        if (!this.pendingStoredFiles.has(id)) return; // already settled (abort raced the reply)
+        this.pendingStoredFiles.delete(id);
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        resolve(r);
+      };
+      const onAbort = () => settle({ ok: false, reason: "the turn was interrupted before the app answered" });
+      const deadline = storedFilesTimeoutMs();
+      const timer = setTimeout(
+        () => settle({ ok: false, reason: `the app did not answer within ${Math.round(deadline / 1000)}s — it may be an older version that cannot read stored files for a terminal` }),
+        deadline,
+      );
+      timer.unref?.();
+      this.pendingStoredFiles.set(id, settle);
+      if (signal) {
+        if (signal.aborted) return onAbort();
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      this.relay!.requestStoredFiles!(id, req);
+    });
+  };
+
   /** Is a question (select or text prompt) waiting on the app? */
   hasOpenQuestion(): boolean {
     return this.pendingSelects.size > 0 || this.pendingInputs.size > 0;
@@ -782,6 +834,12 @@ export class RemoteBridge {
       resolve({ ok: false, reason: "the app disconnected before answering — some of the change may already have been applied; open the chart in the app to see what landed before trying again" });
     }
     this.pendingCharts.clear();
+    // A read changes nothing, so unlike the saves above there is no "may have landed" —
+    // just a failure the model can retry once the app is back.
+    for (const resolve of this.pendingStoredFiles.values()) {
+      resolve({ ok: false, reason: "the app disconnected before answering — nothing was changed; try again once it is attached" });
+    }
+    this.pendingStoredFiles.clear();
     // A Library save whose controller vanished mid-flight gets the same honest
     // "unknown" wording as a cargo save, and the stakes are the same shape: the app
     // may have encrypted and filed the file before its socket dropped. Telling the
