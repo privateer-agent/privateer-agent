@@ -1,0 +1,500 @@
+// The external-agent host: one foreign agent, on the relay as one terminal.
+//
+//   app (phone / desktop) ⇄ relay ⇄ RelayClient ⇄ RemoteBridge ⇄ this host ⇄ driver ⇄ child agent
+//
+// Everything from RemoteBridge outward is the path a Privateer terminal already uses,
+// unchanged — the app drives this with the screens it has, and a phone closing mid-turn
+// fails approvals closed and re-asks open questions exactly as it does for our own
+// agent. What this file adds is the translation in the middle and three rules:
+//
+//   1. Tool calls go through PRIVATEER's gate, not the foreign agent's. The driver
+//      stops each call (Pi via piGateExtension.ts, Claude Code via a PreToolUse hook)
+//      and asks here; decideToolCall classifies it the way it classifies our own
+//      tools — in-folder reads pass, the rest is put to the person driving, and with
+//      nobody attached it is denied. There is no local prompt: this process has no
+//      keyboard user to ask.
+//      ACP agents (OpenClaw, Gemini CLI; acpClient.ts) only ask about what their own
+//      settings ask about — Gemini edits/shell/fetches; OpenClaw every shell command
+//      when its locked-down agent is set up (openclawAgent.ts), otherwise whatever the
+//      user's OpenClaw config says, which out of the box is nothing — and those
+//      requests go through the same gate; the driver's gateNote tells the app what
+//      doesn't come here.
+//   2. Remote access means the same thing it means everywhere else. The desktop's
+//      switch reaches us as PRIVATEER_RELAY_EXPOSURE; off means we don't register.
+//   3. The app is told what it is driving. The termId starts `ext-<kind>-` and the
+//      context frame carries `external`, so both the terminal list and the session
+//      banner can say "outside agent — not covered by Privateer's privacy" before the
+//      first prompt is typed.
+//
+// Two ways in: `privateer external <agent>` in a terminal (runExternalAgent, below) and
+// a spawn from the app through the harbor (harbor/index.ts → startExternalAgent). Both
+// run the same session; the harbor's also reaps one nobody attaches to.
+
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, extname, join, resolve } from "node:path";
+import type { EngineEvent } from "../engine/events.ts";
+import type { RemoteAttachment } from "../remote/remoteBridge.ts";
+import { EXTERNAL_TERM_PREFIX, type ExternalDriver, type ExternalKind, type ExternalUi } from "./types.ts";
+import { resolveAgent, type AgentDef } from "./catalog.ts";
+import { clearPresence, takeStopRequest, writePresence } from "./presence.ts";
+
+export interface ExternalHostOptions {
+  /** A built-in, preset or custom agent's id, or an alias (catalog.ts). */
+  kind: ExternalKind;
+  cwd: string;
+  bin?: string;
+  args?: string[];
+  /** The relay label; defaults to the agent's name. The user can rename it in the app. */
+  label?: string;
+  userAgentDir?: string;
+  /** The user's environment from before Privateer loaded its own .env: what the agent inherits. */
+  baseEnv?: NodeJS.ProcessEnv;
+  log?: (line: string) => void;
+}
+
+export interface ExternalSessionOptions extends ExternalHostOptions {
+  /** Who started it: shown in the desktop tray. */
+  startedBy?: "terminal" | "app";
+  /** Sent as the first message once someone attaches (a spawn from the app with a task). */
+  initialPrompt?: string;
+  /** Stop if nobody attaches within this long (app spawns). */
+  attachGraceMs?: number;
+  /** Stop after this long with nobody attached and nothing running (app spawns). */
+  idleReapMs?: number;
+  /** The session ended, for whatever reason. */
+  onClosed?: (termId: string) => void;
+  /** The closing answer, when there was one (the harbor seals it to the inbox). */
+  onResult?: (result: { title: string; status: "ok" | "error"; content: string }) => void;
+}
+
+export interface ExternalSession {
+  termId: string;
+  label: string;
+  name: string;
+  model: string | undefined;
+  gateNote: string | undefined;
+  /** Pi only: no `pi` on PATH, so this is the copy that comes with Privateer. */
+  bundled: boolean;
+  /** OpenClaw only: the locked-down agent isn't set up, so OpenClaw's own settings apply. */
+  hint?: string;
+  stop(why?: string): Promise<void>;
+  /** Resolves with the exit code once the session has ended. */
+  done: Promise<number>;
+}
+
+/** A start that failed for a reason the person should read as-is. */
+export class ExternalStartError extends Error {}
+
+const DIM = "\x1b[2m";
+const RESET = "\x1b[0m";
+const YELLOW = "\x1b[33m";
+const GREEN = "\x1b[32m";
+
+// With the locked-down agent (openclawAgent.ts) every shell command asks, and the tools
+// that would act without asking are switched off.
+export const OPENCLAW_LOCKED_NOTE =
+  "This OpenClaw agent asks before every shell command, and those come to you here. It can read files and search the web without asking. It can't edit files except through shell commands, send messages on your channels, schedule jobs or change your gateway.";
+
+// Without it, OpenClaw's own config decides, and out of the box that is: ask about nothing.
+export const OPENCLAW_DEFAULT_NOTE =
+  "OpenClaw's own settings decide what it asks about, and out of the box it asks about nothing: shell commands, file edits and messages on your chat channels run without coming to you. Run `privateer external openclaw --setup` on the computer to give app sessions a locked-down agent that asks before every shell command.";
+
+// Gemini CLI in its default approval mode asks before shell commands, file writes
+// and edits, and web fetches; reading and searching run without asking.
+const GEMINI_GATE_NOTE =
+  "Gemini CLI asks before shell commands, file edits and web fetches, and those come to you here. Reading files and web searches run without asking.";
+
+// Any other ACP agent (a preset or the person's own): its own settings decide what it
+// asks about. What it asks comes here; a mode that asks about nothing is switched away
+// from at start (acpClient.ts chooseSafeMode), and the person is told if it can't be.
+export function acpGateNote(def: Pick<AgentDef, "name" | "source">): string {
+  const who = def.source === "custom" ? `${def.name} is a custom agent added on this computer. Its` : `${def.name}'s`;
+  return `${who} own settings decide what it asks about. What it asks comes to you here; anything it doesn't ask about runs without you.`;
+}
+
+const MAX_RESULT_CHARS = 8000;
+
+function isTerminal(ev: EngineEvent): boolean {
+  return ev.type === "finish" || ev.type === "aborted" || ev.type === "error";
+}
+
+/** A file name safe to put on disk: no folders, no leading dots, bounded. */
+export function safeAttachmentName(name: string, n: number): string {
+  const base = basename(String(name || "").replace(/\\/g, "/")).replace(/[^\w.\- ()]+/g, "_").replace(/^\.+/, "").slice(0, 80).trim();
+  return base || `attachment-${n}`;
+}
+
+/** The note a prompt carries for files the app sent with it. Exported for the test. */
+export function attachmentNote(files: { path: string; name: string; mediaType: string }[]): string {
+  if (!files.length) return "";
+  const one = files.length === 1;
+  const lines = files.map((f) => `- ${f.path} (${f.mediaType || "file"}${f.name && !basename(f.path).endsWith(f.name) ? `, sent as "${f.name}"` : ""})`);
+  return `\n\n[The person driving you from the Privateer app attached ${one ? "a file" : `${files.length} files`}, saved on this computer:\n${lines.join("\n")}\nOpen ${one ? "it" : "them"} from there if the message needs ${one ? "it" : "them"}.]`;
+}
+
+/**
+ * Start one outside agent and put it on the relay. Resolves once it is registered;
+ * throws ExternalStartError with a message for the person when it can't be.
+ */
+export async function startExternalAgent(opts: ExternalSessionOptions): Promise<ExternalSession> {
+  const log = opts.log ?? ((line: string) => process.stdout.write(line + "\n"));
+  const def = resolveAgent(opts.kind);
+  if (!def) throw new ExternalStartError(`This computer's Privateer doesn't know an agent called "${opts.kind}". See \`privateer external list\`, or add your own with \`privateer external add\`.`);
+  const kind = def.kind;
+  const name = def.name;
+  const cwd = resolve(opts.cwd);
+  const label = opts.label ?? name;
+  const baseEnv = opts.baseEnv ?? process.env;
+
+  const { relayExposureAllowed } = await import("../config/relayExposure.ts");
+  if (!relayExposureAllowed()) {
+    throw new ExternalStartError(`Remote access is off on this computer, so ${name} can't be reached from the app. Turn it on in the Privateer desktop app (Settings → Remote access) and try again.`);
+  }
+  const priv = await import("../auth/privateer.ts");
+  if (!priv.hasCredentials()) {
+    throw new ExternalStartError("This computer isn't signed in to Privateer. Run `privateer`, sign in with /login, then try again.");
+  }
+
+  const { RemoteBridge } = await import("../remote/remoteBridge.ts");
+  const { RelayClient } = await import("../remote/relayClient.ts");
+  const { makeExternalApprover } = await import("./gate.ts");
+  const { agentVersion } = await import("../config/version.ts");
+
+  const termId = `${EXTERNAL_TERM_PREFIX}${kind}-${randomUUID()}`;
+  const startedAt = new Date().toISOString();
+  const startedBy = opts.startedBy ?? "terminal";
+
+  // Files the app sends land here: our own 0700 scratch folder, created up front so an
+  // agent that can only read inside its workspace can be told about it at start
+  // (Gemini's --include-directories), and removed when the session ends.
+  const attachDir = mkdtempSync(join(tmpdir(), "privateer-ext-att-"));
+  let attachN = 0;
+  // Reads under it pass Privateer's gate like reads inside the folder: the person who
+  // sent the file is the one who'd be asked.
+  const allowedOutsideRoots: string[] = [attachDir];
+
+  let relay: InstanceType<typeof RelayClient> | null = null;
+  let driver: ExternalDriver | null = null;
+  let finished = false;
+  let exitCode = 0;
+  let attached = false;
+  let initialSent = false;
+  let lastAnswer = "";
+  let turnErrored = false;
+  let lastActive = Date.now();
+  let resolveDone!: (code: number) => void;
+  const done = new Promise<number>((r) => (resolveDone = r));
+  const timeouts: ReturnType<typeof setTimeout>[] = [];
+  const intervals: ReturnType<typeof setInterval>[] = [];
+
+  const presence = () => writePresence({
+    pid: process.pid, termId, kind, name, label, cwd, startedAt, startedBy,
+    driven: attached, running: driver?.running ?? false,
+  });
+
+  const shutdown = async (code: number, why?: string) => {
+    if (finished) return;
+    finished = true;
+    exitCode = code;
+    if (why) log(`${DIM}${why}${RESET}`);
+    for (const t of timeouts) clearTimeout(t);
+    for (const t of intervals) clearInterval(t);
+    const answer = lastAnswer.trim();
+    if (answer && opts.onResult) {
+      try { opts.onResult({ title: label, status: turnErrored ? "error" : "ok", content: answer.slice(0, MAX_RESULT_CHARS) }); } catch { /* delivery never blocks teardown */ }
+    }
+    try { relay?.stop(); } catch { /* already stopped */ }
+    try { await driver?.stop(); } catch { /* already gone */ }
+    bridge.dispose();
+    clearPresence(termId);
+    try { rmSync(attachDir, { recursive: true, force: true }); } catch { /* best effort */ }
+    try { opts.onClosed?.(termId); } catch { /* the caller's problem */ }
+    resolveDone(exitCode);
+  };
+
+  const stageAttachments = (files: RemoteAttachment[]): { path: string; name: string; mediaType: string }[] => {
+    const out: { path: string; name: string; mediaType: string }[] = [];
+    for (const f of files) {
+      attachN++;
+      if (f.base64) {
+        let file = safeAttachmentName(f.name, attachN);
+        if (!extname(file) && f.mediaType?.includes("/")) {
+          const sub = f.mediaType.split("/")[1].split(/[+;]/)[0];
+          if (/^[a-z0-9]{1,8}$/i.test(sub)) file += `.${sub === "jpeg" ? "jpg" : sub}`;
+        }
+        const path = join(attachDir, `${attachN}-${file}`);
+        try {
+          writeFileSync(path, Buffer.from(f.base64, "base64"), { mode: 0o600 });
+          out.push({ path, name: f.name, mediaType: f.mediaType });
+        } catch (e) {
+          bridge.sendNotice(`Couldn't save "${f.name}" on the computer: ${(e as Error).message}`);
+        }
+      } else if (f.path) {
+        // Same disk (desktop): named where it already is, and read through the gate like
+        // any other path.
+        out.push({ path: f.path, name: f.name, mediaType: f.mediaType });
+      }
+    }
+    return out;
+  };
+
+  const bridge = new RemoteBridge({
+    onPrompt: (text, attachments) => {
+      log(`${DIM}⟿ [app] ${text.length > 120 ? text.slice(0, 117) + "…" : text}${RESET}`);
+      lastActive = Date.now();
+      const staged = stageAttachments(attachments);
+      if (staged.length) log(`${DIM}⟿ [app] ${staged.length} attached file${staged.length === 1 ? "" : "s"} saved in ${attachDir}${RESET}`);
+      // A message into a running turn steers it; the closing answer is the one after it.
+      if (!driver?.running) { lastAnswer = ""; turnErrored = false; }
+      void driver?.prompt(text + attachmentNote(staged));
+    },
+    // Slash commands go to the agent as typed: each agent expands its own (Pi: /skill:,
+    // prompt templates and extension commands; Claude Code: its commands and skills).
+    onCommand: (text) => {
+      log(`${DIM}⟿ [app] ${text}${RESET}`);
+      lastActive = Date.now();
+      void driver?.prompt(text);
+    },
+    onInterrupt: () => void driver?.abort(),
+    onTerminate: () => void shutdown(0, `The app ended this ${name} session.`),
+    onRevoked: () => {
+      priv.handleServerRevoke();
+      void shutdown(1, "This computer's Privateer session was revoked from the app.");
+    },
+    onControllerAttached: () => {
+      attached = true;
+      lastActive = Date.now();
+      presence();
+      log(`${GREEN}●${RESET} ${name} is being driven from the Privateer app.`);
+      // No transcript of the foreign agent's history to replay; say whether it is mid-turn
+      // so the app's working pill is right on reattach.
+      relay?.sendSnapshot([], { full: false, running: driver?.running ?? false });
+      relay?.sendContext({ model: driver?.model, cwd, version: agentVersion(), external: { kind, name } });
+      relay?.sendCommands((driver as { commands?: { name: string; description?: string }[] } | null)?.commands ?? []);
+      // What Privateer's approvals cover for this agent, when it is less than every call.
+      const note = (driver as { gateNote?: string } | null)?.gateNote;
+      if (note) bridge.sendNotice(note);
+      // A spawn's task, delivered once, THROUGH the bridge so it counts as a driven turn.
+      if (!initialSent && opts.initialPrompt?.trim()) {
+        initialSent = true;
+        bridge.callbacks.onPrompt(opts.initialPrompt);
+      }
+    },
+    onControllerDetached: () => {
+      attached = false;
+      lastActive = Date.now();
+      presence();
+      log(`${DIM}○ The app let go of ${name}.${RESET}`);
+    },
+    onStatus: (t) => log(`${DIM}⟿ ${t}${RESET}`),
+  });
+
+  // Privateer's gate, pointed at the bridge (external/gate.ts).
+  const approveTool = makeExternalApprover({
+    cwd,
+    allowedOutsideRoots,
+    remoteAsk: bridge.remoteAsk,
+    getNoQuarter: bridge.getNoQuarter,
+    onBlocked: (toolName) => log(`${DIM}⛔ ${toolName} blocked${RESET}`),
+  });
+
+  const ask = async (title: string, options: { value: string; label: string }[], signal: AbortSignal) =>
+    bridge.selectRemote({ title, options }, signal);
+
+  const ui: ExternalUi = {
+    approveTool,
+    async confirm(title, message, signal) {
+      const v = await ask(message ? `${title}\n${message}` : title, [
+        { value: "yes", label: "Yes" },
+        { value: "no", label: "No" },
+      ], signal);
+      return v === "yes";
+    },
+    async select(title, options, signal) {
+      const v = await ask(title, options.map((o) => ({ value: o, label: o })), signal);
+      return v ?? undefined;
+    },
+    async input(title, placeholder, signal) {
+      const v = await bridge.inputRemote({ title, placeholder }, signal);
+      return v ?? undefined;
+    },
+    notify(text) {
+      log(`${DIM}⟿ ${text}${RESET}`);
+      bridge.sendNotice(text);
+    },
+  };
+
+  const hooks = {
+    onEvent: (ev: EngineEvent) => {
+      bridge.forwardEvent(ev);
+      if (ev.type === "text" && lastAnswer.length < MAX_RESULT_CHARS) lastAnswer += ev.text;
+      if (ev.type === "error") { turnErrored = true; log(`${YELLOW}✗ ${ev.error}${RESET}`); }
+      if (isTerminal(ev)) {
+        lastActive = Date.now();
+        bridge.settleTurn(ev.type === "error" ? ev.error : undefined);
+        if (!finished) presence();
+      }
+    },
+    onExit: (info: { code: number | null; expected: boolean; stderrTail: string }) => {
+      if (info.expected) return;
+      const tail = info.stderrTail.trim().split("\n").slice(-5).join("\n");
+      bridge.sendNotice(`${name} stopped unexpectedly (exit ${info.code ?? "signal"}).`);
+      void shutdown(1, `${name} exited (code ${info.code ?? "signal"}).${tail ? `\n${tail}` : ""}`);
+    },
+  };
+
+  let hint: string | undefined;
+  switch (def.driver) {
+    case "pi": {
+      const { PiRpcDriver } = await import("./piRpc.ts");
+      driver = new PiRpcDriver({ cwd, bin: opts.bin, args: opts.args, userAgentDir: opts.userAgentDir, baseEnv }, ui, hooks);
+      break;
+    }
+    case "claude-code": {
+      const { ClaudeCodeDriver } = await import("./claudeCode.ts");
+      driver = new ClaudeCodeDriver({ cwd, bin: opts.bin, args: opts.args, baseEnv }, ui, hooks);
+      break;
+    }
+    case "openclaw": {
+      const { AcpDriver, acpChildEnv } = await import("./acpClient.ts");
+      const { lockedDownAgentReady, PRIVATEER_OPENCLAW_AGENT } = await import("./openclawAgent.ts");
+      const command = opts.bin ?? "openclaw";
+      // The ACP bridge routes by session key, so the agent is chosen per session:
+      // ours when it is set up, else OpenClaw's default (and the note says what that means).
+      const locked = await lockedDownAgentReady(command, acpChildEnv(baseEnv));
+      const baseArgs = locked ? ["acp", "--session", `agent:${PRIVATEER_OPENCLAW_AGENT}:privateer-${termId.slice(-12)}`] : ["acp"];
+      if (!locked) hint = "Your OpenClaw config is unchanged: --setup only adds an agent beside yours, after backing the config up.";
+      driver = new AcpDriver({
+        kind: "openclaw",
+        name,
+        command,
+        baseArgs,
+        cwd,
+        args: opts.args,
+        baseEnv,
+        gateNote: locked ? OPENCLAW_LOCKED_NOTE : OPENCLAW_DEFAULT_NOTE,
+      }, ui, hooks);
+      break;
+    }
+    case "gemini": {
+      const { AcpDriver } = await import("./acpClient.ts");
+      driver = new AcpDriver({
+        kind: "gemini",
+        name,
+        command: opts.bin ?? "gemini",
+        // Default approval mode whatever the user's settings say, so auto-edit or yolo
+        // set for their own terminal use doesn't carry into a session driven remotely.
+        // The attachments folder joins the workspace: Gemini's file tools read only there.
+        baseArgs: ["--experimental-acp", "--approval-mode", "default", "--include-directories", attachDir],
+        cwd,
+        args: opts.args,
+        baseEnv,
+        gateNote: GEMINI_GATE_NOTE,
+      }, ui, hooks);
+      break;
+    }
+    case "acp": {
+      const { AcpDriver } = await import("./acpClient.ts");
+      driver = new AcpDriver({
+        kind,
+        name,
+        command: opts.bin ?? def.command,
+        baseArgs: def.baseArgs,
+        cwd,
+        args: opts.args,
+        baseEnv,
+        env: def.env,
+        install: def.install,
+        gateNote: acpGateNote(def),
+      }, ui, hooks);
+      break;
+    }
+  }
+
+  const failStart = async (message: string): Promise<never> => {
+    finished = true;
+    try { await driver?.stop(); } catch { /* never started */ }
+    bridge.dispose();
+    try { rmSync(attachDir, { recursive: true, force: true }); } catch { /* best effort */ }
+    throw new ExternalStartError(message);
+  };
+
+  try {
+    await driver!.start();
+  } catch (e) {
+    let why = (e as Error)?.message ?? String(e);
+    // --bin is a terminal flag; someone starting it from the app can't pass one, and what
+    // decides there is the PATH of the user's login shell (userShellEnv.ts).
+    if (opts.startedBy === "app") why = why.replace(/, or pass --bin with its path\./, " on this computer, so it's on the PATH your login shell sets up.");
+    await failStart(`Couldn't start ${name}: ${why}`);
+  }
+
+  relay = new RelayClient(bridge.callbacks, { termId, label });
+  bridge.attachRelay(relay);
+  try {
+    await relay.start();
+    await relay.awaitRegistered(15_000);
+  } catch (e) {
+    try { relay.stop(); } catch { /* never opened */ }
+    await failStart(`Couldn't reach the Privateer relay: ${(e as Error)?.message ?? String(e)}`);
+  }
+
+  presence();
+  // The desktop tray's Stop (presence.ts): a file it drops beside ours.
+  intervals.push(setInterval(() => {
+    if (takeStopRequest(termId)) void shutdown(0, "Stopped from the Privateer desktop app.");
+  }, 2000));
+  if (opts.attachGraceMs) {
+    timeouts.push(setTimeout(() => {
+      if (!attached && !initialSent) void shutdown(0, `Nobody opened ${name} from the app, so it was stopped.`);
+    }, opts.attachGraceMs));
+  }
+  if (opts.idleReapMs) {
+    const idle = opts.idleReapMs;
+    intervals.push(setInterval(() => {
+      if (!attached && !(driver?.running ?? false) && Date.now() - lastActive > idle) {
+        void shutdown(0, `${name} sat unused with nobody attached, so it was stopped.`);
+      }
+    }, Math.min(60_000, idle)));
+  }
+
+  return {
+    termId,
+    label,
+    name,
+    model: driver!.model,
+    gateNote: (driver as { gateNote?: string }).gateNote,
+    bundled: (driver as { bundled?: boolean }).bundled === true,
+    hint,
+    stop: (why?: string) => shutdown(0, why),
+    done,
+  };
+}
+
+/** `privateer external <agent>`: run until the agent exits, the app ends it, or Ctrl+C. */
+export async function runExternalAgent(opts: ExternalHostOptions): Promise<number> {
+  const log = opts.log ?? ((line: string) => process.stdout.write(line + "\n"));
+  let session: ExternalSession;
+  try {
+    session = await startExternalAgent({ ...opts, log, startedBy: "terminal" });
+  } catch (e) {
+    log(`${YELLOW}${(e as Error)?.message ?? String(e)}${RESET}`);
+    return 1;
+  }
+  const { name } = session;
+  if (session.bundled) log(`${DIM}No \`pi\` on your PATH, so this is the copy of Pi that comes with Privateer, using your own ~/.pi settings.${RESET}`);
+  log(`${GREEN}●${RESET} ${name} is on the relay as "${session.label}"${session.model ? ` (${session.model})` : ""}, working in ${resolve(opts.cwd)}`);
+  log(`${DIM}  Open Privateer on your phone or desktop → Agents to drive it. ${name} uses its own model settings, so Privateer's privacy protections don't cover what it sends. Ctrl+C to stop.${RESET}`);
+  if (session.gateNote) log(`${YELLOW}  ${session.gateNote}${RESET}`);
+  if (session.hint) log(`${DIM}  ${session.hint}${RESET}`);
+
+  const onSignal = () => void session.stop(`Stopping ${name}…`);
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
+  const code = await session.done;
+  process.off("SIGINT", onSignal);
+  process.off("SIGTERM", onSignal);
+  return code;
+}

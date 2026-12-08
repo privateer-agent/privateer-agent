@@ -318,10 +318,14 @@ export class RemoteBridge {
     // no-ops just satisfy Required — an interactive terminal never receives them.
     onTaskSubmit: () => {},
     onTaskSpawn: () => {},
+    // The folder picker lists folders on the harbor that spawns the agent.
+    onDirsList: () => {},
     // Channels, like routines, are owned by the harbor (its channels/run.ts config),
     // not an interactive session — the harbor's own relay handles channels_*. These
     // no-ops just satisfy Required; an interactive terminal never surfaces channels.
     onChannelsList: () => {},
+    // The outside agents a machine can start are the harbor's to list.
+    onOutsideAgentsList: () => {},
     onChannelsSave: () => {},
     onChannelsRemove: () => {},
     // MCP connectors, like channels, are managed on the harbor (the host that runs the

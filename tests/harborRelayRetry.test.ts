@@ -89,3 +89,66 @@ test("harbor relay: a harbor started signed out joins the relay once credentials
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+/**
+ * A harbor the server signed out (session_revoked, from the app's Linked Devices)
+ * used to latch itself off the relay: the user had to sign in AND restart it, and
+ * in between its status said "remote access was turned off from the app", which
+ * sent people to a switch that was never touched. Now it reports signed-out, keeps
+ * refusing the revoked credential, and reconnects on its own after a new sign-in.
+ */
+test("harbor relay: after a server revoke, a fresh sign-in reconnects without a restart", async () => {
+  const home = mkdtempSync(join(tmpdir(), "priv-relay-revoke-"));
+  const prev = process.env.PRIVATEER_HOME;
+  process.env.PRIVATEER_HOME = home;
+  const credsPath = join(home, "credentials.json");
+  const writeCreds = (n: string) =>
+    writeFileSync(
+      credsPath,
+      JSON.stringify({
+        accessToken: `access-${n}`,
+        refreshToken: `refresh-${n}`,
+        user: { id: "u-1", email: "harbor@example.test" },
+        serverBaseUrl: "http://127.0.0.1:1",
+      }),
+    );
+  writeCreds("old");
+  const harbor = new Harbor();
+  try {
+    await harbor.start();
+    await waitForSocket();
+    const internals = harbor as unknown as {
+      tick(): Promise<void>;
+      relay?: { cb: { onRevoked?: () => void } };
+    };
+    assert.notEqual(internals.relay, undefined, "signed in at start, so a relay client exists");
+
+    // The relay delivers session_revoked.
+    internals.relay!.cb.onRevoked!();
+    assert.equal(internals.relay, undefined, "the relay is dropped");
+    assert.equal(existsSync(credsPath), false, "the revoked machine login is cleared");
+
+    const revoked = await sendToHarbor({ cmd: "status" });
+    assert.equal(revoked.relay?.reason, "signed-out", "reported as signed out, not as remote access turned off");
+    assert.match(revoked.relay?.detail ?? "", /signed out/);
+
+    // The revoked credential coming back (a clear that failed) must not reconnect.
+    writeCreds("old");
+    await internals.tick();
+    assert.equal(internals.relay, undefined, "the revoked credential is not reused");
+    assert.equal((await sendToHarbor({ cmd: "status" })).relay?.reason, "signed-out");
+
+    // A new sign-in on this machine: no restart, one scheduler beat.
+    clearCredentials();
+    writeCreds("new");
+    await internals.tick();
+    assert.notEqual(internals.relay, undefined, "a fresh sign-in starts a relay client again");
+    assert.equal((await sendToHarbor({ cmd: "status" })).relay?.reason, "connecting");
+  } finally {
+    harbor.stop();
+    clearCredentials();
+    if (prev === undefined) delete process.env.PRIVATEER_HOME;
+    else process.env.PRIVATEER_HOME = prev;
+    rmSync(home, { recursive: true, force: true });
+  }
+});

@@ -186,6 +186,30 @@ test("task_spawn: a promptless spawn (New agent) signs, parses and verifies unch
   assert.equal(deriveTaskTitle(spec), "task");
 });
 
+// An outside agent rides the same signed spawn. `agent` is signed only when present, so a
+// frame from an app that predates it verifies exactly as before, and an outside-agent
+// frame can't be downgraded to a Privateer session (or swapped for another agent).
+test("task_spawn: an outside agent is signed, and the agent can't be dropped or swapped", () => {
+  pinAccountSignKey(pub(MK));
+  const spec = parseTaskSpec({ prompt: "", agent: "claude-code", cwd: "~/src/app" });
+  assert.deepEqual(spec, { prompt: "", agent: "claude-code", cwd: "~/src/app" });
+  const args = taskControlArgs(spec);
+  assert.deepEqual(args, { prompt: "", cwd: "~/src/app", model: null, tools: null, title: null, agent: "claude-code" });
+  const ts = 1_752_101_000_000;
+  const sig = sign(MK, { termId: TERM, ts, action: "task_spawn", args });
+  assert.equal(authorizeControl(TERM, "task_spawn", args, sig, ts, { strict: true }).ok, true);
+  // The relay strips `agent`: a plain Privateer spawn no longer matches the signature.
+  const ts2 = 1_752_101_100_000;
+  const sig2 = sign(MK, { termId: TERM, ts: ts2, action: "task_spawn", args });
+  assert.equal(authorizeControl(TERM, "task_spawn", taskControlArgs({ prompt: "", cwd: "~/src/app" }), sig2, ts2, { strict: true }).ok, false);
+  // …or swaps it for another agent.
+  const ts3 = 1_752_101_200_000;
+  const sig3 = sign(MK, { termId: TERM, ts: ts3, action: "task_spawn", args });
+  assert.equal(authorizeControl(TERM, "task_spawn", taskControlArgs({ ...spec, agent: "openclaw" }), sig3, ts3, { strict: true }).ok, false);
+  // A mistyped agent is dropped at parse, never signed.
+  assert.deepEqual(parseTaskSpec({ prompt: "x", agent: 7 as unknown as string }), { prompt: "x" });
+});
+
 // A live spawn only announces `task_spawned` after the child terminal actually registers on
 // the relay. awaitRegistered() is that gate: with no relay reachable it must REJECT (not hang)
 // so spawnLiveTask reports task_spawn_error instead of pointing the app at a dead terminal.

@@ -81,3 +81,33 @@ test("context frame: a near-home path is not mistaken for home", () => {
 
   assert.equal(sent[0].cwd, `${homedir()}2/work`);
 });
+
+test("context frame: an external agent is announced by kind and name, and nothing else rides along", () => {
+  const { relay, sent } = relayWithSocket();
+  relay.sendContext({ model: "anthropic:claude-x", external: { kind: "pi", name: "Pi", extra: "no" } as any });
+  assert.deepEqual(sent[0].external, { kind: "pi", name: "Pi" });
+  relay.sendContext({ external: { kind: "Bad Kind!", name: "x" } });
+  assert.equal("external" in sent[1], false, "a malformed kind is dropped, not rendered");
+  relay.sendContext({ model: "m" });
+  assert.equal("external" in sent[2], false, "a Privateer terminal never claims to be external");
+});
+
+test("outside_agents frame: ids, names and install state only, bounded; the app can ask for it again", () => {
+  const { relay, sent } = relayWithSocket();
+  relay.sendOutsideAgents([
+    { kind: "codex", name: "Codex", source: "preset", installed: false, install: "npm install -g @agentclientprotocol/codex-acp" },
+    { kind: "my-harness", name: "Mine", source: "custom", installed: true },
+    ...Array.from({ length: 80 }, (_, i) => ({ kind: `k${i}`, name: "n".repeat(100), source: "custom", installed: true })),
+  ]);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].type, "outside_agents");
+  assert.equal(sent[0].agents.length, 64);
+  assert.deepEqual(sent[0].agents[0], { kind: "codex", name: "Codex", source: "preset", installed: false, install: "npm install -g @agentclientprotocol/codex-acp" });
+  assert.deepEqual(sent[0].agents[1], { kind: "my-harness", name: "Mine", source: "custom", installed: true });
+  assert.ok(sent[0].agents[2].name.length <= 40);
+
+  let asked = 0;
+  const r: any = new RelayClient({ onOutsideAgentsList: () => { asked++; } } as any, { termId: "routines-1", label: "Harbor" });
+  r.handle(Buffer.from(JSON.stringify({ type: "outside_agents_list" })));
+  assert.equal(asked, 1);
+});

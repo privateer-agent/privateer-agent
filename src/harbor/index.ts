@@ -25,6 +25,8 @@ import { modelRegistryOf } from "../providers/piAuthStore.ts";
 import { resolveDefaultModel } from "../providers/defaultModel.ts";
 import { RelayClient, type TaskSpec } from "../remote/relayClient.ts";
 import { createLiveTaskSession, type LiveTaskHandle } from "../remote/liveTaskSession.ts";
+import { expandSpawnCwd, listFolders } from "../remote/folderBrowse.ts";
+import { resolveAgent } from "../external/catalog.ts";
 import { makeRoutinesControl } from "../remote/routinesControl.ts";
 import { makeChannelsControl } from "../remote/channelsControl.ts";
 import { makeMcpControl, mergeSealedMcpSecrets } from "../remote/mcpControl.ts";
@@ -37,7 +39,7 @@ import { openJsonFromApp } from "../crypto/terminalUnseal.ts";
 import { verifyChannelSave } from "../crypto/accountVerify.ts";
 import { loadAccountSignKey, loadLastControlTs, saveLastControlTs } from "../crypto/accountTrust.ts";
 import { authorizeControl, controlRequiresFreshTs } from "../remote/controlAuth.ts";
-import { hasCredentials, revokeLocalSessions, revokeAccountSession, apiRequest, acquireAccountCredential, handleServerRevoke } from "../auth/privateer.ts";
+import { hasCredentials, loadCredentials, revokeLocalSessions, revokeAccountSession, apiRequest, acquireAccountCredential, handleServerRevoke } from "../auth/privateer.ts";
 import {
   loadRoutines,
   upsertRoutine,
@@ -252,6 +254,11 @@ function routineSource(routine: Routine): OutboxSource {
 // undefined → null, so the recursive-key-sorted JSON both sides sign is identical. A
 // mismatch here fails the signature and the task is refused (fail-closed). Exported so
 // the test pins the exact shape the app must sign.
+//
+// `agent` (an outside agent to spawn) is the one key signed ONLY when present: adding it
+// as `agent: null` to every frame would fail every signature from an app that predates
+// it. An older harbor drops the key it doesn't know, re-derives args without it, and so
+// refuses a frame that asked for an outside agent rather than starting our own instead.
 export function taskControlArgs(spec: TaskSpec): Record<string, unknown> {
   return {
     prompt: spec.prompt,
@@ -259,6 +266,7 @@ export function taskControlArgs(spec: TaskSpec): Record<string, unknown> {
     model: spec.model ?? null,
     tools: spec.tools ?? null,
     title: spec.title ?? null,
+    ...(spec.agent ? { agent: spec.agent } : {}),
   };
 }
 
@@ -270,6 +278,13 @@ export class Harbor {
   private relay?: RelayClient;
   private controllerAttached = false;
   private relayTerminated = false;
+  // Set when the server signed this machine out (onRevoked): the tokens of the
+  // credential it revoked. Unlike relayTerminated this is not a latch. The harbor
+  // stays off the relay while there is no credential, or only that dead one (a
+  // clear that failed), and reconnects by itself once a NEW sign-in lands: from the
+  // app's Agent menu, its auto-link, or /login. Before, a revoke needed a sign-in
+  // AND a harbor restart, and the status in between blamed the remote-access switch.
+  private revokedSession?: { accessToken: string; refreshToken: string };
   // Harbor hosted mode: last time a controller attached or a routine ran. Drives
   // idle-suspend (no `controller_detached` frame exists, so we gate on inactivity
   // + no live work rather than on controllerAttached, which never resets while the
@@ -389,6 +404,12 @@ export class Harbor {
     // `relay` delivery — so the "Privateer Local Harbor" terminal is always reachable
     // from the app for management (including creating the very first routine).
     if (!hasCredentials()) return;
+    if (this.revokedSession) {
+      // Still the credential the server revoked: connecting would only be refused.
+      if (this.holdsRevokedCredential()) return;
+      this.revokedSession = undefined;
+      log("signed in again after the revoke — reconnecting remote access");
+    }
     // …unless this machine says remote access is off. Checked HERE, beside the
     // credential, because both are conditions on being reachable rather than on
     // being useful: a harbor refused a socket still fires every routine on its
@@ -423,6 +444,9 @@ export class Harbor {
         // → null), matching the app's signer.
         onTaskSubmit: (spec, sig, ts) => {
           const msg = this.guardControl("task_submit", taskControlArgs(spec), sig, ts, () => {
+            // An outside agent is driven live or not at all: there is nobody to approve its
+            // calls in a background run.
+            if (spec.agent) return "Outside agents can't run as background tasks. Start one as a live agent instead.";
             void this.runTask(spec);
             return `Task "${deriveTaskTitle(spec)}" accepted — running now; the result will appear in your app.`;
           });
@@ -432,11 +456,23 @@ export class Harbor {
           const msg = this.guardControl("task_spawn", taskControlArgs(spec), sig, ts, () => this.spawnLiveTask(spec));
           if (msg) this.relay?.sendNotice(msg);
         },
+        // The app's folder picker (choosing where a spawned agent works). Read-only,
+        // but account-signed like every other control frame so the relay can't walk
+        // this machine's folders by itself; a refusal is answered in the reply, not as
+        // a notice, so the picker can show it where the list would have been.
+        onDirsList: (id, path, sig, ts) => {
+          const auth = authorizeControl(routineRelayId(), "dirs_list", { path }, sig, ts, { strict: controlRequiresFreshTs("dirs_list") });
+          if (!auth.ok) { this.relay?.sendDirsResult(id, { ok: false, error: auth.message ?? "Refused." }); return; }
+          this.markActivity();
+          const res = listFolders(path);
+          this.relay?.sendDirsResult(id, res.ok ? { ok: true, ...res.listing } : res);
+        },
         // Channel management from the app. `save` has its own signed verify (it also
         // carries sealed secrets — applyChannelSave); `remove` is account-signed here
         // (H2 — a forged removal is a DoS). Then channelsControl writes config.json and
         // re-pushes the list.
         onChannelsList: () => this.pushChannels(),
+        onOutsideAgentsList: () => this.pushOutsideAgents(),
         onChannelsSave: (draft, sealedSecrets, sig, ts) => this.pushChannels(this.applyChannelSave(draft, sealedSecrets, sig, ts)),
         onChannelsRemove: (platform, sig, ts) => this.pushChannels(this.guardControl("channels_remove", { platform }, sig, ts, () => this.channels.remove(platform as any).message)),
         // MCP connector management from the app. `save` has its own signed verify (it
@@ -465,17 +501,20 @@ export class Harbor {
           log("relay terminated from the app; staying offline until the harbor restarts");
         },
         // The account signed this harbor out server-side (revoked from the app's Linked
-        // Devices). Beyond ending remote access (onTerminate), this wipes the machine
-        // login: drop the relay and clear credentials, so routines/tasks stop cleanly
-        // instead of dead-ending on a 401 each run. Stays idle until you /login on this
-        // machine and restart the harbor (the relayTerminated guard, as with onTerminate).
+        // Devices). This wipes the machine login: drop the relay and clear credentials,
+        // so routines/tasks stop cleanly instead of dead-ending on a 401 each run. It
+        // is NOT a latch like onTerminate: the next sign-in on this machine brings the
+        // relay back by itself (syncRelay, via tick or the app's `reload` nudge).
         onRevoked: () => {
-          this.relayTerminated = true;
+          const revoked = loadCredentials();
+          this.revokedSession = revoked
+            ? { accessToken: revoked.accessToken, refreshToken: revoked.refreshToken }
+            : { accessToken: "", refreshToken: "" };
           this.controllerAttached = false;
           this.relay?.stop();
           this.relay = undefined;
           handleServerRevoke();
-          log("account signed out from the app (session revoked) — cleared credentials; idle until you run /login on this machine and restart the harbor");
+          log("account signed out from the app (session revoked) — cleared credentials; remote access reconnects once this machine signs in again (Agent → Sign In to the Agent…, or /login)");
         },
         onStatus: (text) => log(`relay: ${text}`),
         onDisconnected: () => {
@@ -489,6 +528,23 @@ export class Harbor {
     );
     void this.relay.start();
     log("relay connection starting (account signed in — routines terminal reachable from the app)");
+  }
+
+  // The outside agents this machine can start, and which are installed (found on the
+  // user's login-shell PATH, the one a spawn would use). Ids and names only: a custom
+  // agent's command line and env stay on this computer. Never on hosted Harbor, which
+  // has none of the person's agents or accounts.
+  private pushOutsideAgents(): void {
+    if (isHosted()) return;
+    void (async () => {
+      try {
+        const { userShellEnv } = await import("../external/userShellEnv.ts");
+        const { listAgentsForApp } = await import("../external/catalog.ts");
+        this.relay?.sendOutsideAgents(listAgentsForApp(await userShellEnv()));
+      } catch (e) {
+        log(`couldn't list outside agents: ${(e as Error).message}`);
+      }
+    })();
   }
 
   // Push the current routines list to an attached controller (its routines
@@ -635,6 +691,8 @@ export class Harbor {
     this.pushChannels();
     // …and the workflows manager.
     this.pushWorkflows();
+    // …and the outside agents this machine can start (the harbor menu, the spawn sheet).
+    this.pushOutsideAgents();
     const pending = drainPendingRelay();
     if (pending.length === 0) return;
     log(`controller attached — flushing ${pending.length} pending routine result(s)`);
@@ -1062,7 +1120,12 @@ export class Harbor {
   // collides with routine ids, which are uuids).
   async runTask(spec: TaskSpec): Promise<void> {
     const config = loadHarborConfig();
-    const cwd = spec.cwd && spec.cwd.trim() ? spec.cwd : process.cwd();
+    // `~/…` is the app's form for a folder (it only sees home-collapsed paths).
+    let cwd: string;
+    try { cwd = expandSpawnCwd(spec.cwd, process.cwd()); } catch (e) {
+      this.relay?.sendNotice(`Task "${deriveTaskTitle(spec)}" not started: ${(e as Error).message}`);
+      return;
+    }
     const modelSpec = spec.model && spec.model.trim() ? spec.model : config.defaultModel;
     const title = deriveTaskTitle(spec);
     const key = `task:${title}`;
@@ -1106,6 +1169,7 @@ export class Harbor {
   // sendTaskSpawned so it can attach and drive. Returns an immediate ack for the notice.
   // The signed-frame gate (guardControl) already ran before this is called.
   private spawnLiveTask(spec: TaskSpec): string {
+    if (spec.agent) return this.spawnExternal(spec);
     void (async () => {
       try {
         const handle = await createLiveTaskSession(spec, {
@@ -1146,6 +1210,63 @@ export class Harbor {
     })();
     const title = deriveTaskTitle(spec);
     return `Spawning a live session "${title}" — it'll open in your app in a moment.`;
+  }
+
+  // Start ANOTHER vendor's agent (a built-in, a preset ACP agent, or one the person added
+  // on this computer: external/catalog.ts) on its own relay
+  // terminal, the same session `privateer external <agent>` runs in a terminal
+  // (external/host.ts). It inherits the user's login-shell environment, not ours
+  // (userShellEnv.ts): the harbor runs under launchd/systemd with a bare PATH and
+  // Privateer's own variables, and the agent needs neither. Reaped like a live spawn when
+  // nobody attaches, and after a while unused; never on a fixed lifetime, because it
+  // isn't running on the account meter and a long piece of work shouldn't be cut off.
+  private spawnExternal(spec: TaskSpec): string {
+    const def = resolveAgent(spec.agent ?? "");
+    void (async () => {
+      try {
+        if (!def) throw new Error(`this computer's Privateer doesn't know an agent called "${spec.agent}". Update it, or pick another agent.`);
+        const kind = def.kind;
+        const cwd = expandSpawnCwd(spec.cwd, process.cwd());
+        const { userShellEnv } = await import("../external/userShellEnv.ts");
+        const { startExternalAgent } = await import("../external/host.ts");
+        const baseEnv = await userShellEnv();
+        const name = def.name;
+        const title = spec.title && spec.title.trim() ? spec.title.trim() : "";
+        const session = await startExternalAgent({
+          kind,
+          cwd,
+          label: title ? `${name}: ${title}`.slice(0, 60) : name,
+          baseEnv,
+          userAgentDir: baseEnv.PI_CODING_AGENT_DIR,
+          startedBy: "app",
+          initialPrompt: spec.prompt,
+          attachGraceMs: 180_000,
+          idleReapMs: 30 * 60_000,
+          log: (line) => log(`external ${kind}: ${line.replace(/\x1b\[[0-9;]*m/g, "")}`),
+          onClosed: (id) => this.liveTasks.delete(id),
+          onResult: ({ title: t, status, content }) => {
+            void (async () => {
+              const at = new Date().toISOString();
+              const body = redactText(content, collectSecrets(loadHarborConfig().providers));
+              const source: OutboxSource = { prompt: spec.prompt, cwd: spec.cwd };
+              if (!(await this.postOutbox(t, at, status, body, "task", [], source))) {
+                addPendingCloud({ routine: t, at, status, content: body, kind: "task", source });
+              }
+            })();
+          },
+        });
+        this.liveTasks.set(session.termId, { termId: session.termId, label: session.label, stop: () => session.stop() });
+        this.relay?.sendTaskSpawned(session.termId, session.label);
+        log(`outside agent spawned: ${session.termId} (${session.label})`);
+      } catch (e) {
+        const reason = (e as Error).message;
+        log(`Couldn't start an outside agent: ${reason}`);
+        this.relay?.sendTaskSpawnError(reason);
+        this.relay?.sendNotice(`Couldn't start the agent: ${reason}`);
+      }
+    })();
+    const shown = def?.name ?? spec.agent;
+    return `Starting ${shown} on this computer — it'll open in your app in a moment.`;
   }
 
   // Run a saved workflow graph to completion (workflows_run / the injected runNow). The
@@ -1314,6 +1435,17 @@ export class Harbor {
         };
       }
       const signedIn = hasCredentials();
+      if (this.revokedSession && (!signedIn || this.holdsRevokedCredential())) {
+        // Reported as signed out, because that is what it is and what fixes it: the
+        // remote-access switch is untouched, and pointing at it sent people to the
+        // wrong screen.
+        return {
+          termId,
+          connected: false,
+          reason: "signed-out",
+          detail: "this computer was signed out from the app — sign in again (Agent → Sign In to the Agent…, or `privateer` and /login)",
+        };
+      }
       return {
         termId,
         connected: false,
@@ -1336,6 +1468,16 @@ export class Harbor {
       };
     }
     return { termId, connected: true, upSec: conn.upSec, quietSec: conn.quietSec };
+  }
+
+  // The credential on disk is the one the server revoked (its clear failed, or
+  // nothing has replaced it yet). A refresh rotates both tokens, so a match on
+  // either one is the same dead login.
+  private holdsRevokedCredential(): boolean {
+    const r = this.revokedSession;
+    const c = loadCredentials();
+    if (!r || !c) return false;
+    return (!!r.accessToken && c.accessToken === r.accessToken) || (!!r.refreshToken && c.refreshToken === r.refreshToken);
   }
 
   private persistRun(id: string, patch: Partial<Routine>): void {

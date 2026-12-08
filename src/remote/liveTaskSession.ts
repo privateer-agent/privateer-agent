@@ -20,10 +20,11 @@ import { agentVersion } from "../config/version.ts";
 import { createEngineEventAdapter } from "../bridge/engineAdapter.ts";
 import { isRemoteUnsafeTool, type GateController } from "../ext/permissionGate.ts";
 import { moatResourceOptions } from "../config/moat.ts";
-import { rememberAccountCredential, persistAccountCredential, dropPersistedAccountCredential, ensureAccountArmed } from "../providers/account.ts";
+import { rememberAccountCredential, persistAccountCredential, dropPersistedAccountCredential, ensureAccountArmed, resolveAccountModel } from "../providers/account.ts";
 // Pi-free static graph by design — see the header of piAuthStore.ts.
 import { modelRegistryOf } from "../providers/piAuthStore.ts";
 import { RelayClient, type TaskSpec } from "./relayClient.ts";
+import { expandSpawnCwd } from "./folderBrowse.ts";
 import { RemoteBridge } from "./remoteBridge.ts";
 import { transcriptSnapshot, type SnapshotEntry } from "./transcriptSnapshot.ts";
 import { AttachmentStore, type StoredAttachment } from "../util/attachmentStore.ts";
@@ -66,7 +67,10 @@ const MAX_LIFETIME_MS = 30 * 60_000; // 30 min absolute cap
 const REGISTER_TIMEOUT_MS = 20_000;
 
 export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps): Promise<LiveTaskHandle> {
-  const cwd = spec.cwd && spec.cwd.trim() ? spec.cwd : process.cwd();
+  // The app names a folder `~/…` (all it ever sees is home-collapsed paths), so expand
+  // it here; a folder that isn't there fails the spawn with that reason rather than
+  // starting an agent whose every tool errors.
+  const cwd = expandSpawnCwd(spec.cwd, process.cwd());
   const modelSpec = spec.model && spec.model.trim() ? spec.model : deps.defaultModel;
   const title = spec.title && spec.title.trim() ? spec.title.trim() : "";
   const termId = `task-${randomUUID()}`;
@@ -278,7 +282,12 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
   // just spawned + closes the relay), or a throw would leak an orphaned account "device"
   // until its token TTL. Everything post-account-spawn runs under one guard.
   try {
-  const model = (modelRegistryOf(services) as any).find(provider, modelId);
+  // The account channel can reach the registry after this point (a sealed model before
+  // its shim is up, or a catalog entry newer than the on-disk cache), so a `privateer/*`
+  // miss refreshes and retries before giving up. See resolveAccountModel.
+  const model = provider === "privateer"
+    ? await resolveAccountModel(services, modelId)
+    : (modelRegistryOf(services) as any).find(provider, modelId);
   if (!model) {
     throw new Error(`model ${provider}/${modelId} not found`);
   }

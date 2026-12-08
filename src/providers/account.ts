@@ -44,7 +44,7 @@ import {
   zdrOptedOut,
 } from "./zdrSession.ts";
 import { visionInput } from "./vision.ts";
-import { piAuthStore } from "./piAuthStore.ts";
+import { piAuthStore, modelRegistryOf } from "./piAuthStore.ts";
 import {
   sealedEnabled,
   sealedProviderFor,
@@ -598,6 +598,49 @@ export async function fetchAccountCatalog(): Promise<AccountModelInfo[]> {
 // Back-compat id-only view over fetchAccountCatalog (registerProvider only needs ids).
 export async function fetchAccountModels(): Promise<string[]> {
   return (await fetchAccountCatalog()).map((m) => m.id);
+}
+
+// Resolve an account-channel model for a session that is about to be built, even when
+// the model only reaches the registry late.
+//
+// makeAccountProvider registers the SEED catalog (DEFAULT_MODELS + the on-disk cache)
+// synchronously, then re-registers twice in the background: once the sealed shim is
+// listening (which is what makes `phala/*` servable) and once the live `/api/models`
+// fetch lands. A caller that resolves its model right after createAgentSessionServices
+// — a live task spawned from the app — can get there first. Worse, the late
+// re-registrations can't help it: before the session binds, Pi QUEUES an extension's
+// registerProvider (runtime.pendingProviderRegistrations) and only flushes it in
+// bindCore, so the registry the caller reads never sees them. That is how a model the
+// app had just offered — a new catalog entry the cache didn't have yet, or a sealed
+// model before the shim was up — failed with "model privateer/… not found".
+//
+// So on a miss: bring up the shim, refresh the live catalog (which rewrites the cache
+// seedCatalogIds reads), and register straight into the session's model runtime. The
+// seed is re-read rather than the fetch result used directly so a failed fetch — which
+// falls back to DEFAULT_MODELS alone — can never shrink the registry below what it
+// already held. A model still absent after that is genuinely not servable here, and
+// the caller reports it as before.
+export async function resolveAccountModel(
+  services: { modelRuntime?: unknown } | null | undefined,
+  modelId: string,
+): Promise<unknown> {
+  const registry = modelRegistryOf(services);
+  const found = registry.find("privateer", modelId);
+  if (found) return found;
+  if (sealedEnabled() && !sealedShimBase()) {
+    try {
+      await ensureSealedShim();
+    } catch {
+      /* no shim → sealed models stay unservable, which the lookup below reports */
+    }
+  }
+  await fetchAccountCatalog();
+  const runtime = services?.modelRuntime as
+    | { registerProvider?: (name: string, config: unknown) => void }
+    | undefined;
+  if (typeof runtime?.registerProvider !== "function") return undefined;
+  runtime.registerProvider("privateer", accountProviderConfig(seedCatalogIds()));
+  return registry.find("privateer", modelId);
 }
 
 // The device-code verification link, as an ABSOLUTE url.

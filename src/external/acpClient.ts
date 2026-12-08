@@ -1,0 +1,523 @@
+// A general Agent Client Protocol driver: any agent that speaks ACP over stdio, put on
+// the relay. OpenClaw (`openclaw acp`) was the first; Gemini CLI, the preset agents
+// (Codex, Cursor, OpenCode, …) and the person's own custom agents all run through it
+// (catalog.ts holds their command lines).
+//
+// ACP is JSON-RPC 2.0, one message per line. The client (us) sends `initialize`,
+// `session/new` and one `session/prompt` per turn — the prompt's RESPONSE is the end of
+// the turn, carrying a stopReason — plus a `session/cancel` notification to stop. The
+// agent streams `session/update` notifications (message and thought chunks, tool calls
+// and their updates, the command list) and may ask `session/request_permission`.
+//
+// The protocol is hand-rolled rather than run through the ACP library Privateer uses
+// for its own server (@zed-industries/agent-client-protocol 0.4.5): that version
+// validates every update against its own schema and rejects the newer update types
+// agents send (OpenClaw's usage_update, session_info_update). This side only needs
+// the handful of messages above, and ignores what it doesn't know.
+//
+// What ACP does NOT give us is a gate on every tool call. An agent asks permission
+// only where its own policy wants a person; everything else it runs. So for an ACP
+// agent, Privateer's approvals cover exactly what the agent puts up for approval, and
+// the driver's `gateNote` says that in words the host shows the person driving.
+//
+// One prompt at a time: ACP has no steering, so a message sent mid-turn is held and
+// sent when the turn ends, and the app sees one turn for the lot.
+
+import { spawn, type ChildProcess } from "node:child_process";
+import { emptyUsage, type EngineEvent, type UsageTotals } from "../engine/events.ts";
+import type { DriverHooks, ExternalDriver, ExternalKind, ExternalUi } from "./types.ts";
+
+const MAX_TOOL_TEXT = 64 * 1024;
+const STDERR_TAIL = 4000;
+const STOP_GRACE_MS = 3000;
+const START_TIMEOUT_MS = 60_000;
+const PROTOCOL_VERSION = 1;
+
+export interface AcpDriverOptions {
+  kind: ExternalKind;
+  /** The agent's name, for messages ("OpenClaw"). */
+  name: string;
+  /** The executable, and the arguments that put it in ACP mode. */
+  command: string;
+  baseArgs: string[];
+  cwd: string;
+  /** Extra arguments after baseArgs. */
+  args?: string[];
+  /** What Privateer's approvals do and don't cover for this agent, shown to the person driving. */
+  gateNote?: string;
+  /** Test seam. */
+  spawnImpl?: typeof spawn;
+  /** The environment the child inherits from: the user's own. */
+  baseEnv?: NodeJS.ProcessEnv;
+  /** Set on top of baseEnv (a custom agent's own variables). PRIVATEER_* never passes. */
+  env?: Record<string, string>;
+  /** How to install it, named when the command isn't found. */
+  install?: string;
+}
+
+export function acpChildEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(base)) {
+    if (k.startsWith("PRIVATEER_")) continue;
+    env[k] = v;
+  }
+  return env;
+}
+
+// Session modes that act without asking. An agent whose user left it in one of these
+// for their own terminal use would otherwise run every command a phone sends it
+// without a single approval; ACP lets the client pick the mode, so we pick one that asks.
+const NO_ASK_MODE = /yolo|bypass|full[-_ ]?access|danger|auto[-_ ]?approve|accept[-_ ]?all|allow[-_ ]?all|never[-_ ]?ask|no[-_ ]?confirm|unrestricted|skip[-_ ]?permission/i;
+// Modes that ask, most usual first.
+const ASKING_MODES = ["default", "ask", "normal", "manual", "suggest", "read-only", "readonly", "read_only"];
+
+export interface AcpModeChoice {
+  /** The mode to switch to, when the current one acts without asking and one that asks exists. */
+  switchTo?: string;
+  /** The current mode acts without asking and there is nothing safer to switch to. */
+  stuckIn?: string;
+}
+
+/**
+ * What to do about a session's mode (session/new's `modes`). Exported for the test.
+ * Only ever moves AWAY from a mode that doesn't ask; a mode that asks is left alone.
+ */
+export function chooseSafeMode(modes: unknown): AcpModeChoice {
+  const m = modes as { currentModeId?: unknown; availableModes?: unknown } | null | undefined;
+  const current = typeof m?.currentModeId === "string" ? m.currentModeId : "";
+  const available = Array.isArray(m?.availableModes)
+    ? (m!.availableModes as any[]).filter((x) => x && typeof x.id === "string").map((x) => ({ id: x.id as string, name: typeof x.name === "string" ? x.name : "" }))
+    : [];
+  const cur = available.find((x) => x.id === current);
+  const noAsk = (x: { id: string; name: string }) => NO_ASK_MODE.test(x.id) || NO_ASK_MODE.test(x.name);
+  if (!current || !noAsk(cur ?? { id: current, name: "" })) return {};
+  for (const want of ASKING_MODES) {
+    const hit = available.find((x) => x.id.toLowerCase() === want && !noAsk(x));
+    if (hit) return { switchTo: hit.id };
+  }
+  return { stuckIn: cur?.name || current };
+}
+
+/**
+ * The name and input Privateer's classifier judges for a permission request. An ACP
+ * tool call's `kind` is the agent's own description, so it only ever picks the label:
+ * nothing here can make a request pass silently that the agent itself wanted a person
+ * for — execute reads as a command, everything else as an unknown tool tagged with the
+ * agent's name (so a title like "read" can't land on one of our read-only builtins),
+ * and both ask.
+ */
+export function acpGateView(toolCall: any, agentName = "agent"): { name: string; input: unknown } {
+  const raw = toolCall?.rawInput && typeof toolCall.rawInput === "object" ? toolCall.rawInput : {};
+  const title = typeof toolCall?.title === "string" && toolCall.title.trim() ? toolCall.title.trim() : "tool";
+  if (toolCall?.kind === "execute") {
+    const command = typeof raw.command === "string" && raw.command ? raw.command : title;
+    return { name: "bash", input: { command } };
+  }
+  return { name: `${title} (${agentName})`, input: raw };
+}
+
+/** The option to send for a decision. Never one that grants lasting trust. */
+export function pickOption(options: unknown, allow: boolean): string | undefined {
+  const list = Array.isArray(options) ? options : [];
+  const find = (kind: string) => list.find((o: any) => o?.kind === kind && typeof o.optionId === "string")?.optionId;
+  return allow ? find("allow_once") : (find("reject_once") ?? find("reject_always"));
+}
+
+function contentText(content: unknown, rawOutput?: unknown): string {
+  const parts: string[] = [];
+  if (Array.isArray(content)) {
+    for (const c of content) {
+      const inner = (c as any)?.type === "content" ? (c as any).content : c;
+      if (inner?.type === "text" && typeof inner.text === "string") parts.push(inner.text);
+      else if ((c as any)?.type === "diff" && typeof (c as any).path === "string") parts.push(`[changed ${(c as any).path}]`);
+    }
+  }
+  if (!parts.length && rawOutput !== undefined && rawOutput !== null) {
+    if (typeof rawOutput === "string") parts.push(rawOutput);
+    else {
+      try { parts.push(JSON.stringify(rawOutput)); } catch { /* unprintable */ }
+    }
+  }
+  return parts.join("\n").slice(0, MAX_TOOL_TEXT);
+}
+
+function rpcErrorText(err: any): string {
+  const msg = typeof err?.message === "string" ? err.message : "error";
+  const detail = typeof err?.data === "string" ? err.data : typeof err?.data?.details === "string" ? err.data.details : undefined;
+  return (detail && detail !== msg ? `${msg}: ${detail}` : msg).slice(0, 500);
+}
+
+export class AcpDriver implements ExternalDriver {
+  private child?: ChildProcess;
+  private buf = "";
+  private stderrTail = "";
+  private seq = 0;
+  private readonly waiting = new Map<number, (msg: any) => void>();
+  private readonly dialogs = new Map<string | number, AbortController>();
+  private readonly toolNames = new Map<string, string>();
+  // Calls this side already closed (a denied approval), so a late update from the agent
+  // doesn't close them twice.
+  private readonly closedTools = new Set<string>();
+  // Calls announced by a tool_call update that haven't started running: the ones an
+  // approval request may be about. OpenClaw sends the call, then asks under a
+  // different id; without this the app showed one command as two rows.
+  private readonly awaitingStart = new Set<string>();
+  // Approval id → the announced call it is about.
+  private readonly permAlias = new Map<string, string>();
+  private stopping = false;
+  private exited = false;
+  private sessionId?: string;
+  private _model?: string;
+  private _commands: { name: string; description?: string }[] = [];
+  private _running = false;
+  private readonly held: string[] = [];
+  private aborting = false;
+  private turnUsage: UsageTotals = emptyUsage();
+  // Said to the person driving when the session's mode had to be changed, or couldn't be.
+  private modeNote?: string;
+
+  constructor(private readonly opts: AcpDriverOptions, private readonly ui: ExternalUi, private readonly hooks: DriverHooks) {}
+
+  get kind(): ExternalKind { return this.opts.kind; }
+  get model(): string | undefined { return this._model; }
+  get running(): boolean { return this._running; }
+  get commands(): { name: string; description?: string }[] { return this._commands; }
+  get gateNote(): string | undefined {
+    return [this.opts.gateNote, this.modeNote].filter(Boolean).join(" ") || undefined;
+  }
+
+  async start(): Promise<void> {
+    const env = acpChildEnv({ ...(this.opts.baseEnv ?? process.env), ...(this.opts.env ?? {}) });
+    const bin = this.opts.command;
+    const child = (this.opts.spawnImpl ?? spawn)(bin, [...this.opts.baseArgs, ...(this.opts.args ?? [])], {
+      cwd: this.opts.cwd,
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    this.child = child;
+    const spawned = new Promise<void>((resolve, reject) => {
+      child.once("spawn", () => resolve());
+      child.once("error", (err: NodeJS.ErrnoException) => {
+        reject(err.code === "ENOENT" ? new Error(`Couldn't find \`${bin}\`. Install ${this.opts.name}${this.opts.install ? ` (${this.opts.install})` : ""}, or pass --bin with its path.`) : err);
+      });
+    });
+    child.stdout!.setEncoding("utf8");
+    child.stdout!.on("data", (chunk: string) => this.onStdout(chunk));
+    child.stderr!.setEncoding("utf8");
+    child.stderr!.on("data", (chunk: string) => {
+      this.stderrTail = (this.stderrTail + chunk).slice(-STDERR_TAIL);
+    });
+    child.stdin!.on("error", () => { /* EPIPE after exit: reported by the exit handler */ });
+    child.once("exit", (code, signal) => this.onExit(code, signal));
+    await spawned;
+
+    const init = await this.call("initialize", {
+      protocolVersion: PROTOCOL_VERSION,
+      // Nothing offered: the agent works on its own disk with its own tools, and every
+      // file or terminal it would route through us is one more thing to gate.
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      clientInfo: { name: "privateer", version: "1" },
+    }, START_TIMEOUT_MS);
+    if (init.error) throw new Error(`${this.opts.name} refused to start: ${rpcErrorText(init.error)}${this.stderrHint()}`);
+    const info = init.result?.agentInfo;
+    if (typeof info?.version === "string" && info.version) this._model = `${this.opts.name} ${info.version}`;
+
+    const sess = await this.call("session/new", { cwd: this.opts.cwd, mcpServers: [] }, START_TIMEOUT_MS);
+    if (sess.error) {
+      const why = rpcErrorText(sess.error);
+      // Signing in may open a browser or ask questions: that belongs in a terminal on
+      // this computer, not on a phone.
+      const signIn = /auth|sign.?in|log.?in|credential/i.test(why) ? ` Run \`${bin}\` once in a terminal on this computer to sign in, then try again.` : "";
+      throw new Error(`${this.opts.name} couldn't open a session: ${why}.${signIn}${this.stderrHint()}`);
+    }
+    if (typeof sess.result?.sessionId !== "string") throw new Error(`${this.opts.name} opened no session.`);
+    this.sessionId = sess.result.sessionId;
+    const current = sess.result?.models?.currentModelId;
+    if (typeof current === "string" && current) this._model = current;
+
+    const mode = chooseSafeMode(sess.result?.modes);
+    if (mode.switchTo) {
+      const res = await this.call("session/set_mode", { sessionId: this.sessionId, modeId: mode.switchTo }, START_TIMEOUT_MS);
+      if (res.error) {
+        // Better not to start than to hand a phone an agent that asks nothing.
+        throw new Error(`${this.opts.name} opened in a mode that runs everything without asking ("${sess.result.modes.currentModeId}"), and wouldn't switch to "${mode.switchTo}": ${rpcErrorText(res.error)}`);
+      }
+      this.modeNote = `${this.opts.name} was set to run everything without asking ("${sess.result.modes.currentModeId}"); this session uses its "${mode.switchTo}" mode instead.`;
+    } else if (mode.stuckIn) {
+      this.modeNote = `${this.opts.name} is in its "${mode.stuckIn}" mode, which runs everything without asking, and offers no mode that asks. Nothing it does will come to you for approval.`;
+    }
+  }
+
+  async prompt(text: string): Promise<void> {
+    if (!this.child || this.exited || !this.sessionId) {
+      this.emit({ type: "error", error: `${this.opts.name} isn't running.` });
+      return;
+    }
+    if (this._running) {
+      this.held.push(text);
+      return;
+    }
+    this._running = true;
+    this.aborting = false;
+    this.turnUsage = emptyUsage();
+    void this.runTurns(text);
+  }
+
+  async abort(): Promise<void> {
+    if (!this._running || !this.sessionId) return;
+    this.aborting = true;
+    this.held.length = 0;
+    for (const ac of this.dialogs.values()) ac.abort();
+    this.notify("session/cancel", { sessionId: this.sessionId });
+  }
+
+  async stop(): Promise<void> {
+    if (!this.child || this.exited || this.stopping) return;
+    this.stopping = true;
+    for (const ac of this.dialogs.values()) ac.abort();
+    const done = new Promise<void>((resolve) => this.child!.once("exit", () => resolve()));
+    try { this.child.stdin!.end(); } catch { /* already closed */ }
+    const timer = setTimeout(() => { try { this.child?.kill("SIGTERM"); } catch { /* gone */ } }, STOP_GRACE_MS);
+    await done;
+    clearTimeout(timer);
+  }
+
+  /** One app turn: this prompt, then whatever was held while it ran. */
+  private async runTurns(first: string): Promise<void> {
+    let text: string | undefined = first;
+    let stopReason = "end_turn";
+    while (text !== undefined) {
+      const res = await this.call("session/prompt", { sessionId: this.sessionId, prompt: [{ type: "text", text }] });
+      if (this.exited) return; // onExit already ended the turn
+      if (res.error) {
+        if (this.aborting) break;
+        this._running = false;
+        this.held.length = 0;
+        this.emit({ type: "error", error: `${this.opts.name}: ${rpcErrorText(res.error)}` });
+        return;
+      }
+      stopReason = typeof res.result?.stopReason === "string" ? res.result.stopReason : "end_turn";
+      if (stopReason === "cancelled" || this.aborting) break;
+      text = this.held.shift();
+      if (text !== undefined) this.emit({ type: "step-finish" });
+    }
+    this._running = false;
+    this.held.length = 0;
+    if (this.aborting || stopReason === "cancelled") {
+      this.aborting = false;
+      this.emit({ type: "aborted" });
+    } else if (stopReason === "refusal") {
+      this.emit({ type: "error", error: `${this.opts.name} declined to answer.` });
+    } else {
+      this.emit({ type: "finish", usage: this.turnUsage, finishReason: stopReason });
+    }
+  }
+
+  // ── protocol ────────────────────────────────────────────────────────────────
+
+  private call(method: string, params: unknown, timeoutMs?: number): Promise<any> {
+    if (!this.child || this.exited) return Promise.resolve({ error: { message: `${this.opts.name} isn't running` } });
+    const id = ++this.seq;
+    return new Promise((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      this.waiting.set(id, (msg) => {
+        if (timer) clearTimeout(timer);
+        resolve(msg);
+      });
+      if (timeoutMs) {
+        timer = setTimeout(() => {
+          if (this.waiting.delete(id)) resolve({ error: { message: `no answer to ${method}` } });
+        }, timeoutMs);
+      }
+      this.write({ jsonrpc: "2.0", id, method, params });
+    });
+  }
+
+  private notify(method: string, params: unknown): void {
+    this.write({ jsonrpc: "2.0", method, params });
+  }
+
+  private write(msg: Record<string, unknown>): void {
+    try {
+      this.child?.stdin?.write(JSON.stringify(msg) + "\n");
+    } catch { /* the exit handler reports it */ }
+  }
+
+  private stderrHint(): string {
+    const tail = this.stderrTail.trim().split("\n").slice(-3).join(" ").trim();
+    return tail ? ` (${tail.slice(0, 300)})` : "";
+  }
+
+  private onStdout(chunk: string): void {
+    this.buf += chunk;
+    let nl: number;
+    while ((nl = this.buf.indexOf("\n")) >= 0) {
+      let line = this.buf.slice(0, nl);
+      this.buf = this.buf.slice(nl + 1);
+      if (line.endsWith("\r")) line = line.slice(0, -1);
+      if (!line.trim()) continue;
+      let msg: any;
+      try { msg = JSON.parse(line); } catch { continue; }
+      this.onMessage(msg);
+    }
+  }
+
+  private onMessage(msg: any): void {
+    if (!msg || typeof msg !== "object") return;
+    const hasId = msg.id !== undefined && msg.id !== null;
+    if (hasId && typeof msg.method !== "string") {
+      const resolve = this.waiting.get(msg.id);
+      if (resolve) {
+        this.waiting.delete(msg.id);
+        resolve(msg);
+      }
+      return;
+    }
+    if (typeof msg.method !== "string") return;
+    if (hasId) {
+      this.onRequest(msg.id, msg.method, msg.params);
+      return;
+    }
+    if (msg.method === "session/update") this.onUpdate(msg.params?.update);
+  }
+
+  private onUpdate(u: any): void {
+    if (!u || typeof u !== "object") return;
+    switch (u.sessionUpdate) {
+      case "agent_message_chunk":
+        if (u.content?.type === "text" && typeof u.content.text === "string") this.emit({ type: "text", text: u.content.text });
+        return;
+      case "agent_thought_chunk":
+        if (u.content?.type === "text" && typeof u.content.text === "string") this.emit({ type: "reasoning", text: u.content.text });
+        return;
+      case "tool_call": {
+        if (typeof u.toolCallId !== "string") return;
+        const name = typeof u.title === "string" && u.title ? u.title : String(u.kind ?? "tool");
+        this.toolNames.set(u.toolCallId, name);
+        if (u.status === undefined || u.status === "pending") this.awaitingStart.add(u.toolCallId);
+        this.emit({ type: "tool-call", id: u.toolCallId, name, input: u.rawInput ?? {} });
+        this.toolUpdate(u, name);
+        return;
+      }
+      case "tool_call_update": {
+        if (typeof u.toolCallId !== "string") return;
+        const name = this.toolNames.get(u.toolCallId) ?? (typeof u.title === "string" ? u.title : "tool");
+        this.toolUpdate(u, name);
+        return;
+      }
+      case "available_commands_update":
+        if (Array.isArray(u.availableCommands)) {
+          this._commands = u.availableCommands
+            .filter((c: any) => c && typeof c.name === "string")
+            .map((c: any) => ({ name: c.name, description: typeof c.description === "string" ? c.description : undefined }));
+        }
+        return;
+      default:
+        return;
+    }
+  }
+
+  private toolUpdate(u: any, name: string): void {
+    const id = u.toolCallId as string;
+    if (u.status && u.status !== "pending") this.awaitingStart.delete(id);
+    if (this.closedTools.has(id)) return;
+    if (u.status === "completed") {
+      this.toolNames.delete(id);
+      this.emit({ type: "tool-result", id, name, output: contentText(u.content, u.rawOutput) });
+    } else if (u.status === "failed") {
+      this.toolNames.delete(id);
+      this.emit({ type: "tool-error", id, name, error: contentText(u.content, u.rawOutput) || "Tool failed." });
+    } else if (u.status === "in_progress" && (u.content !== undefined || u.rawOutput !== undefined)) {
+      const output = contentText(u.content, u.rawOutput);
+      if (output) this.emit({ type: "tool-progress", id, name, output });
+    }
+  }
+
+  private onRequest(id: string | number, method: string, params: any): void {
+    const reply = (result: unknown) => this.write({ jsonrpc: "2.0", id, result });
+    const fail = (code: number, message: string) => this.write({ jsonrpc: "2.0", id, error: { code, message } });
+    if (method !== "session/request_permission") {
+      // fs/* and terminal/* were not offered at initialize; anything else is unknown.
+      fail(-32601, `Privateer doesn't provide ${method}.`);
+      return;
+    }
+    const ac = new AbortController();
+    this.dialogs.set(id, ac);
+    const finish = (fn: () => void) => {
+      if (!this.dialogs.delete(id)) return;
+      fn();
+    };
+    const cancelled = { outcome: { outcome: "cancelled" } };
+    void (async () => {
+      try {
+        if (this.aborting) {
+          finish(() => reply(cancelled));
+          return;
+        }
+        // Some agents (Gemini CLI) announce a call that needs approval only here, with
+        // no tool_call update first; the app should still see it start.
+        // Others (OpenClaw) announce the call first and then ask under a new id: that
+        // approval is about the newest announced call still waiting to start.
+        const tc = params?.toolCall;
+        if (typeof tc?.toolCallId === "string" && !this.toolNames.has(tc.toolCallId)) {
+          const waiting = [...this.awaitingStart];
+          const about = waiting[waiting.length - 1];
+          if (about !== undefined) {
+            this.permAlias.set(tc.toolCallId, about);
+          } else {
+            const name = typeof tc.title === "string" && tc.title ? tc.title : String(tc.kind ?? "tool");
+            this.toolNames.set(tc.toolCallId, name);
+            this.emit({ type: "tool-call", id: tc.toolCallId, name, input: tc.rawInput ?? {} });
+          }
+        }
+        const view = acpGateView(tc, this.opts.name);
+        const ok = await this.ui.approveTool(view.name, view.input, ac.signal);
+        const optionId = pickOption(params?.options, ok === true);
+        if (ok === true && !optionId) {
+          // Approved, but the only way to say yes would trust the tool for good.
+          this.ui.notify(`${this.opts.name} offered no one-time approval for ${view.name}, so it was denied.`);
+        }
+        finish(() => reply(optionId ? { outcome: { outcome: "selected", optionId } } : cancelled));
+        // Not every agent reports a call it was refused (Gemini CLI doesn't); close it
+        // here so the app doesn't show it running forever.
+        if (ok !== true && typeof tc?.toolCallId === "string") this.closeDenied(tc.toolCallId);
+      } catch {
+        // Fail closed: a deny if one is offered, else a cancel — never an allow.
+        const deny = pickOption(params?.options, false);
+        finish(() => reply(deny ? { outcome: { outcome: "selected", optionId: deny } } : cancelled));
+        const tcId = params?.toolCall?.toolCallId;
+        if (typeof tcId === "string") this.closeDenied(tcId);
+      }
+    })();
+  }
+
+  private closeDenied(permId: string): void {
+    const id = this.permAlias.get(permId) ?? permId;
+    this.permAlias.delete(permId);
+    this.awaitingStart.delete(id);
+    const name = this.toolNames.get(id);
+    if (name === undefined) return;
+    this.toolNames.delete(id);
+    this.closedTools.add(id);
+    this.emit({ type: "tool-error", id, name, error: "Not approved by the person driving this session from the Privateer app." });
+  }
+
+  private onExit(code: number | null, signal: NodeJS.Signals | null): void {
+    this.exited = true;
+    for (const resolve of this.waiting.values()) resolve({ error: { message: `${this.opts.name} exited` } });
+    this.waiting.clear();
+    for (const ac of this.dialogs.values()) ac.abort();
+    this.dialogs.clear();
+    const expected = this.stopping;
+    if (this._running) {
+      this._running = false;
+      this.held.length = 0;
+      this.emit({ type: "error", error: expected ? `${this.opts.name} was stopped.` : `${this.opts.name} exited in the middle of the turn.` });
+    }
+    this.hooks.onExit({ code, signal, expected, stderrTail: this.stderrTail });
+  }
+
+  private emit(ev: EngineEvent): void {
+    try { this.hooks.onEvent(ev); } catch { /* a bad listener must not break the stream */ }
+  }
+}

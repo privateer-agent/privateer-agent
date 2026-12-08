@@ -26,6 +26,7 @@
 import { registerAccountModels } from "../src/providers/account.ts";
 import { visionInput } from "../src/providers/vision.ts";
 import { privacyExtension } from "../src/config/privacyPolicy.ts";
+import { registerLocalOllama } from "../src/providers/ollamaLocal.ts";
 
 // Tinfoil's live chat models (inference.tinfoil.sh/v1/models), gemma4-31b first — the
 // launcher's default, and the only one here that can see an image. Non-chat endpoints (embeddings, tts, whisper, websearch,
@@ -79,4 +80,7 @@ export default function privateerPrivacy(pi: any): void {
   });
   // Put the ACCOUNT channel back over pi-privacy's public developer-key `privateer`.
   registerAccountModels(pi);
+  // And `ollama`: pi-privacy's single seed model → the models the user's Ollama really
+  // has, once a sub-second loopback probe answers (src/providers/ollamaLocal.ts).
+  void registerLocalOllama(pi).catch(() => {});
 }

@@ -577,6 +577,14 @@ else if (sub === "channels") {
   runToCompletion(NODE_BIN, [...nodeArgs, path.join(REPO, "bin", "privateer-channels.mjs"), ...args.slice(1)], { forwardSignals: true });
 }
 
+// --- `privateer external <agent>` ------------------------------------------
+// Another vendor's coding agent (Pi today), put on the relay so the app can drive it.
+// No ENV_FILE: that file is Privateer's agent env, and this process's environment is
+// what the foreign agent inherits (src/external/piRpc.ts childEnv).
+else if (sub === "external") {
+  runToCompletion(NODE_BIN, [path.join(REPO, "bin", "privateer-external.mjs"), ...args.slice(1)], { forwardSignals: true });
+}
+
 // --- `privateer verify` ----------------------------------------------------
 // Check the install that is on this disk right now. Every other trust signal we
 // publish is an install-time one (npm provenance at `npm i`, a checksum inside

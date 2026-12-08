@@ -1,0 +1,261 @@
+# Outside agents: drive Claude Code, Codex, Cursor, Gemini CLI and others from the app
+
+`privateer external <agent>` starts another vendor's coding agent on this computer and puts
+it on the relay as one terminal, so you can drive it from the Privateer app on your phone,
+the web or the desktop app: send prompts, watch it work, and answer its approvals.
+
+```sh
+privateer external claude            # Claude Code, in the current folder
+privateer external gemini --cwd ~/src/app
+privateer external codex --label "Codex on the laptop"
+privateer external claude -- --model sonnet   # args after -- go to the agent
+privateer external list              # every agent, and which are installed here
+privateer external add amp --name Amp -- amp-acp   # your own (any ACP agent)
+```
+
+## Which agents
+
+`src/external/catalog.ts` holds the list. Three kinds:
+
+| | Agents | How they run |
+|---|---|---|
+| **Built in** | Claude Code, Gemini CLI, OpenClaw, Pi | each with its own driver or setup (below) |
+| **Preset** | Codex, GitHub Copilot, Cursor, OpenCode, goose, Qwen Code, Kiro CLI, Cline | the generic ACP driver, with the command line the vendor documents (taken from the ACP registry, `cdn.agentclientprotocol.com/registry/v1/latest/registry.json`, December 2026) |
+| **Yours** | anything that speaks the Agent Client Protocol over stdio | the generic ACP driver, with the command line you gave |
+
+Presets are listed whether or not they are installed; `privateer external list` and the app
+say which are, and a missing one's error says how to install it.
+
+| Preset | Id (aliases) | Runs |
+|---|---|---|
+| Codex | `codex` (`codex-acp`) | `codex-acp` (OpenAI's ACP adapter: `npm i -g @agentclientprotocol/codex-acp`) |
+| GitHub Copilot | `copilot` (`github-copilot`) | `copilot --acp` |
+| Cursor | `cursor` (`cursor-agent`) | `cursor-agent acp` |
+| OpenCode | `opencode` | `opencode acp` |
+| goose | `goose` | `goose acp` |
+| Qwen Code | `qwen-code` (`qwen`) | `qwen --acp` |
+| Kiro CLI | `kiro` (`kiro-cli`) | `kiro-cli acp` |
+| Cline | `cline` | `cline --acp` |
+
+## Adding your own (a custom harness)
+
+```sh
+privateer external add <id> [--name <name>] [--env KEY=VALUE]... -- <command> [args...]
+privateer external remove <id>
+```
+
+The command line is whatever puts the agent in ACP mode over stdio (`amp-acp`, `vibe-acp`,
+`my-agent --acp`, `npx -y some-acp-adapter`). It is kept in
+`~/.privateer/external-agents.json` (mode 0600, written atomically):
+
+```json
+{ "agents": [ { "id": "amp", "name": "Amp", "command": "amp-acp", "args": [], "env": { "AMP_X": "1" } } ] }
+```
+
+- **Ids** are lowercase letters, digits and dashes, at most 24, and can't be a built-in's,
+  a preset's, one of their aliases, or a subcommand (`list`, `add`, …). The id is part of
+  the termId (`ext-<id>-<uuid>`).
+- **env** is set on top of your own environment. `PRIVATEER_*` is refused: Privateer's own
+  variables never reach an outside agent, and a custom one can't be the way round that.
+- A file that doesn't parse reads as no custom agents (`list` says why), and `add` refuses
+  to write over it.
+- **Only this computer can define one.** The app can start a custom agent by its id (the
+  same signed `task_spawn`), but nothing arriving over the relay can add one or change its
+  command line, or a phone could run any program on the machine. The app is told ids,
+  names and whether each is installed, never a command line or an environment.
+- In the app a custom agent is marked as an outside agent like any other, with a generic
+  glyph instead of a vendor's logo.
+
+| Option | |
+|---|---|
+| `--cwd <dir>` | the folder the agent works in (default: the current folder) |
+| `--bin <path>` | the agent's executable (default: found on `PATH`) |
+| `--label <name>` | the name shown in the app (default: the agent's name) |
+| `--setup` | OpenClaw only: add the locked-down `privateer` agent (see below) and exit |
+| `-- <args>` | passed to the agent as-is |
+
+It needs this computer signed in to Privateer (`/login`) and Remote access on
+(`/remote-access`, or the desktop app's switch). Ctrl+C, or ending the session from the app,
+stops the agent.
+
+## Starting one from the app
+
+A machine running the Local Harbor can start one without a terminal: in the chat's harbor
+menu (*Or start an outside agent*) or on the spawn sheet (Agents → a machine → spawn). The
+app asks first, naming the agent and the machine and saying it is outside Privateer's
+privacy, then sends an ordinary account-signed `task_spawn` carrying `agent: <kind>`. The
+`agent` key is part of what is signed, only when present, so an old frame still verifies and
+nobody can drop or swap it in transit (`tests/taskSpawn.test.ts`). The harbor starts it with
+`startExternalAgent` in-process (`src/harbor/index.ts` `spawnExternal`) and answers
+`task_spawned` like any live spawn.
+
+- **Environment.** A harbor runs under launchd/systemd with a bare environment, so the agent
+  gets your login shell's instead (`userShellEnv.ts`: `$SHELL -ilc`, read between markers with
+  `env -0`, 10s timeout, cached a minute; a fallback PATH with the usual install folders if
+  the shell fails). That is how `claude` in `~/.local/bin` or `gemini` from Homebrew is found.
+  A missing agent's error says to install it on that computer, not to pass `--bin`.
+- **Which agents.** On attach the harbor sends an `outside_agents` frame: every agent from
+  the catalog with `installed` (found on the login-shell PATH a spawn would use), its source
+  and install hint (`catalog.ts listAgentsForApp`; the app can re-ask with
+  `outside_agents_list`). The chat's harbor menu lists the installed ones; the spawn sheet
+  lists all, the missing ones dimmed with their install hint. A harbor older than the frame
+  says nothing, and the app offers the four built-ins as before. Not sent by hosted Harbor.
+- **Lifetime.** Stopped if nobody opens it within 3 minutes, or after 30 idle minutes with
+  nobody attached. No fixed cap otherwise. Its closing answer is sealed to the account's
+  outbox, like any spawn's result.
+- **First prompt.** A task given at spawn is sent when the app first attaches. A chat that
+  switches to an outside agent does not send it the chat so far: that would hand the
+  conversation to another vendor's model unasked.
+
+## Attachments
+
+Files sent from the app are written to a private folder (`mkdtemp`, mode 0700) made for the
+session and removed when it ends. The folder is added to the gate's allowed roots, so a read
+there doesn't ask, and the prompt gets a line naming each file's path. Gemini CLI's file tools
+only read inside its workspace, so it is started with `--include-directories <folder>`.
+
+## The desktop tray
+
+Each running host writes `~/.privateer/external/<termId>.json` (`presence.ts`: pid, kind,
+label, folder, who started it, whether someone is driving it, whether a turn is running) and
+removes it on exit. The desktop app polls that folder every 3s (`desktop/src/main/
+outsideAgents.mjs`): while one is running the tray icon carries a dot, the tooltip counts
+them, and the menu lists each under *Outside agents · not covered by Privateer privacy* with
+a submenu saying where it was started and a **Stop**. Stop writes `<termId>.stop`, which the
+host polls for every 2s. A record whose process is gone (killed with SIGKILL) is skipped.
+
+## What the app shows
+
+An outside agent is marked as one everywhere it appears, before the first prompt:
+
+- **Agents**: its own tile with the vendor's logo, and *Outside agent · not covered by
+  Privateer privacy*.
+- **Chat** (where Drive opens on the phone and the web): the agent's logo and name in the
+  composer, in the warning colour; tapping it gives the full sentence. The chat's harbor
+  pill carries the logo too when the agent's machine has no harbor of its own.
+- **Session screen**: a strip under the header with the logo, on every screenful.
+
+The app knows from the terminal id (`ext-<kind>-<uuid>`) alone, so the mark is there before
+the session's first context frame arrives. The frame then carries `external: {kind, name}`.
+
+## What Privateer does and doesn't cover
+
+The agent calls **its own model provider, under its own settings and account**. None of
+Privateer's privacy protections reach what it sends: no PII gate, no ZDR routing, no TEE.
+The app says so on every surface above, and the terminal says so when it starts. Prompts
+travel to it over the relay like any terminal's do.
+
+The agent is started with your own environment, captured before Privateer reads its `.env`
+and with every `PRIVATEER_*` variable removed, so it never inherits Privateer's keys.
+
+## Approvals, per agent
+
+Approvals go to whoever is driving from the app. With nobody attached they are denied, and
+there is no local prompt, because this process has no keyboard user to ask.
+
+| Agent | Runs | What asks you |
+|---|---|---|
+| **Pi** | `pi --mode rpc` with a small gate extension loaded into it (`piGateExtension.ts`); Privateer's bundled Pi if none is on `PATH` | **Every tool call**, through Privateer's own rules: reads and searches inside the folder run, anything else asks |
+| **Claude Code** | your `claude`, over its stream-json control protocol (the one the Agent SDK speaks) | **Every tool call**, through Privateer's rules, via a `PreToolUse` hook set to block if the hook fails. A `claude` too old to promise that is refused (*update it with `claude update`*) |
+| **OpenClaw** | `openclaw acp --session agent:privateer:…` against your running gateway, once `--setup` has run; otherwise your default agent | **After `--setup`: every shell command**, and the tools that write, message, browse or spawn are off (see below). **Without it: whatever your OpenClaw settings ask, which out of the box is nothing** |
+| **Gemini CLI** | `gemini --experimental-acp --approval-mode default` | **Shell commands, file edits and web fetches**, as Gemini's default mode asks; reading files and web searches run without asking. The default mode is forced, so an auto-edit or yolo setting for your own terminal use doesn't carry over |
+| **Presets and your own** | the catalog's command line | **Whatever the agent's own settings ask about.** What it asks comes to you; what it doesn't ask about runs. A session that opens in a mode that asks nothing (yolo, bypass, full access…) is switched to the agent's asking mode first (see below) |
+
+### No-ask modes
+
+An ACP agent reports its session modes in `session/new`. If the current one acts without
+asking (`yolo`, `bypassPermissions`, `full-access`, `auto-approve`, `never-ask`, …, by id or
+name), the driver sends `session/set_mode` to the first of `default`, `ask`, `normal`,
+`manual`, `suggest`, `read-only` the agent offers, and the person driving is told it was
+changed (`acpClient.ts chooseSafeMode`). An agent that refuses the switch isn't started.
+One that offers no asking mode starts, and the notice says plainly that nothing it does
+will come to you. A mode that asks (Codex's `auto`, Claude's `acceptEdits`) is left alone.
+This only catches what the agent reports as its mode: a custom command line that turns
+approvals off with a flag of its own is the person's choice, made at this computer.
+
+### OpenClaw's locked-down agent
+
+OpenClaw's stock settings run shell commands without asking (`tools.exec` security `full`,
+ask `off`, and an `askFallback` of `full`), so driving the default agent from a phone would
+mean an agent that acts with no approvals at all. `privateer external openclaw --setup`
+(`openclawAgent.ts`) adds a second agent, `privateer`, beside yours:
+
+- `agents.list` gains `{id: "privateer", tools: {profile: "coding", allow: [...], deny:
+  [...], exec: {security: "allowlist", ask: "always", strictInlineEval: true}}}` with its own
+  workspace. Allowed: read, exec, process, web search/fetch, memory reads, image, status,
+  plan. Denied: write, edit, apply_patch, message, cron, gateway, sessions and subagents,
+  browser, canvas, media generation, tts, code_execution.
+- `exec-approvals.json` gains `agents.privateer: {security: "allowlist", ask: "always",
+  askFallback: "deny"}`, so a question nobody can answer is a no.
+- If `agents.list` was empty, `{id: "main", default: true}` is written first, so your
+  default agent stays the default.
+
+Both files are backed up first (a timestamped copy beside each), the config change is
+dry-run, and the result is read back and checked. Your own agents, the global exec policy
+and your channels are untouched. Each start checks the agent is still locked down and falls
+back to your default agent, with a notice saying so, if it isn't.
+
+For OpenClaw and Gemini CLI the terminal prints the limit at start and the app shows it as a
+notice when you attach. An approval is always answered *once*: Privateer never picks an
+agent's "always allow" option, so one yes from a phone can't turn into a standing rule.
+
+Gemini CLI has to be signed in first: run `gemini` once in a terminal on this computer.
+Signing in can open a browser, which can't happen from a phone, so `privateer external
+gemini` refuses with that instruction instead of starting the sign-in.
+
+## How it works
+
+```
+app (phone / web / desktop) ⇄ relay ⇄ RelayClient ⇄ RemoteBridge ⇄ host ⇄ driver ⇄ the agent
+```
+
+Everything from `RemoteBridge` outward is the path a Privateer terminal already uses, so the
+app drives an outside agent with the screens it already has. A phone closing mid-turn fails
+open approvals closed, as it does for Privateer's own agent.
+
+| File | |
+|---|---|
+| `src/cli/externalCli.ts` | the command: arguments, `list`, `add`, `remove` |
+| `src/external/catalog.ts` | which agents exist: built-ins, presets, custom ones (read, checked, saved), aliases, PATH lookup, the list the app is sent |
+| `src/external/host.ts` | one agent on the relay: registers `ext-<kind>-<uuid>`, sends the context frame and commands, runs the gate, settles turns |
+| `src/external/types.ts` | `ExternalDriver` (start, prompt, abort, stop) |
+| `src/external/gate.ts` | `makeExternalApprover`: the same `decideToolCall` Privateer's own tools go through; fails closed on any error |
+| `src/external/piRpc.ts`, `piGateExtension.ts` | Pi over its RPC mode |
+| `src/external/claudeCode.ts` | Claude Code over stream-json: `initialize` with the hook, `hook_callback` / `can_use_tool` answers, interrupt, queued messages |
+| `src/external/acpClient.ts` | a generic ACP client (OpenClaw, Gemini CLI, presets, custom agents) and the no-ask mode switch. Hand-rolled because the bundled ACP library rejects newer update types |
+
+Every driven turn ends in exactly one terminal event (`finish`, `aborted` or `error`), which
+is what lets the app's turn state settle whatever the agent does.
+
+### Adding another agent
+
+A person adds an ACP agent for themselves with `privateer external add`. To ship one as a
+preset, add it to `PRESETS` in `catalog.ts` (id, name, command, ACP arguments, aliases,
+install hint); nothing else on this side. Anything that doesn't speak ACP needs a driver
+beside `piRpc.ts`/`claudeCode.ts` and a `driver` kind. For the app, add its logo to
+`treeview/client/assets/agents/` (an 84×84 white rounded chip, like
+`config/providerLogos.ts`; marks come from `@lobehub/icons-static-png`, MIT) and to
+`config/agentLogos.ts`. An unknown kind still works and gets the generic glyph.
+
+## Tests
+
+None of these call a paid model. Each agent is a fake that speaks its protocol:
+
+| | |
+|---|---|
+| `tests/externalPiRpc.test.ts` | Pi's RPC mode and the gate extension |
+| `tests/externalClaudeCode.test.ts` + `fixtures/fake-claude-stream.mjs` | the control protocol, including the gate for each tool kind |
+| `tests/externalAcp.test.ts` + `fixtures/fake-acp-agent.mjs` | ACP: permissions, never-always, a call announced only by its approval, an approval asked under a new id for an announced call (OpenClaw), cancel, sign-in refusal, the child's environment, a custom agent's env, the no-ask mode switch (switched, refused, stuck) |
+| `tests/externalCatalog.test.ts` | the catalog: presets, aliases, custom-agent checks, the 0600 file, a broken file, and that the app's list carries no command line or env |
+| `tests/relayContext.test.ts` | the `outside_agents` frame's shape and bounds, and `outside_agents_list` |
+| `tests/externalHost.test.ts` | the login-shell environment, attachments, the OpenClaw config merge and lock-down check, presence records and the stop file |
+| `tests/taskSpawn.test.ts` | a spawn carrying `agent` is signed, and the agent can't be dropped or swapped |
+| `treeview/desktop/scripts/check-tray-menu.mjs` | the tray's outside-agent block, the dot, Stop, and reading presence records |
+| `treeview/client/e2e/specs/external-agents.spec.ts` | the app: logos (a preset's, and a custom agent's glyph) and the outside-agent line in the hub, the chat and the session screen |
+| `treeview/client/config/outsideAgents.test.ts` | the app's reading of the `outside_agents` frame (standalone, command in its header) |
+
+To try a real agent end to end without spending anything, point it at a local fake model
+server: `ANTHROPIC_BASE_URL` with an isolated `CLAUDE_CONFIG_DIR` for Claude Code,
+`GOOGLE_GEMINI_BASE_URL` + `GEMINI_API_KEY` with an isolated `GEMINI_CLI_HOME` for Gemini
+CLI, and an isolated gateway (`OPENCLAW_STATE_DIR`, its own port, a fake OpenAI-compatible
+provider) for OpenClaw, never your everyday one.

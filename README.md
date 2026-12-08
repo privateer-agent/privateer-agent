@@ -170,12 +170,15 @@ export GEMINI_API_KEY=AIza...            # Google
 export XAI_API_KEY=xai-...               # xAI (Grok)
 export GROQ_API_KEY=gsk_...              # Groq
 export DEEPSEEK_API_KEY=sk-...           # DeepSeek
-export OLLAMA_BASE_URL=http://localhost:11434/v1   # local, keyless
+export OLLAMA_BASE_URL=http://localhost:11434/v1   # local, keyless (optional: a running Ollama is found on its own)
 export NEAR_AI_API_KEY=...               # verifiable TEE inference (cloud.near.ai)
 export TINFOIL_API_KEY=...               # verifiable TEE inference (tinfoil.sh)
 export VENICE_API_KEY=vapi_...           # no-retention inference
 export PRIVATEER_API_KEY=sk-priv-...     # Privateer developer API (privateer.pro)
 ```
+
+A running **Ollama** needs no setup at all: the models you've pulled (`ollama pull qwen3:4b`) appear
+under `ollama/` in `/model`, found on loopback at startup (or wherever `OLLAMA_HOST` points).
 
 Pick a model with **`/model`**, which browses each provider's live catalog, or pass one as
 `provider/model`: `openrouter/anthropic/claude-opus-5`, `ollama/qwen3-coder`,
@@ -385,6 +388,28 @@ Changes that carry secrets or executable content (MCP credentials, bot tokens, w
 with `script` steps) are **sealed to the terminal's key and signed by your account**, so the
 relay forwards them blind and can't read or forge them. The relay keeps nothing, carries no
 API keys, and output is truncated and run through a secret redactor before it leaves.
+
+### Drive your other agents too
+
+**`privateer external <agent>`** puts another coding agent on the relay, so you can drive
+it from the app like a Privateer terminal: **Claude Code, Gemini CLI, OpenClaw and Pi**, the
+presets **Codex, GitHub Copilot, Cursor, OpenCode, goose, Qwen Code, Kiro CLI and Cline**,
+or **your own**: any agent that speaks the Agent Client Protocol.
+
+```sh
+privateer external claude     # or: codex, cursor, copilot, opencode, gemini, …
+privateer external list       # which are installed on this computer
+privateer external add amp --name Amp -- amp-acp   # add your own harness
+privateer external openclaw --setup   # once: an OpenClaw agent that asks before every shell command
+```
+
+You can also start one from the app on a machine running the Local Harbor, attach files
+to it, and see and stop it from the desktop app's tray.
+
+The app marks it everywhere with the vendor's logo and *Outside agent · not covered by
+Privateer privacy*: the agent uses its own model and settings, so none of Privateer's
+privacy protections reach what it sends. Its approvals come to you in the app; how much
+each agent asks about differs (Claude Code and Pi: every tool call). Details: [`docs/external-agents.md`](docs/external-agents.md).
 
 ### Desktop app
 
@@ -692,6 +717,7 @@ Shell commands:
 | `privateer harbor …` · `privateer channels …` | manage the background services |
 | `privateer mcp list\|login\|logout\|add\|remove` | manage MCP servers from the shell |
 | `privateer acp` | serve the agent to an ACP host ([`docs/acp.md`](docs/acp.md)) |
+| `privateer external <agent>` | drive Claude Code, Codex, Cursor, Gemini CLI, … or your own ACP agent from the app; `list`, `add`, `remove` ([`docs/external-agents.md`](docs/external-agents.md)) |
 | `privateer fresh [n]` | swap a running terminal's agent from another terminal, even a stuck one |
 | `privateer -p "…"` | one-shot run ([spending flags](#one-shot-runs--p-and-spending)) |
 | `privateer --private` | tools only on a verified-private model, never the network ([details](#hand-off-sensitive-work)) |

@@ -69,8 +69,10 @@ export function parseTaskSpec(frame: {
   model?: string;
   title?: string;
   tools?: unknown;
+  agent?: unknown;
 }): TaskSpec {
   const spec: TaskSpec = { prompt: typeof frame.prompt === "string" ? frame.prompt : "" };
+  if (typeof frame.agent === "string" && frame.agent) spec.agent = frame.agent;
   if (typeof frame.cwd === "string") spec.cwd = frame.cwd;
   if (typeof frame.model === "string") spec.model = frame.model;
   if (typeof frame.title === "string") spec.title = frame.title;
@@ -106,6 +108,10 @@ export interface TaskSpec {
   model?: string;
   tools?: string[];
   title?: string;
+  // task_spawn only: start ANOTHER vendor's agent (external/host.ts) instead of a
+  // Privateer session — "claude-code", "gemini", "openclaw", "pi". Signed like the rest,
+  // but only when present (taskControlArgs), so an app that predates it still verifies.
+  agent?: string;
 }
 
 export interface RelayCallbacks {
@@ -234,6 +240,15 @@ export interface RelayCallbacks {
   // The harbor stands up a new RemoteBridge terminal and replies (sendTaskSpawned) with
   // its termId so the app can attach. Same signed-RCE gate as task_submit.
   onTaskSpawn?: (spec: TaskSpec, sig?: string, ts?: number) => void;
+  // The app's folder picker asked for the folders inside `path` (`~`-form), to choose
+  // where a spawned agent works. Read-only, but account-signed so the relay can't
+  // walk a machine's folders on its own; answered with sendDirsResult under `id`.
+  // Harbor-owned (folderBrowse.ts holds the rules on what may be listed).
+  onDirsList?: (id: string, path: string, sig?: string, ts?: number) => void;
+  // The app asked which outside agents this machine can start (external/catalog.ts);
+  // answered with sendOutsideAgents. Also pushed unasked on controller attach. Read-only
+  // and names only, like channels_list. Harbor-owned.
+  onOutsideAgentsList?: () => void;
   // The app opened the channels manager — reply with the current channel config
   // (a sendChannels frame). Owned by the harbor, so these only fire on its relay.
   onChannelsList?: () => void;
@@ -773,6 +788,7 @@ export class RelayClient {
       tools?: unknown;
       mode?: string;
       query?: string;
+      path?: string;
       sig?: string;
       ts?: number;
       // cargo_saved (the app's verdict on a save_cargo round trip)
@@ -1037,8 +1053,16 @@ export class RelayClient {
       case "task_spawn":
         if (typeof frame.prompt === "string") this.cb.onTaskSpawn?.(parseTaskSpec(frame), sig(frame), tsOf(frame));
         break;
+      case "dirs_list":
+        if (typeof frame.id === "string" && frame.id) {
+          this.cb.onDirsList?.(frame.id.slice(0, 64), typeof frame.path === "string" ? frame.path : "~", sig(frame), tsOf(frame));
+        }
+        break;
       case "channels_list":
         this.cb.onChannelsList?.();
+        break;
+      case "outside_agents_list":
+        this.cb.onOutsideAgentsList?.();
         break;
       case "channels_save":
         if (frame.draft && typeof frame.draft === "object") {
@@ -1355,8 +1379,15 @@ export class RelayClient {
   // phone, which is the entire point of this transport.) It is home-collapsed (`~/…`)
   // on the way out, so the banner reads like the CLI's own and the OS username still
   // never crosses the relay.
-  sendContext(ctx: { model?: string; version?: string; cwd?: string; terminalPub?: string; app?: unknown }): void {
+  sendContext(ctx: { model?: string; version?: string; cwd?: string; terminalPub?: string; app?: unknown; external?: { kind: string; name: string } }): void {
     const frame: Record<string, unknown> = { type: "context" };
+    // This terminal is ANOTHER vendor's agent driven through Privateer (external/host.ts),
+    // so the app must badge it: its model calls leave under that agent's own settings,
+    // outside every privacy guarantee Privateer makes. Rebuilt from two short strings so
+    // nothing else rides along.
+    if (ctx.external && /^[a-z0-9-]{1,24}$/.test(ctx.external.kind) && typeof ctx.external.name === "string" && ctx.external.name) {
+      frame.external = { kind: ctx.external.kind, name: safe(ctx.external.name, 40) };
+    }
     if (typeof ctx.model === "string" && ctx.model) frame.model = ctx.model;
     if (typeof ctx.version === "string" && ctx.version) frame.version = ctx.version;
     if (typeof ctx.cwd === "string" && ctx.cwd) frame.cwd = clip(homeCollapsed(ctx.cwd), 300);
@@ -1397,6 +1428,42 @@ export class RelayClient {
       type: "commands",
       commands: commands.slice(0, 200).map((c) => ({ name: c.name, description: c.description ? safe(c.description, 200) : undefined })),
     });
+  }
+
+  // The outside agents this machine can start: id, name, where it comes from (built-in,
+  // preset, the person's own), whether it is installed, and how to install it. Never a
+  // command line or an environment.
+  sendOutsideAgents(agents: { kind: string; name: string; source: string; installed: boolean; install?: string }[]): void {
+    // Cut, not clip(): these are labels, and clip's "… (n more chars)" tail would be shown.
+    const short = (s: string, max: number) => redactSecrets(s).slice(0, max);
+    this.rawSend({
+      type: "outside_agents",
+      agents: agents.slice(0, 64).map((a) => ({
+        kind: short(a.kind, 24),
+        name: short(a.name, 40),
+        source: short(a.source, 12),
+        installed: a.installed === true,
+        ...(a.install ? { install: short(a.install, 200) } : null),
+      })),
+    });
+  }
+
+  // Answer the app's folder picker (a dirs_list frame): the folders inside one folder,
+  // `~`-form paths and names only (folderBrowse.listFolders decides what is listed),
+  // or why it couldn't be listed. Keyed by the request's id.
+  sendDirsResult(id: string, result: { ok: true; path: string; parent: string | null; folders: string[]; truncated: boolean } | { ok: false; error: string }): void {
+    if (result.ok) {
+      this.rawSend({
+        type: "dirs_result",
+        id,
+        path: safe(result.path, 600),
+        parent: result.parent === null ? null : safe(result.parent, 600),
+        folders: result.folders.slice(0, 300).map((f) => safe(f, 200)),
+        truncated: !!result.truncated,
+      });
+    } else {
+      this.rawSend({ type: "dirs_result", id, error: safe(result.error, 300) });
+    }
   }
 
   // Reply to an `@file` autocomplete query with the matching cwd files/dirs. Keyed by

@@ -31,6 +31,8 @@ const IDEMPOTENT_CONTROL_ACTIONS: ReadonlySet<string> = new Set([
   "mcp_remove",
   "workflows_save",
   "workflows_remove",
+  // Read-only: a replayed folder listing only lists the same folder again.
+  "dirs_list",
 ]);
 
 /** True when `action` must carry a strictly-fresh ts (see authorizeControl's `strict`). */
