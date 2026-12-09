@@ -567,8 +567,10 @@ async function main() {
     async select(title: string, options: string[], opts?: { signal?: AbortSignal }): Promise<string | undefined> {
       if (!options.length) return undefined;
       if (driven()) {
+        // Tools and extensions ask here (running without ZDR, allowing an action), so
+        // only an account-signed answer counts.
         const choice = await bridge.selectRemote(
-          { title, options: options.map((o) => ({ value: o, label: o })) },
+          { title, options: options.map((o) => ({ value: o, label: o })), requireSigned: true },
           opts?.signal,
         );
         return choice ?? undefined;
@@ -583,7 +585,7 @@ async function main() {
     async confirm(title: string, message: string, opts?: { signal?: AbortSignal }): Promise<boolean> {
       if (driven()) {
         const choice = await bridge.selectRemote(
-          { title: title || message, options: [{ value: "yes", label: "Yes" }, { value: "no", label: "No" }] },
+          { title: title || message, options: [{ value: "yes", label: "Yes" }, { value: "no", label: "No" }], requireSigned: true },
           opts?.signal,
         );
         return choice === "yes";
@@ -890,6 +892,7 @@ async function main() {
           title: "Permission mode",
           options: ["default", "acceptEdits", "plan", "bypass"].map((v) => ({ value: v, label: v })),
           current: mode,
+          requireSigned: true,
         });
         if (choice) { mode = choice as typeof mode; relay?.sendNotice(`mode → ${mode}`); }
       } else {

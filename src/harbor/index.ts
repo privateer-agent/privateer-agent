@@ -34,10 +34,10 @@ import { makeWorkflowsControl } from "../remote/workflowsControl.ts";
 import { runWorkflow as executeWorkflow, type RunnerDeps, type AgentRunSpec, type AgentRunResult, type ScriptRunResult } from "../workflows/runner.ts";
 import type { Workflow, Step } from "../workflows/schema.ts";
 import { readRunningPlatforms } from "../channels/status.ts";
-import { terminalPublicKeyBase64 } from "../crypto/terminalKey.ts";
+import { terminalPublicKeyBase64, terminalPqAdvert } from "../crypto/terminalKey.ts";
 import { openJsonFromApp } from "../crypto/terminalUnseal.ts";
 import { verifyChannelSave } from "../crypto/accountVerify.ts";
-import { loadAccountSignKey, loadLastControlTs, saveLastControlTs } from "../crypto/accountTrust.ts";
+import { loadAccountSignKey, loadAccountSignPqKey, loadLastControlTs, saveLastControlTs } from "../crypto/accountTrust.ts";
 import { authorizeControl, controlRequiresFreshTs } from "../remote/controlAuth.ts";
 import { hasCredentials, loadCredentials, revokeLocalSessions, revokeAccountSession, apiRequest, acquireAccountCredential, handleServerRevoke } from "../auth/privateer.ts";
 import {
@@ -62,7 +62,7 @@ import { deliver, type RelayPusher, type CloudPusher } from "../routines/deliver
 import { ResultMedia, type StagedMedia } from "../routines/resultMedia.ts";
 import { withBrief } from "../routines/resultBrief.ts";
 import { ATTACH_RESULT_TOOL } from "../tools/attachResult.ts";
-import { postOutbox as sealToOutbox, type OutboxSource } from "../outbox/cloudOutbox.ts";
+import { postOutbox as sealToOutbox, ensureOutboxPub, type OutboxSource } from "../outbox/cloudOutbox.ts";
 import { redactText, collectSecrets } from "../util/redact.ts";
 import { startIpcServer, sendToHarbor, describeRelay, formatDuration, HarborAlreadyRunningError, type IpcRequest, type IpcResponse, type RelayStatus } from "./ipc.ts";
 import { createAccountLease } from "./accountLease.ts";
@@ -425,7 +425,16 @@ export class Harbor {
         // answers with select_response (option name) or an approval_response (allow/deny).
         // Both resolve the pending gate — otherwise the harbor relay ignores approvals.
         onApprovalResponse: (id, decision) => this.resolveGate(id, decision === "deny" ? "deny" : "approve"),
-        onSelectResponse: (id, value) => this.resolveGate(id, value),
+        // A gate approves a workflow step (a script runs on this machine), so only an
+        // account-signed answer resolves it; an unsigned one is ignored and the gate
+        // keeps waiting. A deny arrives signed too, or by approval_response.
+        onSelectResponse: (id, value, signed) => {
+          if (!signed) {
+            this.relay?.sendNotice?.("Ignored an unsigned answer to a workflow gate. Update the app, then answer again.");
+            return;
+          }
+          this.resolveGate(id, value);
+        },
         onControllerAttached: () => this.onControllerAttached(),
         onAttachment: () => {},
         // Routine management from the app. Each MUTATION is account-signed (H2) — a
@@ -629,7 +638,7 @@ export class Harbor {
     if (!sig || typeof ts !== "number") return "Refused an unsigned channel change.";
     // Verify against OUR termId — a signature made for a different terminal won't match,
     // which also subsumes the misroute check.
-    if (!verifyChannelSave(accountPub, { termId: routineRelayId(), ts, draft, sealedSecrets }, sig)) {
+    if (!verifyChannelSave(accountPub, { termId: routineRelayId(), ts, draft, sealedSecrets }, sig, loadAccountSignPqKey())) {
       return "Couldn't verify this change came from your account.";
     }
     const lastTs = loadLastControlTs(routineRelayId());
@@ -673,6 +682,16 @@ export class Harbor {
     return run();
   }
 
+  private async sendPqContext(terminalPub: string): Promise<void> {
+    try {
+      const outboxPub = await ensureOutboxPub();
+      if (!outboxPub || !this.controllerAttached) return;
+      this.relay?.sendContext({ version: agentVersion(), terminalPub, ...terminalPqAdvert(outboxPub) });
+    } catch {
+      /* no X-Wing key or no verified outbox key → the app keeps sealing v1 */
+    }
+  }
+
   private onControllerAttached(): void {
     this.controllerAttached = true;
     this.markActivity(); // hosted: a driver is present — reset the idle timer
@@ -684,6 +703,10 @@ export class Harbor {
     let terminalPub: string | undefined;
     try { terminalPub = terminalPublicKeyBase64(); } catch { /* no key → app can't seal, falls back */ }
     this.relay?.sendContext({ version: agentVersion(), terminalPub });
+    // …then the X-Wing key, once the account's outbox key is fetched and verified (the
+    // binding tag is keyed by it). A second frame rather than a wait: the app merges
+    // context field by field, and attaching shouldn't stall on a network round trip.
+    if (terminalPub) void this.sendPqContext(terminalPub);
     // Prime the app's routines manager so it has the list on open (it also asks
     // explicitly via routines_list; this just avoids a first-frame wait).
     this.pushRoutines();

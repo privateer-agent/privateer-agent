@@ -4,7 +4,7 @@ import { ed25519 } from "@noble/curves/ed25519";
 import { hkdf } from "@noble/hashes/hkdf";
 import { sha256 } from "@noble/hashes/sha256";
 import { x25519 } from "@noble/curves/ed25519";
-import { verifyChannelSave, verifyOutboxKey, verifyControl, type ChannelSaveEnvelope, type ControlEnvelope } from "../src/crypto/accountVerify.ts";
+import { verifyChannelSave, verifyOutboxKey, verifyOutboxPqKey, verifyControl, type ChannelSaveEnvelope, type ControlEnvelope } from "../src/crypto/accountVerify.ts";
 
 // ── Inline replica of treeview/client/services/accountSign.ts (the SIGNER). If the
 // agent's verifyChannelSave accepts a signature produced here, the two files' key
@@ -120,6 +120,27 @@ test("verifyOutboxKey: is domain-separated from a channel-save signature", () =>
   // attacker could arrange matching bytes — the "privateer-outbox-key-v1" domain differs.
   const channelSig = clientSign(MK, env);
   assert.equal(verifyOutboxKey(clientPub(MK), OUTBOX_PUB, channelSig), false);
+});
+
+// ── X-Wing outbox key (wire v2). Inline replica of accountSign.ts signOutboxPqKey(). ──
+function clientSignOutboxPqKey(masterKey: Uint8Array, outboxPubB64: string, pqPubB64: string): string {
+  return Buffer.from(
+    ed25519.sign(enc.encode(`privateer-outbox-pq-key-v1${outboxPubB64}|${pqPubB64}`), clientSeed(masterKey)),
+  ).toString("base64");
+}
+const PQ_PUB = Buffer.from(sha256(enc.encode("pq"))).toString("base64").repeat(30); // opaque to the signature
+
+test("verifyOutboxPqKey: accepts the account's signature over both keys", () => {
+  assert.equal(verifyOutboxPqKey(clientPub(MK), OUTBOX_PUB, PQ_PUB, clientSignOutboxPqKey(MK, OUTBOX_PUB, PQ_PUB)), true);
+});
+
+test("verifyOutboxPqKey: a server can't swap either key, or reuse the v1 signature", () => {
+  const sig = clientSignOutboxPqKey(MK, OUTBOX_PUB, PQ_PUB);
+  const evil = Buffer.from(sha256(enc.encode("evil"))).toString("base64");
+  assert.equal(verifyOutboxPqKey(clientPub(MK), OUTBOX_PUB, evil, sig), false);
+  assert.equal(verifyOutboxPqKey(clientPub(MK), evil, PQ_PUB, sig), false);
+  assert.equal(verifyOutboxPqKey(clientPub(MK), OUTBOX_PUB, PQ_PUB, clientSignOutboxKey(MK, OUTBOX_PUB)), false);
+  assert.equal(verifyOutboxPqKey(clientPub(MK), OUTBOX_PUB, PQ_PUB, "!!"), false);
 });
 
 test("verifyOutboxKey: returns false (no throw) on malformed key/sig", () => {

@@ -23,7 +23,10 @@ import { MOAT_SHIMS, reservedNames } from "../config/moatManifest.ts";
 import type { EngineEvent } from "../engine/events.ts";
 import type { PermissionRequest } from "../permissions/gate.ts";
 import { noQuarterActive } from "../permissions/noQuarter.ts";
+import { privacyDisabled } from "../config/privacyDisabled.ts";
 import { authorizeControl } from "./controlAuth.ts";
+import { appSignsFrames, loadAccountSignKey, loadAccountSignPqKey, markAppSignsFrames, pinAccountSignPqKey } from "../crypto/accountTrust.ts";
+import { accountPqPinMessage, verifyMlDsa } from "../crypto/accountVerify.ts";
 import type { SnapshotTool } from "./transcriptSnapshot.ts";
 import { CARGO_CHUNK_CHARS, type CargoSaveRequest, type CargoSaveResult } from "./cargoSave.ts";
 import {
@@ -162,10 +165,14 @@ export interface RelayCallbacks {
   // The app ran a slash command from its composer (e.g. "/model provider/id").
   // Routed to the same command dispatcher the local REPL uses. Optional so
   // callbacks that predate the app command UI keep compiling.
-  onCommand?: (text: string) => void;
+  // `signed`: the frame carried a valid account signature. Commands that change the
+  // terminal's own posture (/mode, /privacy, /pii, /zdr) are refused unless signed.
+  onCommand?: (text: string, signed: boolean) => void;
   // The app answered a CLI-initiated selection prompt (the id from requestSelect).
   // A null value means the app dismissed the picker without choosing.
-  onSelectResponse?: (id: string, value: string | null) => void;
+  // `signed`: the answer carried a valid account signature. A picker that widens what
+  // the agent may do (SelectRequest.requireSigned) ignores an unsigned answer.
+  onSelectResponse?: (id: string, value: string | null, signed: boolean) => void;
   // The app answered a CLI-initiated text-input prompt (the id from requestInput).
   // A null value means the app dismissed the prompt without submitting.
   onInputResponse?: (id: string, value: string | null) => void;
@@ -806,6 +813,8 @@ export class RelayClient {
       result?: unknown;
       // app_update: "check" | "download" | "install" (validated in the case).
       action?: unknown;
+      pqPub?: unknown;
+      pop?: unknown;
     };
     try {
       frame = JSON.parse(data.toString());
@@ -824,7 +833,11 @@ export class RelayClient {
         // Forward even an empty/whitespace prompt: a file-only send carries no text,
         // and the app folds any pending attachments in on the prompt frame. App.tsx
         // no-ops a blank prompt that has no attachments, so this stays safe.
-        if (typeof frame.text === "string") this.cb.onPrompt(frame.text);
+        // A prompt runs a turn, and a turn reads this machine's files: once the app is
+        // known to sign (appSignsFrames), an unsigned or forged one is refused.
+        if (typeof frame.text !== "string") break;
+        if (this.inboundFrame("prompt", { text: frame.text }, frame) === "refused") break;
+        this.cb.onPrompt(frame.text);
         break;
       case "interrupt":
         this.cb.onInterrupt();
@@ -904,9 +917,50 @@ export class RelayClient {
         this.cb.onAppUpdate(action);
         break;
       }
-      case "privacy":
-        this.cb.onPrivacy?.(frame.off === true);
+      case "account_pq_pin": {
+        // Upgrade this machine's account pin with the account's ML-DSA-65 key. Signed
+        // like any control frame (Ed25519 alone until the ML-DSA key is pinned; hybrid
+        // after, so a repeat is checked against the key itself), and `pop` proves the
+        // app holds the new key. Strict: there is nothing to replay into.
+        const pqPub = typeof frame.pqPub === "string" ? frame.pqPub : "";
+        const pop = typeof frame.pop === "string" ? frame.pop : "";
+        if (!pqPub || !pop || pqPub.length > 4096 || pop.length > 8192) break;
+        const auth = authorizeControl(this.termId, "account_pq_pin", { pqPub, pop }, sig(frame), tsOf(frame), { strict: true });
+        if (!auth.ok) {
+          this.refuseControl(auth.message);
+          break;
+        }
+        if (!verifyMlDsa(pqPub, accountPqPinMessage(this.termId, pqPub), pop)) {
+          this.refuseControl("Couldn't verify your account's post-quantum signing key.");
+          break;
+        }
+        const result = pinAccountSignPqKey(pqPub);
+        if (result === "refused") {
+          this.refuseControl("This machine already trusts a different post-quantum key for your account. Re-link it to replace it.");
+          break;
+        }
+        this.rawSend({ type: "account_pq_pinned" });
         break;
+      }
+      case "privacy": {
+        // Turning the privacy filter OFF drops PII scanning, credential redaction and
+        // the exfiltration guards, so it is signed like no_quarter (strict: a relay that
+        // kept the last signed `off` must not replay it after the user turned it back
+        // on). Turning it ON is safe from anyone and stays unsigned.
+        if (frame.off !== true) {
+          this.cb.onPrivacy?.(false);
+          break;
+        }
+        const auth = authorizeControl(this.termId, "privacy", { off: true }, sig(frame), tsOf(frame), { strict: true });
+        if (!auth.ok) {
+          this.refuseControl(auth.message);
+          // Tell the app what actually holds, as no_quarter does.
+          this.sendPrivacy(privacyDisabled());
+          break;
+        }
+        this.cb.onPrivacy?.(true);
+        break;
+      }
       case "controller_attached":
         this.cb.onControllerAttached();
         break;
@@ -920,12 +974,21 @@ export class RelayClient {
         this.controllerHere = false;
         this.cb.onControllerDetached?.();
         break;
-      case "command":
-        if (typeof frame.text === "string") this.cb.onCommand?.(frame.text);
+      case "command": {
+        if (typeof frame.text !== "string") break;
+        const status = this.inboundFrame("command", { text: frame.text }, frame, { strict: true });
+        if (status === "refused") break;
+        this.cb.onCommand?.(frame.text, status === "signed");
         break;
-      case "select_response":
-        if (frame.id) this.cb.onSelectResponse?.(frame.id, typeof frame.value === "string" ? frame.value : null);
+      }
+      case "select_response": {
+        if (!frame.id) break;
+        const value = typeof frame.value === "string" ? frame.value : null;
+        const status = this.inboundFrame("select_response", { id: frame.id, value }, frame);
+        if (status === "refused") break;
+        this.cb.onSelectResponse?.(frame.id, value, status === "signed");
         break;
+      }
       case "input_response":
         if (frame.id) this.cb.onInputResponse?.(frame.id, typeof frame.value === "string" ? frame.value : null);
         break;
@@ -1379,7 +1442,7 @@ export class RelayClient {
   // phone, which is the entire point of this transport.) It is home-collapsed (`~/…`)
   // on the way out, so the banner reads like the CLI's own and the OS username still
   // never crosses the relay.
-  sendContext(ctx: { model?: string; version?: string; cwd?: string; terminalPub?: string; app?: unknown; external?: { kind: string; name: string } }): void {
+  sendContext(ctx: { model?: string; version?: string; cwd?: string; terminalPub?: string; terminalPqPub?: string; terminalPqBind?: string; app?: unknown; external?: { kind: string; name: string } }): void {
     const frame: Record<string, unknown> = { type: "context" };
     // This terminal is ANOTHER vendor's agent driven through Privateer (external/host.ts),
     // so the app must badge it: its model calls leave under that agent's own settings,
@@ -1396,13 +1459,53 @@ export class RelayClient {
     // before sealing any secret to it (channel tokens). A malicious relay can swap
     // it, which is exactly why the app checks it against the link-time pin.
     if (typeof ctx.terminalPub === "string" && ctx.terminalPub) frame.terminalPub = ctx.terminalPub;
+    // The post-quantum half (X-Wing public key + its binding tag, crypto/xwingSeal.ts).
+    // Sent only as a pair: the app pins the key only if the tag verifies against the
+    // terminal key it already pinned, so a relay that swaps either is simply ignored.
+    if (typeof ctx.terminalPqPub === "string" && ctx.terminalPqPub && typeof ctx.terminalPqBind === "string" && ctx.terminalPqBind) {
+      frame.terminalPqPub = ctx.terminalPqPub;
+      frame.terminalPqBind = ctx.terminalPqBind;
+    }
     // The DESKTOP APP's own version and update state, sent only by a desktop tab
     // (treeview desktop/src/main/appInfo.mjs). Rebuilt field by field like
     // everything else here, so nothing the caller didn't mean to send can ride
     // along: a version, a platform key, and a coarse update phase.
     const app = appInfoFrame(ctx.app);
     if (app) frame.app = app;
+    // Whether this machine has pinned the account's ML-DSA key. "pinned" tells the app
+    // to send hybrid signatures (a classical one would now be refused); "none" invites
+    // it to upgrade the pin (account_pq_pin). Absent when there is no account pin at
+    // all, and from an older agent, which understands neither. A relay that rewrites it
+    // can only make the app's frames fail or skip an upgrade, never weaken a pin.
+    if (loadAccountSignKey()) frame.accountSignPq = loadAccountSignPqKey() ? "pinned" : "none";
     this.rawSend(frame);
+  }
+
+  // Prompts, commands and picker answers: verified when signed. "signed" → it verified
+  // (and the terminal now knows the app signs); "unsigned" → no signature, accepted
+  // only until the app is known to sign; "refused" → a bad signature, or an unsigned
+  // frame from an app that signs (a relay inventing one) — said on both ends.
+  private inboundFrame(
+    action: string,
+    args: Record<string, unknown>,
+    frame: { sig?: unknown; ts?: unknown },
+    opts?: { strict?: boolean },
+  ): "signed" | "unsigned" | "refused" {
+    const s = sig(frame);
+    if (s) {
+      const auth = authorizeControl(this.termId, action, args, s, tsOf(frame), opts);
+      if (!auth.ok) {
+        this.refuseControl(auth.message);
+        return "refused";
+      }
+      markAppSignsFrames();
+      return "signed";
+    }
+    if (appSignsFrames()) {
+      this.refuseControl("Refused an unsigned message: your app signs what it sends, so this didn't come from it.");
+      return "refused";
+    }
+    return "unsigned";
   }
 
   // A signed control frame failed verification here. Say so on both ends: the app,

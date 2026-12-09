@@ -146,8 +146,37 @@ test("onCommand routes an app slash-command to the dispatcher", () => {
   const seen: string[] = [];
   const bridge = new RemoteBridge({ onPrompt: () => {}, onCommand: (t) => seen.push(t) });
   bridge.attachRelay(makeFakeRelay());
-  bridge.callbacks.onCommand("/model openrouter/openai/gpt-4o");
+  bridge.callbacks.onCommand("/model openrouter/openai/gpt-4o", false);
   assert.deepEqual(seen, ["/model openrouter/openai/gpt-4o"]);
+});
+
+test("onCommand refuses an unsigned command that changes the agent's posture", () => {
+  const seen: string[] = [];
+  const bridge = new RemoteBridge({ onPrompt: () => {}, onCommand: (t) => seen.push(t) });
+  bridge.attachRelay(makeFakeRelay());
+  for (const c of ["/mode bypass", "/privacy off", "/pii off", "/zdr off", "/MODE acceptEdits", "  /privacy allow x"]) {
+    bridge.callbacks.onCommand(c, false);
+  }
+  assert.deepEqual(seen, []);
+  bridge.callbacks.onCommand("/mode bypass", true);
+  assert.deepEqual(seen, ["/mode bypass"]);
+  // Not a posture command, and a longer name that merely starts the same way.
+  bridge.callbacks.onCommand("/modelx", false);
+  assert.deepEqual(seen, ["/mode bypass", "/modelx"]);
+});
+
+test("a picker that widens permissions ignores an unsigned answer", async () => {
+  const bridge = new RemoteBridge({ onPrompt: () => {} });
+  const relay = makeFakeRelay();
+  bridge.attachRelay(relay);
+  const p = bridge.selectRemote({ title: "Permission mode", options: [{ value: "bypass", label: "bypass" }], requireSigned: true });
+  await tick();
+  bridge.callbacks.onSelectResponse(relay.selects[0].id, "bypass", false);
+  assert.equal(await p, null);
+  const q = bridge.selectRemote({ title: "Permission mode", options: [{ value: "bypass", label: "bypass" }], requireSigned: true });
+  await tick();
+  bridge.callbacks.onSelectResponse(relay.selects[1].id, "bypass", true);
+  assert.equal(await q, "bypass");
 });
 
 test("selectRemote relays options and resolves on the app's choice", async () => {
@@ -157,7 +186,7 @@ test("selectRemote relays options and resolves on the app's choice", async () =>
   const p = bridge.selectRemote({ title: "Model", options: [{ value: "a/b", label: "a/b" }] });
   await tick();
   assert.equal(relay.selects.length, 1);
-  bridge.callbacks.onSelectResponse(relay.selects[0].id, "a/b");
+  bridge.callbacks.onSelectResponse(relay.selects[0].id, "a/b", false);
   assert.equal(await p, "a/b");
 });
 
@@ -187,7 +216,7 @@ test("a disconnect holds a pending select, and a reattach re-sends it under the 
   assert.equal(relay.selects.length, 2);
   assert.equal(relay.selects[1].id, relay.selects[0].id);
   assert.equal(relay.selects[1].req.title, "M");
-  bridge.callbacks.onSelectResponse(relay.selects[0].id, "x");
+  bridge.callbacks.onSelectResponse(relay.selects[0].id, "x", false);
   assert.equal(await p, "x");
   bridge.dispose();
 });
@@ -657,7 +686,7 @@ test("a question opened with no app attached asks for an attention push", async 
   const p = bridge.selectRemote({ title: "Which?", options: [{ value: "x", label: "x" }] });
   assert.equal(relay.selects.length, 1, "still sent, so a reattach can re-send it");
   assert.equal(attentionPushes, 1);
-  bridge.callbacks.onSelectResponse(relay.selects[0].id, "x");
+  bridge.callbacks.onSelectResponse(relay.selects[0].id, "x", false);
   assert.equal(await p, "x");
   bridge.dispose();
 });

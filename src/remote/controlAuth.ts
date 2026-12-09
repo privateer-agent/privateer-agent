@@ -14,7 +14,7 @@
 //
 // Fail-closed: no pinned account key, a missing signature, a bad signature, or a stale
 // ts all reject the mutation. On success the per-terminal replay watermark advances.
-import { loadAccountSignKey, loadLastControlTs, saveLastControlTs } from "../crypto/accountTrust.ts";
+import { loadAccountSignKey, loadAccountSignPqKey, loadLastControlTs, saveLastControlTs } from "../crypto/accountTrust.ts";
 import { verifyControl } from "../crypto/accountVerify.ts";
 
 // Control actions that are safe to re-apply: replaying the latest signed frame (same ts)
@@ -77,7 +77,8 @@ export function authorizeControl(
   if (!sig || typeof ts !== "number") {
     return { ok: false, message: "Refused an unsigned change from the app." };
   }
-  if (!verifyControl(accountPub, { termId, ts, action, args }, sig)) {
+  // Hybrid once this terminal has pinned the account ML-DSA key (accountVerify).
+  if (!verifyControl(accountPub, { termId, ts, action, args }, sig, loadAccountSignPqKey())) {
     return { ok: false, message: "Couldn't verify this change came from your account." };
   }
   const last = loadLastControlTs(termId);

@@ -4,7 +4,8 @@ import { x25519 } from "@noble/curves/ed25519";
 import { hkdf } from "@noble/hashes/hkdf";
 import { sha256 } from "@noble/hashes/sha256";
 import { gcm } from "@noble/ciphers/aes.js";
-import { sealJson, decodeAccountPublicKey } from "../src/crypto/outboxSeal.ts";
+import { XWing } from "@noble/post-quantum/hybrid.js";
+import { sealJson, decodeAccountPublicKey, decodeAccountPqPublicKey } from "../src/crypto/outboxSeal.ts";
 
 // Recipient (key-holding client) side, replicated here so the CLI's write-only
 // seal path can be round-tripped in isolation. MUST match the construction in
@@ -69,4 +70,31 @@ test("outbox: a tampered ciphertext fails to open", () => {
   const bytes = Buffer.from(wire, "base64");
   bytes[bytes.length - 1] ^= 0xff; // flip a tag byte
   assert.throws(() => openJson(MASTER, bytes.toString("base64")));
+});
+
+// ── Wire v2 (X-Wing). The app's opener, replicated: magic ‖ kemCt ‖ iv ‖ ct, key from
+// HKDF(ss, SHA-256(pq), "privateer-outbox-seal-v1|xwing-v2"), seed from the master key.
+const KDF_ACCOUNT_PQ = enc.encode("privateer-outbox-xwing-v1");
+
+test("outboxSeal v2: sealed to the account's X-Wing key, opens with the master-key-derived seed", () => {
+  const mk = crypto.getRandomValues(new Uint8Array(32));
+  const pub = x25519.getPublicKey(deriveSecretKey(mk));
+  const seed = hkdf(sha256, mk, ACCOUNT_SALT, KDF_ACCOUNT_PQ, 32);
+  const pq = decodeAccountPqPublicKey(Buffer.from(XWing.getPublicKey(seed)).toString("base64"));
+  const wire = new Uint8Array(Buffer.from(sealJson(pub, { hello: "pq" }, pq), "base64"));
+  assert.deepEqual([...wire.subarray(0, 4)], [0x50, 0x51, 0x32, 0x00], "magic marks v2");
+  const ss = XWing.decapsulate(wire.subarray(4, 1124), seed);
+  const key = hkdf(sha256, ss, sha256(pq), enc.encode("privateer-outbox-seal-v1|xwing-v2"), 32);
+  const plain = gcm(key, wire.subarray(1124, 1136)).decrypt(wire.subarray(1136));
+  assert.deepEqual(JSON.parse(dec.decode(plain)), { hello: "pq" });
+});
+
+test("outboxSeal v2: without an X-Wing key the wire is still v1", () => {
+  const mk = crypto.getRandomValues(new Uint8Array(32));
+  const pub = x25519.getPublicKey(deriveSecretKey(mk));
+  assert.deepEqual(openJson(mk, sealJson(pub, { v: 1 })), { v: 1 });
+});
+
+test("outboxSeal v2: refuses an X-Wing key of the wrong size", () => {
+  assert.throws(() => decodeAccountPqPublicKey(Buffer.from(new Uint8Array(32)).toString("base64")));
 });

@@ -27,9 +27,9 @@
 
 import { readFileSync, existsSync, statSync } from "node:fs";
 import { apiRequest, defaultDeviceLabel, hasCredentials } from "../auth/privateer.ts";
-import { loadAccountSignKey } from "../crypto/accountTrust.ts";
-import { verifyOutboxKey } from "../crypto/accountVerify.ts";
-import { sealJson, seal, decodeAccountPublicKey } from "../crypto/outboxSeal.ts";
+import { loadAccountSignKey, loadAccountSignPqKey } from "../crypto/accountTrust.ts";
+import { outboxKeyMessage, outboxPqKeyMessage, verifyMlDsa, verifyOutboxKey, verifyOutboxPqKey } from "../crypto/accountVerify.ts";
+import { sealJson, seal, decodeAccountPublicKey, decodeAccountPqPublicKey } from "../crypto/outboxSeal.ts";
 import { routineRelayId, type OutboxKind } from "../routines/store.ts";
 import { MAX_ATTACHMENT_BYTES, type MediaClass, type StagedMedia } from "../routines/resultMedia.ts";
 import type { CargoSaveRequest } from "../remote/cargoSave.ts";
@@ -126,27 +126,61 @@ export function packSource(source?: OutboxSource): OutboxSource | undefined {
 }
 
 let outboxPub: Uint8Array | undefined;
+// The account's X-Wing key (wire v2), once the server serves it and its signature checks
+// out. Absent → seal v1. Re-asked for at most hourly while absent, so a long-running
+// daemon picks up the server's PQ_ACCOUNT_SEAL_ENABLED switch without a restart.
+let outboxPq: Uint8Array | undefined;
+let outboxPqCheckedAt = 0;
+const OUTBOX_PQ_RECHECK_MS = 60 * 60 * 1000;
 let originCache: { id: string; label: string } | undefined;
 
 /** Fetch + verify the account's outbox public key (cached for the process). */
 export async function ensureOutboxPub(): Promise<Uint8Array | undefined> {
-  if (outboxPub) return outboxPub;
+  if (outboxPub && (outboxPq || Date.now() - outboxPqCheckedAt < OUTBOX_PQ_RECHECK_MS)) return outboxPub;
   try {
     const res = await apiRequest("/api/outbox/pubkey");
-    if (!res.ok) return undefined;
-    const data = (await res.json()) as { outboxPublicKey?: string | null; outboxPublicKeySig?: string | null };
-    if (!data.outboxPublicKey || !data.outboxPublicKeySig) return undefined;
+    if (!res.ok) return outboxPub;
+    const data = (await res.json()) as {
+      outboxPublicKey?: string | null;
+      outboxPublicKeySig?: string | null;
+      outboxPqPublicKey?: string | null;
+      outboxPqPublicKeySig?: string | null;
+      outboxPublicKeySigPq?: string | null;
+      outboxPqPublicKeySigPq?: string | null;
+    };
+    outboxPqCheckedAt = Date.now();
+    if (!data.outboxPublicKey || !data.outboxPublicKeySig) return outboxPub;
     // Verify the account's signature over the key against the signing key pinned at
     // link — otherwise a malicious server could substitute a key it controls and read
     // every result we seal.
     const accountPub = loadAccountSignKey();
-    if (!accountPub) return undefined;
-    if (!verifyOutboxKey(accountPub, data.outboxPublicKey, data.outboxPublicKeySig)) return undefined;
+    if (!accountPub) return outboxPub;
+    if (!verifyOutboxKey(accountPub, data.outboxPublicKey, data.outboxPublicKeySig)) return outboxPub;
+    // With the account's ML-DSA key pinned, an Ed25519 signature alone no longer
+    // vouches for a key: whoever can forge Ed25519 could otherwise hand us their own.
+    // No ML-DSA signature yet → seal nothing (results queue) until the app publishes one.
+    const accountPqPub = loadAccountSignPqKey();
+    if (accountPqPub && !(data.outboxPublicKeySigPq
+      && verifyMlDsa(accountPqPub, outboxKeyMessage(data.outboxPublicKey), data.outboxPublicKeySigPq))) return outboxPub;
+    // A key already verified this run never changes under us: a later response naming a
+    // different one is ignored, not adopted.
+    if (outboxPub && Buffer.from(outboxPub).toString("base64") !== data.outboxPublicKey) return outboxPub;
     outboxPub = decodeAccountPublicKey(data.outboxPublicKey);
+    if (data.outboxPqPublicKey && data.outboxPqPublicKeySig
+      && verifyOutboxPqKey(accountPub, data.outboxPublicKey, data.outboxPqPublicKey, data.outboxPqPublicKeySig)
+      && (!accountPqPub || (data.outboxPqPublicKeySigPq
+        && verifyMlDsa(accountPqPub, outboxPqKeyMessage(data.outboxPublicKey, data.outboxPqPublicKey), data.outboxPqPublicKeySigPq)))) {
+      try { outboxPq = decodeAccountPqPublicKey(data.outboxPqPublicKey); } catch { /* malformed → stay v1 */ }
+    }
     return outboxPub;
   } catch {
-    return undefined;
+    return outboxPub;
   }
+}
+
+/** The account's verified X-Wing key, when there is one — pass it to seal/sealJson. */
+function accountPq(): Uint8Array | undefined {
+  return outboxPq;
 }
 
 /**
@@ -166,7 +200,7 @@ async function uploadBlob(pub: Uint8Array, bytes: Uint8Array): Promise<string | 
     const res = await apiRequest("/api/outbox/blob", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ sealed: seal(pub, bytes) }),
+      body: JSON.stringify({ sealed: seal(pub, bytes, accountPq()) }),
     });
     if (!res.ok) return undefined;
     const data = (await res.json()) as { id?: string };
@@ -316,13 +350,13 @@ export async function postOutbox(
     ...(packedSource ? { source: packedSource } : {}),
   };
 
-  let sealed = sealJson(pub, envelope);
+  let sealed = sealJson(pub, envelope, accountPq());
   if (sealed.length > 128 * 1024) {
     // The budget arithmetic above should make this unreachable; if it is ever wrong,
     // the ANSWER is what gets clipped, never the attachments — those are the part the
     // user cannot reconstruct from anywhere else.
     envelope.content = body.slice(0, Math.max(0, MAX_CLOUD_PLAINTEXT / 2)) + "\n…truncated";
-    sealed = sealJson(pub, envelope);
+    sealed = sealJson(pub, envelope, accountPq());
   }
 
   try {
@@ -388,7 +422,7 @@ export async function postQueuedCargo(req: CargoSaveRequest): Promise<QueuedCarg
         "or re-link this terminal from the app, then save again",
     };
   }
-  const sealed = sealJson(pub, queuedCargoEnvelope(req, new Date(), machineOrigin()));
+  const sealed = sealJson(pub, queuedCargoEnvelope(req, new Date(), machineOrigin()), accountPq());
   if (Math.floor((sealed.length * 3) / 4) > MAX_QUEUED_CARGO_SEALED_BYTES) {
     return { ok: false, reason: "the artifact is too large to queue — trim it below 512 KB" };
   }

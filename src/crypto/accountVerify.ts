@@ -16,6 +16,83 @@
  */
 
 import { ed25519 } from "@noble/curves/ed25519";
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
+
+// ── Hybrid account signatures (Ed25519 + ML-DSA-65) ────────────────────────────────
+// Every account signature used to be Ed25519 alone, so whoever can forge Ed25519 from
+// the account's public key (a classical break of the 256-bit curves, or a quantum
+// computer) could forge any control frame, channel config or outbox-key binding. A
+// terminal that has ALSO pinned the account's ML-DSA-65 key (accountTrust.ts) requires
+// BOTH signatures over the same bytes, so a forger has to break both schemes.
+//
+// Wire: a classical signature is bare base64 (64 bytes). A hybrid one is
+//   "h1." + base64(ed25519 sig) + "." + base64(ML-DSA-65 sig, context "privateer-account-v1")
+// The app sends the hybrid form only to a terminal whose context frame says it has the
+// ML-DSA pin (an older terminal would read it as a bad signature). A terminal WITH the
+// pin refuses anything that isn't hybrid, so stripping the ML-DSA half is no downgrade.
+// MUST match treeview/client/services/accountSign.ts.
+const HYBRID_PREFIX = "h1.";
+export const ACCOUNT_PQ_CONTEXT = enc0("privateer-account-v1");
+export const ML_DSA65_PUBLIC_KEY_BYTES = 1952;
+const ML_DSA65_SIGNATURE_BYTES = 3309;
+
+function enc0(text: string): Uint8Array {
+  return new TextEncoder().encode(text);
+}
+
+function b64(value: string): Uint8Array {
+  return new Uint8Array(Buffer.from(value, "base64"));
+}
+
+/**
+ * The single verification rule every account signature goes through. `pqPubB64` is the
+ * pinned ML-DSA key, or undefined if this terminal has none yet:
+ *   - pinned  → the signature must be hybrid and BOTH halves must verify;
+ *   - unpinned → the Ed25519 signature must verify (a hybrid one is accepted on its
+ *                Ed25519 half, since there is nothing yet to check the other against).
+ * False on any malformation.
+ */
+export function verifyAccountSignature(
+  accountSignPubB64: string,
+  pqPubB64: string | undefined,
+  message: Uint8Array,
+  sigB64: string,
+): boolean {
+  try {
+    const pub = b64(accountSignPubB64);
+    if (pub.length !== 32 || typeof sigB64 !== "string") return false;
+    let edSig: Uint8Array;
+    let pqSig: Uint8Array | undefined;
+    if (sigB64.startsWith(HYBRID_PREFIX)) {
+      const parts = sigB64.slice(HYBRID_PREFIX.length).split(".");
+      if (parts.length !== 2) return false;
+      edSig = b64(parts[0]);
+      pqSig = b64(parts[1]);
+    } else {
+      edSig = b64(sigB64);
+    }
+    if (edSig.length !== 64 || !ed25519.verify(edSig, message, pub)) return false;
+    if (!pqPubB64) return true;
+    if (!pqSig || pqSig.length !== ML_DSA65_SIGNATURE_BYTES) return false;
+    const pqPub = b64(pqPubB64);
+    if (pqPub.length !== ML_DSA65_PUBLIC_KEY_BYTES) return false;
+    return ml_dsa65.verify(pqSig, message, pqPub, { context: ACCOUNT_PQ_CONTEXT });
+  } catch {
+    return false;
+  }
+}
+
+/** Verify a bare ML-DSA-65 signature (base64) against a base64 public key. */
+export function verifyMlDsa(pqPubB64: string, message: Uint8Array, sigB64: string): boolean {
+  try {
+    const pqPub = b64(pqPubB64);
+    const sig = b64(sigB64);
+    if (pqPub.length !== ML_DSA65_PUBLIC_KEY_BYTES || sig.length !== ML_DSA65_SIGNATURE_BYTES) return false;
+    return ml_dsa65.verify(sig, message, pqPub, { context: ACCOUNT_PQ_CONTEXT });
+  } catch {
+    return false;
+  }
+}
 
 const enc = new TextEncoder();
 const DOMAIN = "privateer-channel-cfg-v1";
@@ -55,15 +132,8 @@ export function channelSaveMessage(env: ChannelSaveEnvelope): Uint8Array {
 /** Verify an Ed25519 signature (base64) over the canonical envelope against the pinned
  *  account signing public key (base64). Returns false on ANY malformation — the caller
  *  fail-closes (rejects the save) on false. */
-export function verifyChannelSave(accountSignPubB64: string, env: ChannelSaveEnvelope, sigB64: string): boolean {
-  try {
-    const pub = new Uint8Array(Buffer.from(accountSignPubB64, "base64"));
-    const sig = new Uint8Array(Buffer.from(sigB64, "base64"));
-    if (pub.length !== 32) return false;
-    return ed25519.verify(sig, channelSaveMessage(env), pub);
-  } catch {
-    return false;
-  }
+export function verifyChannelSave(accountSignPubB64: string, env: ChannelSaveEnvelope, sigB64: string, pqPubB64?: string): boolean {
+  return verifyAccountSignature(accountSignPubB64, pqPubB64, channelSaveMessage(env), sigB64);
 }
 
 // The outbox recipient key (X25519) is fetched live from the UNTRUSTED server, so a
@@ -83,14 +153,33 @@ const OUTBOX_KEY_DOMAIN = "privateer-outbox-key-v1";
  *  against the pinned account signing public key (base64). Returns false on ANY
  *  malformation — the caller fail-closes (refuses to seal) on false. */
 export function verifyOutboxKey(accountSignPubB64: string, outboxPubB64: string, sigB64: string): boolean {
+  return verifyAccountSignature(accountSignPubB64, undefined, outboxKeyMessage(outboxPubB64), sigB64);
+}
+
+export function outboxKeyMessage(outboxPubB64: string): Uint8Array {
+  return enc.encode(OUTBOX_KEY_DOMAIN + outboxPubB64);
+}
+
+// The account's X-Wing outbox key (wire v2) is signed TOGETHER with the X25519 one, so a
+// server can't pair either with a key it chose. MUST match the signer:
+//   treeview/client/services/accountSign.ts signOutboxPqKey()
+const OUTBOX_PQ_KEY_DOMAIN = "privateer-outbox-pq-key-v1";
+
+/** Verify the account's signature over (X25519 outbox key, X-Wing outbox key), both
+ *  base64, against the pinned account signing key. False on ANY malformation. */
+export function verifyOutboxPqKey(accountSignPubB64: string, outboxPubB64: string, pqPubB64: string, sigB64: string): boolean {
   try {
     const pub = new Uint8Array(Buffer.from(accountSignPubB64, "base64"));
     const sig = new Uint8Array(Buffer.from(sigB64, "base64"));
     if (pub.length !== 32) return false;
-    return ed25519.verify(sig, enc.encode(OUTBOX_KEY_DOMAIN + outboxPubB64), pub);
+    return ed25519.verify(sig, outboxPqKeyMessage(outboxPubB64, pqPubB64), pub);
   } catch {
     return false;
   }
+}
+
+export function outboxPqKeyMessage(outboxPubB64: string, pqPubB64: string): Uint8Array {
+  return enc.encode(`${OUTBOX_PQ_KEY_DOMAIN}${outboxPubB64}|${pqPubB64}`);
 }
 
 // ── Generic signed control frames (H2) ──────────────────────────────────────────
@@ -126,13 +215,19 @@ export function controlMessage(env: ControlEnvelope): Uint8Array {
 /** Verify an Ed25519 signature (base64) over a control envelope against the pinned
  *  account signing public key (base64). Returns false on ANY malformation — the caller
  *  fail-closes (refuses the mutation) on false. */
-export function verifyControl(accountSignPubB64: string, env: ControlEnvelope, sigB64: string): boolean {
-  try {
-    const pub = new Uint8Array(Buffer.from(accountSignPubB64, "base64"));
-    const sig = new Uint8Array(Buffer.from(sigB64, "base64"));
-    if (pub.length !== 32) return false;
-    return ed25519.verify(sig, controlMessage(env), pub);
-  } catch {
-    return false;
-  }
+export function verifyControl(accountSignPubB64: string, env: ControlEnvelope, sigB64: string, pqPubB64?: string): boolean {
+  return verifyAccountSignature(accountSignPubB64, pqPubB64, controlMessage(env), sigB64);
+}
+
+// ── Pinning the account's ML-DSA key on a terminal linked before it existed ──────────
+// The app sends `account_pq_pin` as an ordinary signed control frame (args { pqPub,
+// pop }), verified by the Ed25519 key already pinned at link. `pop` is an ML-DSA
+// signature by the NEW key over this message, proof the app holds it. Once pinned it is
+// never replaced (only a re-link starts over). The upgrade is signed classically, so it
+// must happen while Ed25519 still holds; afterwards every frame needs both signatures.
+// MUST match treeview/client/services/accountSign.ts accountPqPinProof().
+const PQ_PIN_DOMAIN = "privateer-account-pq-pin-v1";
+
+export function accountPqPinMessage(termId: string, pqPubB64: string): Uint8Array {
+  return enc.encode(`${PQ_PIN_DOMAIN}${termId}|${pqPubB64}`);
 }

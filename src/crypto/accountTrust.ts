@@ -22,6 +22,34 @@ import { globalDir } from "../config/paths.ts";
 interface AccountTrustFile {
   v: 1;
   accountSignPub: string; // base64 Ed25519 public key
+  // base64 ML-DSA-65 public key (1952 bytes). Once present, every account signature
+  // must be hybrid (accountVerify.verifyAccountSignature). Set at link, or later by an
+  // account_pq_pin frame verified with accountSignPub; never replaced except by a re-link.
+  accountSignPqPub?: string;
+  // Set the first time a prompt, command or picker answer arrives account-signed and
+  // verifies: the account's app signs those frames now, so from then on this terminal
+  // refuses unsigned ones (a relay can't forge the first signature, so it can't set
+  // this; it can only fail to deliver). Cleared by a re-link, like everything here.
+  appSignsFrames?: boolean;
+}
+
+function readTrust(): AccountTrustFile | undefined {
+  try {
+    const parsed = JSON.parse(readFileSync(trustPath(), "utf8")) as AccountTrustFile;
+    return parsed?.v === 1 && typeof parsed.accountSignPub === "string" ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function writeTrust(file: AccountTrustFile): boolean {
+  try {
+    writeFileSync(trustPath(), JSON.stringify(file), { mode: 0o600 });
+    try { chmodSync(trustPath(), 0o600); } catch { /* non-POSIX FS */ }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function trustPath(): string {
@@ -30,23 +58,57 @@ function trustPath(): string {
 
 /** Pin the account signing public key (idempotent). A blank/absent value is ignored
  *  (an older app or a locked vault simply doesn't establish the pin). */
-export function pinAccountSignKey(pub: string | undefined | null): void {
+export function pinAccountSignKey(pub: string | undefined | null, pqPub?: string | null): void {
   const value = (pub ?? "").trim();
   if (!value) return;
-  try {
-    const file: AccountTrustFile = { v: 1, accountSignPub: value };
-    writeFileSync(trustPath(), JSON.stringify(file), { mode: 0o600 });
-    try { chmodSync(trustPath(), 0o600); } catch { /* non-POSIX FS */ }
-  } catch {
-    /* best effort — a missing pin just means channel-saves fail-closed until re-link */
-  }
+  const pq = validPqPub(pqPub);
+  // A link is the one moment a pin may be replaced, so this writes the whole file. A
+  // malformed ML-DSA key is dropped rather than refusing the link: the terminal then
+  // stays classical until the app upgrades it.
+  /* best effort — a missing pin just means channel-saves fail-closed until re-link */
+  writeTrust({ v: 1, accountSignPub: value, ...(pq ? { accountSignPqPub: pq } : {}) });
 }
 
 /** The pinned account signing public key (base64), or undefined if none is pinned. */
 export function loadAccountSignKey(): string | undefined {
+  return readTrust()?.accountSignPub;
+}
+
+/** True once this account's app has sent a verified signed prompt/command/answer. */
+export function appSignsFrames(): boolean {
+  return readTrust()?.appSignsFrames === true;
+}
+
+/** Record that the app signs its prompts, commands and answers (see AccountTrustFile). */
+export function markAppSignsFrames(): void {
+  const current = readTrust();
+  if (current && !current.appSignsFrames) writeTrust({ ...current, appSignsFrames: true });
+}
+
+/** The pinned account ML-DSA-65 key (base64), or undefined while this terminal is classical. */
+export function loadAccountSignPqKey(): string | undefined {
+  return readTrust()?.accountSignPqPub;
+}
+
+/**
+ * Pin the account's ML-DSA key on a terminal that already pinned its Ed25519 key. The
+ * caller has verified the request (accountVerify, account_pq_pin). Returns "pinned",
+ * "same" when this exact key is already pinned, or "refused" when there is no Ed25519
+ * pin, the key is malformed, or a DIFFERENT ML-DSA key is pinned (never replaced).
+ */
+export function pinAccountSignPqKey(pqPub: string): "pinned" | "same" | "refused" {
+  const current = readTrust();
+  const pq = validPqPub(pqPub);
+  if (!current || !pq) return "refused";
+  if (current.accountSignPqPub) return current.accountSignPqPub === pq ? "same" : "refused";
+  return writeTrust({ ...current, accountSignPqPub: pq }) ? "pinned" : "refused";
+}
+
+function validPqPub(value: string | undefined | null): string | undefined {
+  const v = (value ?? "").trim();
+  if (!v) return undefined;
   try {
-    const parsed = JSON.parse(readFileSync(trustPath(), "utf8")) as AccountTrustFile;
-    return parsed?.v === 1 && typeof parsed.accountSignPub === "string" ? parsed.accountSignPub : undefined;
+    return Buffer.from(v, "base64").length === 1952 ? v : undefined;
   } catch {
     return undefined;
   }

@@ -290,6 +290,22 @@ link cannot. The two frames that **lower the permission gate** are signed the sa
 `approval_response` with `decision: "allow"` (args bind the request `id`, so a
 signature answers exactly one pending ask). Their safe directions — `no_quarter` off
 and a deny — stay unsigned, and any decision other than an exact `"allow"` is a deny.
+`privacy` with `off: true` (drops the PII scan, redaction and exfiltration guards) is
+signed and strict too; `off: false` is not.
+
+**Prompts, commands and picker answers (2026-12-09).** The app signs `prompt`
+(`{text}`), `command` (`{text}`, strict) and `select_response` (`{id, value}`). A
+terminal accepts them unsigned only until the first signed one verifies; that sets
+`appSignsFrames` in `account-trust.json` (cleared by a re-link), and from then on an
+unsigned one is refused. The relay can't forge the first signature, so it can't set
+the ratchet, only withhold it. Two things need a signature from the start, because an
+older app can't make one and they widen what the agent may do: posture commands
+(`/mode`, `/privacy`, `/pii`, `/zdr`, `/no-quarter`, `/remote-access`; refused in
+`RemoteBridge.onCommand` unless signed), and pickers marked `requireSigned` (the
+permission-mode picker, tool and extension `select`/`confirm`, an outside agent's
+permission ask, and every harbor workflow gate). An unsigned answer to one of those is
+treated as no answer. Attachment frames are still unsigned: a relay could add a file to
+a signed prompt's turn, not start one.
 Verified in `RelayClient.handle`, so it covers every relay-backed session; the desktop
 app's local IPC path is not a relay and doesn't carry signatures.
 The replay watermark is **per-terminal** (`crypto/accountTrust.ts`

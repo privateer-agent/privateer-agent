@@ -385,12 +385,14 @@ export async function pollForToken(
     const res = await postJson(base, "/auth/device/token", { device_code: code.device_code });
 
     if (res.ok) {
-      const data = (await res.json()) as Omit<Credentials, "serverBaseUrl"> & { accountSignPub?: string };
+      const data = (await res.json()) as Omit<Credentials, "serverBaseUrl"> & { accountSignPub?: string; accountSignPqPub?: string };
       const creds: Credentials = { accessToken: data.accessToken, refreshToken: data.refreshToken, user: data.user, serverBaseUrl: base };
       saveCredentials(creds);
       // Pin the account's signing public key (TOFU) so channel-config from the app can
       // be verified as genuinely coming from the account, not a forging relay (F7/F8).
-      pinAccountSignKey(data.accountSignPub);
+      // …and its ML-DSA key when the link carried one: every account signature must
+      // then be hybrid (Ed25519 + ML-DSA-65).
+      pinAccountSignKey(data.accountSignPub, data.accountSignPqPub);
       notifySignedIn();
       return creds;
     }

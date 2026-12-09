@@ -301,7 +301,7 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
   });
 
   const ask = async (title: string, options: { value: string; label: string }[], signal: AbortSignal) =>
-    bridge.selectRemote({ title, options }, signal);
+    bridge.selectRemote({ title, options, requireSigned: true }, signal);
 
   const ui: ExternalUi = {
     approveTool,

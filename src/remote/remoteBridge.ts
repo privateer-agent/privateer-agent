@@ -124,8 +124,16 @@ export interface SkillsPayload {
 }
 
 // A CLI-initiated selection prompt relayed to the app (e.g. pick a model).
+/** Slash commands that change what the agent may do (see the bridge's onCommand). */
+export function isPostureCommand(text: string): boolean {
+  return /^\/(mode|privacy|pii|zdr|no-quarter|remote-access)(\s|$)/i.test(text.trim());
+}
+
 export interface SelectRequest {
   title: string;
+  // The answer widens what the agent may do (a permission mode, running without ZDR):
+  // an answer that didn't arrive account-signed is treated as no answer.
+  requireSigned?: boolean;
   options: { value: string; label: string; hint?: string }[];
   current?: string;
 }
@@ -159,7 +167,7 @@ export interface RemoteBridgeConfig {
   onRevoked?: () => void;
   // A slash command arrived from the app composer (e.g. "/model provider/id").
   // Route it to the same command dispatcher the local REPL uses.
-  onCommand?: (text: string) => void;
+  onCommand?: (text: string, signed: boolean) => void;
   // The app's extensions manager opened — the owner should push the installed list.
   onExtensionsList?: () => void;
   // The app asked to install / remove a Pi extension by source spec. `sig`+`ts`
@@ -291,7 +299,17 @@ export class RemoteBridge {
     onInterrupt: () => this.cfg.onInterrupt?.(),
     onTerminate: () => this.cfg.onTerminate?.(),
     onRevoked: () => this.cfg.onRevoked?.(),
-    onCommand: (text) => this.cfg.onCommand?.(text),
+    // A command that changes this terminal's own posture (permission mode, the privacy
+    // filter, the ZDR requirement) must arrive account-signed, or from this machine's
+    // own window (desktop IPC passes signed=true). A relay can otherwise forge
+    // "/mode bypass" or "/privacy off" as if the user typed it.
+    onCommand: (text, signed) => {
+      if (signed !== true && isPostureCommand(text)) {
+        this.relay?.sendNotice?.(`Refused ${text.trim().split(/\s+/)[0]} from the app: it changes what the agent may do, and it wasn't signed by your account. Update the app, or run it at the machine.`);
+        return;
+      }
+      this.cfg.onCommand?.(text, signed === true);
+    },
     onExtensionsList: () => this.cfg.onExtensionsList?.(),
     onExtensionsAdd: (source, sig, ts) => this.cfg.onExtensionsAdd?.(source, sig, ts),
     onExtensionsRemove: (source, sig, ts) => this.cfg.onExtensionsRemove?.(source, sig, ts),
@@ -347,8 +365,15 @@ export class RemoteBridge {
       const resolve = this.pending.get(id);
       if (resolve) resolve(decision);
     },
-    onSelectResponse: (id, value) => {
-      this.pendingSelects.get(id)?.resolve(value);
+    onSelectResponse: (id, value, signed) => {
+      const pending = this.pendingSelects.get(id);
+      if (!pending) return;
+      if (pending.req.requireSigned && !signed) {
+        this.relay?.sendNotice?.("Ignored an unsigned answer to a question that changes what the agent may do. Update the app, then answer again.");
+        pending.resolve(null);
+        return;
+      }
+      pending.resolve(value);
     },
     onInputResponse: (id, value) => {
       this.pendingInputs.get(id)?.resolve(value);

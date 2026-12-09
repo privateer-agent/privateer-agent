@@ -82,6 +82,19 @@ test("context frame: a near-home path is not mistaken for home", () => {
   assert.equal(sent[0].cwd, `${homedir()}2/work`);
 });
 
+test("context frame: the X-Wing key travels only with its binding tag", () => {
+  const { relay, sent } = relayWithSocket();
+  relay.sendContext({ version: "1", terminalPub: "pub", terminalPqPub: "pq", terminalPqBind: "tag" });
+  relay.sendContext({ version: "1", terminalPub: "pub", terminalPqPub: "pq" });
+  relay.sendContext({ version: "1", terminalPub: "pub", terminalPqBind: "tag" });
+  assert.equal(sent[0].terminalPqPub, "pq");
+  assert.equal(sent[0].terminalPqBind, "tag");
+  for (const f of [sent[1], sent[2]]) {
+    assert.equal("terminalPqPub" in f, false, "a key without its tag is useless to the app — and a tag alone means nothing");
+    assert.equal("terminalPqBind" in f, false);
+  }
+});
+
 test("context frame: an external agent is announced by kind and name, and nothing else rides along", () => {
   const { relay, sent } = relayWithSocket();
   relay.sendContext({ model: "anthropic:claude-x", external: { kind: "pi", name: "Pi", extra: "no" } as any });
