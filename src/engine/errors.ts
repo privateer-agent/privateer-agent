@@ -118,6 +118,17 @@ export function isAccountCapCode(code: string | null | undefined): boolean {
 }
 
 /**
+ * What to do about a cap. A guest's free allowance (GUEST_AGENT_CAP_REACHED, from the
+ * `privateer-guest` provider) has no account to upgrade or top up: its own message
+ * already says "Create a free account", so it gets that, not the account advice.
+ */
+function capHint(code: string | null | undefined): string {
+  return typeof code === "string" && /^GUEST_/i.test(code)
+    ? "Create a free Privateer account to keep going, or run /provider to use your own API key."
+    : "Upgrade or top up your Privateer account, or run /provider to use your own API key.";
+}
+
+/**
  * Balance guidance for the signed-in Privateer account channel ONLY. A bare 429
  * is not evidence of an empty balance; neither is a daily cap or provider quota.
  * The SDK may retain the JSON body (flat or OpenAI-shaped), or just its message.
@@ -316,7 +327,7 @@ export function describeError(err: unknown): DescribedError {
   if (isAccountCapCode(facts.code) || (status === 429 && capText)) {
     return out({
       message: facts.providerMessage ?? text,
-      hint: "Upgrade or top up your Privateer account, or run /provider to use your own API key.",
+      hint: capHint(facts.code),
     });
   }
   // Privateer machine-login expiry (thrown by the session spawn after the
@@ -577,6 +588,23 @@ export function describeErrorText(
     return null;
   }
 
+  // The body after the status, when it is JSON: the Privateer server answers flat
+  // `{ message, code }`, OpenAI-shaped servers `{ error: { message, code } }`.
+  const body = jsonBodyAfterStatus(s);
+  // A hard account cap rides a 429 (or 402) too. It is not a throttle — waiting a
+  // moment never clears it — and the server already wrote the sentence the user
+  // needs ("Daily message limit of 25 reached. Upgrade or top up to continue.").
+  // Read off the text alone it used to come out as "Rate limited (429). Wait a
+  // moment", which is the wrong cause and the wrong next step (2026-12-10).
+  if (
+    (status === 429 || status === 402) &&
+    (isAccountCapCode(body?.code) || /limit of .* reached|upgrade or top ?up|usage limit reached/i.test(s))
+  ) {
+    return {
+      message: redactText(body?.message ?? compactProviderError(s.replace(/^\s*\d{3}:?\s*/, ""))),
+      hint: capHint(body?.code),
+    };
+  }
   if (status === 429) {
     const stated = retryAfterMs(s);
     return {
@@ -614,11 +642,30 @@ export function describeErrorText(
     };
   }
   if (status >= 500) {
+    // Say the server's sentence, not its JSON: `503: {"message":…,"code":…}` was
+    // printed whole on every surface, the phone's chat card included.
     return {
-      message: redactText(compactProviderError(s)),
-      hint: "Usually transient — retry shortly.",
+      message: redactText(body?.message ? `${body.message} (${status}${body.code ? ` ${body.code}` : ""})` : compactProviderError(s)),
+      hint: account
+        ? "Privateer couldn't run this model just now. Send it again in a moment, or pick another model with /model."
+        : "Usually transient — retry shortly.",
       retryable: true,
     };
   }
   return null;
+}
+
+/** `{ message, code }` from a status-first error text whose rest is a JSON body. */
+function jsonBodyAfterStatus(text: string): { message?: string; code?: string } | null {
+  const rest = text.replace(/^\s*\d{3}(?:\s+status code)?:?\s*/i, "");
+  if (!rest.startsWith("{")) return null;
+  try {
+    const j = JSON.parse(rest);
+    const e = j && typeof j.error === "object" && j.error ? j.error : j;
+    const message = typeof e?.message === "string" && e.message.trim() ? e.message.trim().slice(0, 400) : undefined;
+    const code = typeof e?.code === "string" ? e.code : undefined;
+    return message || code ? { message, code } : null;
+  } catch {
+    return null;
+  }
 }

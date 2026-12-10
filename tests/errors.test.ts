@@ -296,3 +296,41 @@ test("a bare connection failure and a bodiless 401 say what failed and what to d
   // A 401 that DID carry the provider's own words keeps them.
   assert.match(describeErrorText("401 Invalid API key provided", { provider: "openai" })!.message, /Invalid API key provided/);
 });
+
+test("describeErrorText: a daily cap behind a 429 says the cap, not 'rate limited', and is not retryable", () => {
+  const raw = '429 {"message":"Daily message limit of 25 reached. Upgrade or top up to continue.","code":"DAILY_CAP_HIT","kind":"message","cap":25}';
+  const d = describeErrorText(raw, { provider: "privateer" });
+  assert.ok(d);
+  assert.equal(d!.message, "Daily message limit of 25 reached. Upgrade or top up to continue.");
+  assert.match(d!.hint ?? "", /Upgrade or top up/);
+  assert.notEqual(d!.retryable, true);
+  // A real throttle is still a throttle.
+  const t = describeErrorText("429 status code (no body)", { provider: "privateer" });
+  assert.equal(t!.message, "Rate limited (429).");
+  assert.equal(t!.retryable, true);
+});
+
+test("describeErrorText: a 5xx says the server's sentence, never its raw JSON", () => {
+  const raw = '503 {"message":"Something went wrong. Please try again.","type":"invalid_request_error","code":"TINFOIL_KEY_UNAVAILABLE"}';
+  const d = describeErrorText(raw, { provider: "privateer" });
+  assert.equal(d!.message, "Something went wrong. Please try again. (503 TINFOIL_KEY_UNAVAILABLE)");
+  assert.doesNotMatch(d!.message, /[{}]/);
+  assert.match(d!.hint ?? "", /another model/);
+  assert.equal(d!.retryable, true);
+  // A non-JSON 5xx body is printed as before.
+  assert.equal(describeErrorText("502 Bad Gateway")!.message, "502 Bad Gateway");
+});
+
+test("a guest's free allowance says to create an account, never to top one up (2026-12-10)", () => {
+  // The guest route's OpenAI-shaped 429 (server/routes/guest.js guestAgentAllowance).
+  const text = '429 {"error":{"message":"You\'ve used today\'s free Super Computer allowance. Create a free account to keep going.","type":"rate_limit_error","code":"GUEST_AGENT_CAP_REACHED"}}';
+  const d = describeErrorText(text, { provider: "privateer-guest" });
+  assert.ok(d, "described");
+  assert.match(d!.message, /free Super Computer allowance/);
+  assert.match(d!.hint ?? "", /Create a free Privateer account/);
+  assert.doesNotMatch(d!.hint ?? "", /top up/i);
+  assert.ok(!(d as any).retryable, "a cap is never retryable");
+  // A signed-in account's cap keeps the account advice.
+  const acct = describeErrorText('429 {"code":"DAILY_CAP_HIT","message":"Daily message limit of 25 reached."}', { provider: "privateer" });
+  assert.match(acct!.hint ?? "", /Upgrade or top up/);
+});
