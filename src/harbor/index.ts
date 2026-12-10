@@ -37,7 +37,7 @@ import { readRunningPlatforms } from "../channels/status.ts";
 import { terminalPublicKeyBase64, terminalPqAdvert } from "../crypto/terminalKey.ts";
 import { openJsonFromApp } from "../crypto/terminalUnseal.ts";
 import { verifyChannelSave } from "../crypto/accountVerify.ts";
-import { loadAccountSignKey, loadAccountSignPqKey, loadLastControlTs, saveLastControlTs } from "../crypto/accountTrust.ts";
+import { loadAccountSignKey, loadAccountSignPqKey, isControlTsStale, saveLastControlTs } from "../crypto/accountTrust.ts";
 import { authorizeControl, controlRequiresFreshTs } from "../remote/controlAuth.ts";
 import { hasCredentials, loadCredentials, revokeLocalSessions, revokeAccountSession, apiRequest, acquireAccountCredential, handleServerRevoke } from "../auth/privateer.ts";
 import {
@@ -641,8 +641,7 @@ export class Harbor {
     if (!verifyChannelSave(accountPub, { termId: routineRelayId(), ts, draft, sealedSecrets }, sig, loadAccountSignPqKey())) {
       return "Couldn't verify this change came from your account.";
     }
-    const lastTs = loadLastControlTs(routineRelayId());
-    if (ts < lastTs) return "Ignored an out-of-date channel change.";
+    if (isControlTsStale(routineRelayId(), ts, false)) return "Ignored an out-of-date channel change.";
     saveLastControlTs(routineRelayId(), ts);
 
     let withSecrets = draft;

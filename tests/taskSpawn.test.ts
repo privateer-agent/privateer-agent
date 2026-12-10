@@ -42,6 +42,10 @@ const TERM = "routines-task-test";
 
 test.after(() => { try { rmSync(HOME, { recursive: true, force: true }); } catch { /* best effort */ } });
 
+// Signed timestamps are near "now": a terminal with no watermark yet refuses a frame
+// signed more than five minutes ago (accountTrust.isControlTsStale).
+const BASE = Date.now();
+
 test("taskControlArgs: normalizes absent fields to null (fixed key set for signing)", () => {
   assert.deepEqual(taskControlArgs({ prompt: "do a thing" }), {
     prompt: "do a thing",
@@ -63,7 +67,7 @@ test("task_submit: a correctly-signed frame passes the RCE gate", () => {
   pinAccountSignKey(pub(MK));
   const spec = { prompt: "summarize the repo", title: "summary" };
   const args = taskControlArgs(spec);
-  const ts = 1_752_100_000_000;
+  const ts = BASE + 100000000;
   const r = authorizeControl(TERM, "task_submit", args, sign(MK, { termId: TERM, ts, action: "task_submit", args }), ts);
   assert.equal(r.ok, true);
 });
@@ -71,7 +75,7 @@ test("task_submit: a correctly-signed frame passes the RCE gate", () => {
 test("task_submit: a forged frame (tampered prompt) is refused", () => {
   pinAccountSignKey(pub(MK));
   const signedSpec = { prompt: "read the readme" };
-  const ts = 1_752_100_100_000;
+  const ts = BASE + 100100000;
   const sig = sign(MK, { termId: TERM, ts, action: "task_submit", args: taskControlArgs(signedSpec) });
   // Attacker swaps the prompt to something malicious after signing.
   const forged = taskControlArgs({ prompt: "rm -rf / via bash" });
@@ -83,18 +87,18 @@ test("task_submit: a forged frame (tampered prompt) is refused", () => {
 test("task_submit: an unsigned frame is refused (fail-closed)", () => {
   pinAccountSignKey(pub(MK));
   const args = taskControlArgs({ prompt: "anything" });
-  assert.equal(authorizeControl(TERM, "task_submit", args, undefined, 1_752_100_200_000).ok, false);
+  assert.equal(authorizeControl(TERM, "task_submit", args, undefined, BASE + 100200000).ok, false);
 });
 
 test("task_spawn: shares the same signed-args gate as task_submit", () => {
   pinAccountSignKey(pub(MK));
   const spec = { prompt: "help me refactor", title: "refactor", cwd: "/repo" };
   const args = taskControlArgs(spec);
-  const ts = 1_752_100_300_000;
+  const ts = BASE + 100300000;
   const good = authorizeControl(TERM, "task_spawn", args, sign(MK, { termId: TERM, ts, action: "task_spawn", args }), ts);
   assert.equal(good.ok, true);
   // A signature made for task_submit must NOT authorize a task_spawn (action binds).
-  const ts2 = 1_752_100_400_000;
+  const ts2 = BASE + 100400000;
   const crossSig = sign(MK, { termId: TERM, ts: ts2, action: "task_submit", args });
   assert.equal(authorizeControl(TERM, "task_spawn", args, crossSig, ts2).ok, false);
 });
@@ -123,7 +127,7 @@ test("task frames are strict: an equal-ts replay is refused (non-idempotent RCE)
   pinAccountSignKey(pub(MK));
   const spec = { prompt: "run me once" };
   const args = taskControlArgs(spec);
-  const ts = 1_752_100_600_000;
+  const ts = BASE + 100600000;
   const sig = sign(MK, { termId: TERM, ts, action: "task_submit", args });
   // First delivery accepted (advances the watermark to ts).
   assert.equal(authorizeControl(TERM, "task_submit", args, sig, ts, { strict: true }).ok, true);
@@ -137,7 +141,7 @@ test("task frames are strict: an equal-ts replay is refused (non-idempotent RCE)
 test("non-strict (idempotent config) still accepts an equal-ts replay by design", () => {
   pinAccountSignKey(pub(MK));
   const args = { idOrName: "job" };
-  const ts = 1_752_100_700_000;
+  const ts = BASE + 100700000;
   const sig = sign(MK, { termId: TERM, ts, action: "routines_set_enabled", args });
   assert.equal(authorizeControl(TERM, "routines_set_enabled", args, sig, ts).ok, true);
   // Same ts re-applies the same config — harmless, so the default path accepts it.
@@ -160,7 +164,7 @@ test("task gate: no pinned account key ⇒ refused", () => {
   clearAccountSignKey();
   const spec = { prompt: "p" };
   const args = taskControlArgs(spec);
-  const ts = 1_752_100_500_000;
+  const ts = BASE + 100500000;
   const r = authorizeControl(TERM, "task_submit", args, sign(MK, { termId: TERM, ts, action: "task_submit", args }), ts);
   assert.equal(r.ok, false);
   assert.match(r.message ?? "", /re-link/i);
@@ -179,7 +183,7 @@ test("task_spawn: a promptless spawn (New agent) signs, parses and verifies unch
   assert.deepEqual(spec, { prompt: "" });
   const args = taskControlArgs(spec);
   assert.deepEqual(args, { prompt: "", cwd: null, model: null, tools: null, title: null });
-  const ts = 1_752_100_900_000;
+  const ts = BASE + 100900000;
   const sig = sign(MK, { termId: TERM, ts, action: "task_spawn", args });
   assert.equal(authorizeControl(TERM, "task_spawn", args, sig, ts, { strict: true }).ok, true);
   // Nothing to derive a title from → the documented fallback, not a crash.
@@ -195,15 +199,15 @@ test("task_spawn: an outside agent is signed, and the agent can't be dropped or 
   assert.deepEqual(spec, { prompt: "", agent: "claude-code", cwd: "~/src/app" });
   const args = taskControlArgs(spec);
   assert.deepEqual(args, { prompt: "", cwd: "~/src/app", model: null, tools: null, title: null, agent: "claude-code" });
-  const ts = 1_752_101_000_000;
+  const ts = BASE + 101000000;
   const sig = sign(MK, { termId: TERM, ts, action: "task_spawn", args });
   assert.equal(authorizeControl(TERM, "task_spawn", args, sig, ts, { strict: true }).ok, true);
   // The relay strips `agent`: a plain Privateer spawn no longer matches the signature.
-  const ts2 = 1_752_101_100_000;
+  const ts2 = BASE + 101100000;
   const sig2 = sign(MK, { termId: TERM, ts: ts2, action: "task_spawn", args });
   assert.equal(authorizeControl(TERM, "task_spawn", taskControlArgs({ prompt: "", cwd: "~/src/app" }), sig2, ts2, { strict: true }).ok, false);
   // …or swaps it for another agent.
-  const ts3 = 1_752_101_200_000;
+  const ts3 = BASE + 101200000;
   const sig3 = sign(MK, { termId: TERM, ts: ts3, action: "task_spawn", args });
   assert.equal(authorizeControl(TERM, "task_spawn", taskControlArgs({ ...spec, agent: "openclaw" }), sig3, ts3, { strict: true }).ok, false);
   // A mistyped agent is dropped at parse, never signed.

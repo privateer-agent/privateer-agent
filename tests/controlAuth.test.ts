@@ -40,9 +40,13 @@ const args = { source: "npm:some-pkg" };
 
 test.after(() => { try { rmSync(HOME, { recursive: true, force: true }); } catch { /* best effort */ } });
 
+// Signed timestamps are near "now": a terminal with no watermark yet refuses a frame
+// signed more than five minutes ago (accountTrust.isControlTsStale).
+const BASE = Date.now();
+
 test("authorizeControl: fail-closed with no pinned account key", () => {
   clearAccountSignKey();
-  const ts = 1_752_000_000_000;
+  const ts = BASE;
   const r = authorizeControl(TERM, "extensions_add", args, sign(MK, { termId: TERM, ts, action: "extensions_add", args }), ts);
   assert.equal(r.ok, false);
   assert.match(r.message ?? "", /re-link/i);
@@ -50,20 +54,20 @@ test("authorizeControl: fail-closed with no pinned account key", () => {
 
 test("authorizeControl: accepts a valid signed frame once the account key is pinned", () => {
   pinAccountSignKey(pub(MK));
-  const ts = 1_752_000_100_000;
+  const ts = BASE + 100000;
   const r = authorizeControl(TERM, "extensions_add", args, sign(MK, { termId: TERM, ts, action: "extensions_add", args }), ts);
   assert.equal(r.ok, true);
 });
 
 test("authorizeControl: refuses an unsigned frame (no sig / no ts)", () => {
   pinAccountSignKey(pub(MK));
-  assert.equal(authorizeControl(TERM, "extensions_add", args, undefined, 1_752_000_200_000).ok, false);
+  assert.equal(authorizeControl(TERM, "extensions_add", args, undefined, BASE + 200000).ok, false);
   assert.equal(authorizeControl(TERM, "extensions_add", args, "c2ln", undefined).ok, false);
 });
 
 test("authorizeControl: refuses a forged frame (valid sig, tampered args)", () => {
   pinAccountSignKey(pub(MK));
-  const ts = 1_752_000_300_000;
+  const ts = BASE + 300000;
   const sig = sign(MK, { termId: TERM, ts, action: "extensions_add", args });
   const r = authorizeControl(TERM, "extensions_add", { source: "npm:evil-pkg" }, sig, ts);
   assert.equal(r.ok, false);
@@ -72,7 +76,7 @@ test("authorizeControl: refuses a forged frame (valid sig, tampered args)", () =
 
 test("authorizeControl: rejects a replay (ts at/below the watermark)", () => {
   pinAccountSignKey(pub(MK));
-  const ts = 1_752_000_400_000;
+  const ts = BASE + 400000;
   const mk = MK;
   const first = authorizeControl(TERM, "extensions_add", args, sign(mk, { termId: TERM, ts, action: "extensions_add", args }), ts);
   assert.equal(first.ok, true);
@@ -84,12 +88,35 @@ test("authorizeControl: rejects a replay (ts at/below the watermark)", () => {
 
 test("authorizeControl: watermark is per-terminal (a different termId is independent)", () => {
   pinAccountSignKey(pub(MK));
-  // TERM's watermark is high from the prior test; a fresh terminal with a small ts is
-  // still accepted because the watermark is keyed by termId.
+  // TERM's watermark is high from the prior tests; a fresh terminal with a ts below it
+  // is still accepted because the watermark is keyed by termId.
   const otherTerm = "terminal-fresh";
-  const ts = 1_000_000; // far below TERM's watermark
+  const ts = Date.now(); // below TERM's watermark (BASE + 400000)
   const r = authorizeControl(otherTerm, "skills_delete", { name: "x" }, sign(MK, { termId: otherTerm, ts, action: "skills_delete", args: { name: "x" } }), ts);
   assert.equal(r.ok, true);
+});
+
+// A hosted Harbor agent's home (and with it the watermark) is wiped on every suspend and
+// re-seeded on wake under the SAME termId. A relay that kept a signed frame from before
+// the wipe must not be able to replay it into the fresh home.
+test("authorizeControl: with no watermark yet, a frame signed over five minutes ago is refused", () => {
+  pinAccountSignKey(pub(MK));
+  const term = "harbor-after-wake";
+  const args = { idOrName: "nightly" };
+  const old = Date.now() - 6 * 60 * 1000;
+  const replay = authorizeControl(term, "routines_run", args, sign(MK, { termId: term, ts: old, action: "routines_run", args }), old, { strict: true });
+  assert.equal(replay.ok, false);
+  assert.match(replay.message ?? "", /out-of-date/i);
+  // Same for an idempotent config frame: an old routines_save would roll config back.
+  const save = { routine: { name: "nightly" } };
+  const oldSave = authorizeControl(term, "routines_save", save, sign(MK, { termId: term, ts: old, action: "routines_save", args: save }), old);
+  assert.equal(oldSave.ok, false);
+
+  // A frame the app signed a moment ago (a little clock skew included) is accepted…
+  const recent = Date.now() - 60 * 1000;
+  assert.equal(authorizeControl(term, "routines_run", args, sign(MK, { termId: term, ts: recent, action: "routines_run", args }), recent, { strict: true }).ok, true);
+  // …and from then on the watermark governs, as before.
+  assert.equal(authorizeControl(term, "routines_run", args, sign(MK, { termId: term, ts: recent, action: "routines_run", args }), recent, { strict: true }).ok, false);
 });
 
 test("controlRequiresFreshTs: run-style actions are strict, config mutations are not", () => {
@@ -119,7 +146,7 @@ test("routines_run: an equal-ts replay after the first run completes does not re
   };
 
   const args = { idOrName: "r-oneshot" };
-  const ts = 1_752_000_500_000;
+  const ts = BASE + 500000;
   const sig = sign(MK, { termId: term, ts, action: "routines_run", args });
   assert.equal(guard(args, sig, ts).ok, true);
   assert.deepEqual(dispatched, ["r-oneshot"]); // first run dispatched (and, for the test, "finished")

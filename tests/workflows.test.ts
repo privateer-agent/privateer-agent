@@ -56,7 +56,7 @@ test("workflows_run is verified in STRICT mode — a replayed frame (same ts) is
   pinAccountSignKey(pub(MK));
   const args = { idOrName: "triage" };
 
-  const ts1 = 1000;
+  const ts1 = Date.now();
   const sig1 = sign(MK, { termId: TERM, ts: ts1, action: "workflows_run", args });
   // First run with a fresh signed ts → accepted.
   assert.equal(authorizeControl(TERM, "workflows_run", args, sig1, ts1, { strict: true }).ok, true);

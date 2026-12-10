@@ -14,7 +14,7 @@
 //
 // Fail-closed: no pinned account key, a missing signature, a bad signature, or a stale
 // ts all reject the mutation. On success the per-terminal replay watermark advances.
-import { loadAccountSignKey, loadAccountSignPqKey, loadLastControlTs, saveLastControlTs } from "../crypto/accountTrust.ts";
+import { isControlTsStale, loadAccountSignKey, loadAccountSignPqKey, saveLastControlTs } from "../crypto/accountTrust.ts";
 import { verifyControl } from "../crypto/accountVerify.ts";
 
 // Control actions that are safe to re-apply: replaying the latest signed frame (same ts)
@@ -61,6 +61,10 @@ export interface ControlAuthResult {
  *     another session (inference-cost + resource abuse). Strict forces every accepted
  *     effectful frame to carry a strictly-fresh ts, which the server cannot fabricate (it
  *     can't sign) — so it can only replay old frames, all of which are now refused.
+ *
+ * With no watermark yet for `termId` (a fresh home — every hosted Harbor wake starts
+ * with one), the frame must instead be under five minutes old by this machine's clock
+ * (accountTrust.isControlTsStale), so frames kept from before the wipe can't replay.
  */
 export function authorizeControl(
   termId: string,
@@ -81,9 +85,7 @@ export function authorizeControl(
   if (!verifyControl(accountPub, { termId, ts, action, args }, sig, loadAccountSignPqKey())) {
     return { ok: false, message: "Couldn't verify this change came from your account." };
   }
-  const last = loadLastControlTs(termId);
-  const tooOld = opts?.strict ? ts <= last : ts < last;
-  if (tooOld) {
+  if (isControlTsStale(termId, ts, opts?.strict === true)) {
     return { ok: false, message: "Ignored an out-of-date change from the app." };
   }
   saveLastControlTs(termId, ts);

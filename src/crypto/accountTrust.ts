@@ -164,6 +164,24 @@ export function loadLastControlTs(termId: string): number {
   return typeof ts === "number" ? ts : 0;
 }
 
+// A terminal with NO watermark yet has nothing to compare a replay against: a fresh
+// link, or a hosted Harbor agent, whose tmpfs home (this file included) is wiped on
+// every suspend and re-seeded on wake under the SAME termId. Without a floor, a relay
+// that kept an old signed frame could replay it once after each wake. So the first
+// frame must be recent by this machine's clock. Five minutes absorbs ordinary clock
+// skew between the phone and this machine; the relay can't fabricate a newer ts.
+export const FIRST_CONTROL_MAX_AGE_MS = 5 * 60 * 1000;
+
+/**
+ * Is `ts` too old to apply for `termId`? Against the watermark: below it (strict: at or
+ * below it). With no watermark: more than FIRST_CONTROL_MAX_AGE_MS behind `now`.
+ */
+export function isControlTsStale(termId: string, ts: number, strict: boolean, now: number = Date.now()): boolean {
+  const last = loadLastControlTs(termId);
+  if (last === 0) return ts < now - FIRST_CONTROL_MAX_AGE_MS;
+  return strict ? ts <= last : ts < last;
+}
+
 export function saveLastControlTs(termId: string, ts: number): void {
   try {
     const file = loadControlSig();

@@ -310,7 +310,11 @@ Verified in `RelayClient.handle`, so it covers every relay-backed session; the d
 app's local IPC path is not a relay and doesn't carry signatures.
 The replay watermark is **per-terminal** (`crypto/accountTrust.ts`
 `control-sig.json`), so the always-on harbor and interactive terminals don't
-cross-reject each other's independent `ts` streams.
+cross-reject each other's independent `ts` streams. A termId with **no watermark yet**
+(a fresh link, or a hosted Harbor agent, whose home is wiped on every suspend and
+re-seeded on wake under the same termId) takes only frames signed within the last five
+minutes by this machine's clock (`isControlTsStale`), so a frame a relay kept from
+before the wipe can't be replayed into the fresh home.
 
 ### 6.5 Honest limits (what still trusts the server, and where)
 - **Link-moment TOFU (F1), both directions.** Both pins — the app's pin of the
