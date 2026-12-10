@@ -212,7 +212,31 @@ Nobody is watching this run: no one can answer a question or catch a mistake bef
 - Open your final message with anything unfinished, unverified or lost.
 </unattended_run>\n`;
 
-export function runtimeGuidelinesBlock({ unattended = false }: { unattended?: boolean } = {}): string {
+/** The model a turn runs on, as Pi's ctx.model gives it. */
+export interface TurnModel {
+  provider?: string;
+  id?: string;
+  name?: string;
+}
+
+// Which model this is. A model can't see its own id, so asked "what model are you?" it
+// guessed or said it couldn't tell — while the app showed the model the user had picked.
+// One line, rebuilt each turn, so a switch mid-session is reflected on the next turn.
+// Names cross from the catalog: control characters and backticks are stripped, and the
+// length is capped, so a catalog row can't write instructions into the system prompt.
+function modelGuideline(model: TurnModel | null | undefined): string {
+  const clean = (v: unknown, max: number) =>
+    typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f`]/g, " ").replace(/\s+/g, " ").trim().slice(0, max) : "";
+  const id = clean(model?.id, 120);
+  if (!id) return "";
+  const provider = clean(model?.provider, 40);
+  const spec = provider ? `${provider}/${id}` : id;
+  const name = clean(model?.name, 80);
+  const label = name && name !== id ? `${name} (\`${spec}\`)` : `\`${spec}\``;
+  return `- Model: you are running on ${label}, the model the user chose. Say so if asked which model you are.\n`;
+}
+
+export function runtimeGuidelinesBlock({ unattended = false, model }: { unattended?: boolean; model?: TurnModel | null } = {}): string {
   const whenToolMissing = unattended
     ? "install it with the host package manager (e.g. `apt-get install -y`, `brew install`) and mention that in your final message"
     : "explain clearly what is missing, and offer to install it using the host package manager (e.g. `brew install`, `xcode-select --install`, `winget install`, `apt install`) upon user approval";
@@ -220,7 +244,7 @@ export function runtimeGuidelinesBlock({ unattended = false }: { unattended?: bo
     ? "."
     : "; do not build test harnesses, scratch scripts or regression runs that the user did not ask for.";
   return `\n\n${RUNTIME_GUIDELINES_MARKER}\n<environment_guidelines>
-${nodeGuideline()}
+${modelGuideline(model)}${nodeGuideline()}
 - Search fallback: If \`rg\` (ripgrep) is missing or returns "command not found", fall back to standard POSIX \`grep -rn <pattern> <path>\` or \`find <path>\`.
 - Missing system dependencies: If an essential external tool (e.g. \`git\`, \`python\`, \`rg\`) is missing and needed, check its presence (\`command -v <tool>\`), ${whenToolMissing}.
 - Shell calls share no state: every shell call runs in a fresh subshell rooted at the session's working directory, so a \`cd\` (or a variable, or an activated venv) in one call is gone by the next. Use absolute paths, or move and work in ONE call (\`cd <dir> && <command>\`). Never spend a call on \`cd\` alone.

@@ -60,7 +60,7 @@ export default function privateerContext(pi: any): void {
     let prompt = base;
     // A subagent also runs headless, but its parent reads and checks what it returns.
     const unattended = (ctx?.mode === "print" || ctx?.mode === "json") && process.env.PI_SUBAGENT_CHILD !== "1";
-    if (!prompt.includes(RUNTIME_GUIDELINES_MARKER)) prompt += runtimeGuidelinesBlock({ unattended });
+    if (!prompt.includes(RUNTIME_GUIDELINES_MARKER)) prompt += runtimeGuidelinesBlock({ unattended, model: ctx?.model });
     if (!prompt.includes(CONTEXT_BLOCK_MARKER)) {
       const cwd = event?.systemPromptOptions?.cwd ?? process.cwd();
       prompt += contextBlock(cwd); // "" when there is no PRIVATEER.md anywhere

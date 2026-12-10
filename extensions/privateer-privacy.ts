@@ -65,7 +65,7 @@ function tinfoilModel(id: string) {
 // src/config/privacyPolicy.ts records what that cost.
 const privacy = privacyExtension();
 
-export default function privateerPrivacy(pi: any): void {
+export default async function privateerPrivacy(pi: any): Promise<void> {
   privacy(pi);
   // Re-register tinfoil with the fuller catalog. Mirrors pi-privacy's provider config
   // (baseUrl/api + ${TINFOIL_API_KEY} template with authHeader); only the model list is
@@ -81,6 +81,10 @@ export default function privateerPrivacy(pi: any): void {
   // Put the ACCOUNT channel back over pi-privacy's public developer-key `privateer`.
   registerAccountModels(pi);
   // And `ollama`: pi-privacy's single seed model → the models the user's Ollama really
-  // has, once a sub-second loopback probe answers (src/providers/ollamaLocal.ts).
-  void registerLocalOllama(pi).catch(() => {});
+  // has (src/providers/ollamaLocal.ts). AWAITED: Pi awaits an extension's factory before
+  // it resolves the session's model, and a probe left running lost that race — a CLI
+  // started with `--model ollama/<tag>` for a model Ollama had but pi-privacy didn't seed
+  // found no such model (2026-12-10). Bounded by the probe's 800ms timeout; a closed
+  // port refuses at once.
+  await registerLocalOllama(pi).catch(() => {});
 }

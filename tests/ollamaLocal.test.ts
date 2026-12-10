@@ -75,3 +75,39 @@ test("provider config carries a placeholder key Pi requires and Ollama ignores",
   assert.equal(cfg.apiKey, "local");
   assert.equal(cfg.models.length, 1);
 });
+
+test("the privacy extension finishes only after the user's Ollama models are registered (2026-12-10)", async () => {
+  // Pi awaits an extension's factory and then resolves the session's model; a probe left
+  // running lost that race, so `--model ollama/<tag>` couldn't find a model Ollama had.
+  const server = http.createServer((req, res) => {
+    if (req.url === "/api/tags") {
+      // Slower than a microtask, so a fire-and-forget probe would still be in flight.
+      setTimeout(() => res.end(JSON.stringify({ models: [{ name: "pv-only-in-ollama:1b" }] })), 150);
+      return;
+    }
+    res.statusCode = 404;
+    res.end();
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const port = (server.address() as { port: number }).port;
+  const prev = { host: process.env.OLLAMA_HOST, base: process.env.OLLAMA_BASE_URL };
+  process.env.OLLAMA_HOST = `127.0.0.1:${port}`;
+  delete process.env.OLLAMA_BASE_URL;
+  try {
+    // pi-privacy seeds `ollama` with llama3.1 first; ours re-registers it with what's installed.
+    let registered: string[] = [];
+    // Every other API the extension touches is a no-op.
+    const pi: any = new Proxy({}, {
+      get: (_t, k) => k === "registerProvider"
+        ? (name: string, cfg: any) => { if (name === "ollama") registered = cfg.models.map((m: { id: string }) => m.id); }
+        : () => undefined,
+    });
+    const { default: privateerPrivacy } = await import("../extensions/privateer-privacy.ts");
+    await privateerPrivacy(pi);
+    assert.deepEqual(registered, ["pv-only-in-ollama:1b"]);
+  } finally {
+    if (prev.host === undefined) delete process.env.OLLAMA_HOST; else process.env.OLLAMA_HOST = prev.host;
+    if (prev.base !== undefined) process.env.OLLAMA_BASE_URL = prev.base;
+    server.close();
+  }
+});
