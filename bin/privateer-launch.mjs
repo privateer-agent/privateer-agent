@@ -41,6 +41,15 @@ const HERE = path.dirname(fileURLToPath(import.meta.url)); // bin/
 const REPO = path.resolve(HERE, "..");
 const isWin = process.platform === "win32";
 
+// npm's [command, args, shell] for spawn/spawnSync. On Windows npm is npm.cmd, which
+// Node >=18.20 refuses to spawn without a shell (EINVAL). Passing an args array
+// alongside shell:true makes Node 24+ print DEP0190 ("Passing args to a child process
+// with shell option true…") on every call, so there we hand the shell one command
+// line instead. Callers pass only fixed literal args, so joining needs no quoting.
+function npmSpawn(args) {
+  return isWin ? [["npm.cmd", ...args].join(" "), [], true] : ["npm", args, false];
+}
+
 // On Windows, ensure the console output code page is UTF-8 (65001).
 // Without this, raw UTF-8 writes to stdout/stderr (such as fs.writeSync(2, ...) in the
 // boot splash worker) are decoded through the OEM code page (CP437/850), turning
@@ -291,19 +300,19 @@ if (sub === "--version" || sub === "-V") {
 // piped) keeps the old passthrough behaviour. The global package is replaced in
 // place, so re-reading our own package.json afterwards yields the NEW version.
 function updateNpmPackage() {
-  const cmd = isWin ? "npm.cmd" : "npm";
   const npmArgs = ["install", "-g", "privateer-agent@latest", "--no-fund", "--no-audit"];
   if (!process.stdout.isTTY) {
     console.log("Updating privateer-agent to the latest release…");
-    // npm is npm.cmd on Windows; Node >=18.20 needs a shell to spawn a .cmd (EINVAL otherwise).
-    runToCompletion(cmd, npmArgs, { shell: isWin });
+    const [cmd, cmdArgs, shell] = npmSpawn(npmArgs);
+    runToCompletion(cmd, cmdArgs, { shell });
     return;
   }
   // Ask npm for the globally installed version — REPO/package.json would lie when
   // this copy runs from somewhere other than the global root (e.g. an npx cache).
   const globalVer = () => {
     try {
-      const r = spawnSync(cmd, ["ls", "-g", "privateer-agent", "--depth=0", "--json"], { shell: isWin, encoding: "utf8" });
+      const [cmd, cmdArgs, shell] = npmSpawn(["ls", "-g", "privateer-agent", "--depth=0", "--json"]);
+      const r = spawnSync(cmd, cmdArgs, { shell, encoding: "utf8" });
       return JSON.parse(r.stdout).dependencies?.["privateer-agent"]?.version ?? null;
     } catch { return null; }
   };
@@ -311,7 +320,8 @@ function updateNpmPackage() {
   console.log(`\x1b[1m⚓ Updating Privateer\x1b[0m${before ? ` \x1b[2m(currently ${before})\x1b[0m` : ""}`);
   const frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
   let captured = "";
-  const child = spawn(cmd, [...npmArgs, "--loglevel=error"], { shell: isWin, env: process.env });
+  const [cmd, cmdArgs, shell] = npmSpawn([...npmArgs, "--loglevel=error"]);
+  const child = spawn(cmd, cmdArgs, { shell, env: process.env });
   child.stdout.on("data", (d) => (captured += d));
   child.stderr.on("data", (d) => (captured += d));
   process.stdout.write("\x1b[?25l");
@@ -1240,9 +1250,10 @@ function refreshUpdateCache() {
     // call — this is a fire-and-forget cache refresh and must never break launch.
     let p;
     try {
-      p = spawn(isWin ? "npm.cmd" : "npm", ["view", "privateer-agent", "version"], {
+      const [cmd, cmdArgs, shell] = npmSpawn(["view", "privateer-agent", "version"]);
+      p = spawn(cmd, cmdArgs, {
         stdio: ["ignore", "pipe", "ignore"],
-        shell: isWin,
+        shell,
         windowsHide: true,
       });
     } catch { return; /* no npm / spawn refused — keep stale cache */ }
