@@ -327,15 +327,19 @@ async function main() {
     const title = asked ? (asked.length > 60 ? asked.slice(0, 57) + "…" : asked) : "Remote session";
     const at = new Date().toISOString();
     const body = `**${asked || "(no prompt)"}**\n\n${content}`;
+    // What was asked and where, plus this terminal's relay id: the app's Follow up
+    // goes back to the chat that was driving it (or to this session, still running).
+    const termId = relay?.id as string | undefined;
+    const source = { prompt, cwd, ...(termId ? { termId } : {}) };
     try {
-      if (await postOutbox(title, at, "ok", body, "task")) {
+      if (await postOutbox(title, at, "ok", body, "task", [], source)) {
         console.log(`\n${DIM}⟿ app closed mid-turn — result sent to your Inbox.${RESET}`);
         return;
       }
       // Couldn't seal/post right now (offline, no verified outbox key yet, server down).
       // Queue it: the harbor flushes this file on its next connect, so the result is
       // still headed for the Inbox rather than lost.
-      addPendingCloud({ routine: title, at, status: "ok", content: body, kind: "task" });
+      addPendingCloud({ routine: title, at, status: "ok", content: body, kind: "task", source });
       console.log(`\n${DIM}⟿ app closed mid-turn — result queued for your Inbox.${RESET}`);
     } catch {
       /* best effort: an undeliverable result must never break the session */

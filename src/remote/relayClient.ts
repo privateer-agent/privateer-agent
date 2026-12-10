@@ -17,7 +17,7 @@
  */
 import WebSocket from "ws";
 import { randomUUID } from "node:crypto";
-import { homedir } from "node:os";
+import { homeCollapsed } from "../util/homePath.ts";
 import { apiRequest, serverBaseUrl } from "../auth/privateer.ts";
 import { MOAT_SHIMS, reservedNames } from "../config/moatManifest.ts";
 import type { EngineEvent } from "../engine/events.ts";
@@ -409,19 +409,7 @@ function clip(s: string, max: number): string {
   return s.slice(0, max) + `\n… (${s.length - max} more chars)`;
 }
 
-// Rewrite a path under the home directory as `~/…` — the CLI's own display form.
-// Used on the cwd we report in a context frame: the driver still sees which folder
-// the agent is working in, without the account name in the absolute path crossing
-// the relay. Only an exact home prefix is collapsed (`/Users/pat2` is left alone);
-// a path outside home is returned unchanged.
-function homeCollapsed(p: string): string {
-  let home = "";
-  try { home = homedir(); } catch { /* no home → nothing to collapse */ }
-  if (!home || !p.startsWith(home)) return p;
-  const rest = p.slice(home.length);
-  if (rest === "") return "~";
-  return rest.startsWith("/") || rest.startsWith("\\") ? `~${rest}` : p;
-}
+// homeCollapsed: src/util/homePath.ts.
 
 function asText(output: unknown): string {
   return typeof output === "string" ? output : JSON.stringify(output);
@@ -1442,7 +1430,7 @@ export class RelayClient {
   // phone, which is the entire point of this transport.) It is home-collapsed (`~/…`)
   // on the way out, so the banner reads like the CLI's own and the OS username still
   // never crosses the relay.
-  sendContext(ctx: { model?: string; version?: string; cwd?: string; terminalPub?: string; terminalPqPub?: string; terminalPqBind?: string; app?: unknown; external?: { kind: string; name: string } }): void {
+  sendContext(ctx: { model?: string; version?: string; cwd?: string; terminalPub?: string; terminalPqPub?: string; terminalPqBind?: string; app?: unknown; external?: { kind: string; name: string; dataUse?: string } }): void {
     const frame: Record<string, unknown> = { type: "context" };
     // This terminal is ANOTHER vendor's agent driven through Privateer (external/host.ts),
     // so the app must badge it: its model calls leave under that agent's own settings,
@@ -1450,6 +1438,9 @@ export class RelayClient {
     // nothing else rides along.
     if (ctx.external && /^[a-z0-9-]{1,24}$/.test(ctx.external.kind) && typeof ctx.external.name === "string" && ctx.external.name) {
       frame.external = { kind: ctx.external.kind, name: safe(ctx.external.name, 40) };
+      // Its provider may train on what is sent (external/googlePlan.ts): a known code only,
+      // the app holds the words.
+      if (ctx.external.dataUse === "google-ai-ultra") (frame.external as Record<string, unknown>).dataUse = ctx.external.dataUse;
     }
     if (typeof ctx.model === "string" && ctx.model) frame.model = ctx.model;
     if (typeof ctx.version === "string" && ctx.version) frame.version = ctx.version;

@@ -25,7 +25,7 @@ import { modelRegistryOf } from "../providers/piAuthStore.ts";
 import { resolveDefaultModel } from "../providers/defaultModel.ts";
 import { RelayClient, type TaskSpec } from "../remote/relayClient.ts";
 import { createLiveTaskSession, type LiveTaskHandle } from "../remote/liveTaskSession.ts";
-import { expandSpawnCwd, listFolders } from "../remote/folderBrowse.ts";
+import { expandSpawnCwd, harborDefaultCwd, listFolders } from "../remote/folderBrowse.ts";
 import { resolveAgent } from "../external/catalog.ts";
 import { makeRoutinesControl } from "../remote/routinesControl.ts";
 import { makeChannelsControl } from "../remote/channelsControl.ts";
@@ -317,7 +317,7 @@ export class Harbor {
   // relay. Run-now is injected here since only the harbor can actually fire one;
   // webhook validation reads config fresh so a just-declared endpoint is honored.
   private readonly routines = makeRoutinesControl({
-    defaultCwd: () => process.cwd(),
+    defaultCwd: () => harborDefaultCwd(),
     webhookExists: (name) => !!loadHarborConfig().webhooks?.[name],
     runNow: (routine) => void this.runRoutine(routine),
   });
@@ -1144,7 +1144,7 @@ export class Harbor {
     const config = loadHarborConfig();
     // `~/…` is the app's form for a folder (it only sees home-collapsed paths).
     let cwd: string;
-    try { cwd = expandSpawnCwd(spec.cwd, process.cwd()); } catch (e) {
+    try { cwd = expandSpawnCwd(spec.cwd, harborDefaultCwd()); } catch (e) {
       this.relay?.sendNotice(`Task "${deriveTaskTitle(spec)}" not started: ${(e as Error).message}`);
       return;
     }
@@ -1204,13 +1204,16 @@ export class Harbor {
           // (closed, reaped, or timed out) its answer would otherwise be gone. Seal the
           // closing one to the outbox like a submitted task's, so the app's inbox holds
           // every agent result, not just the unattended ones. Same queue-on-failure path.
-          onResult: ({ title, status, content }) => {
+          onResult: ({ title, status, content, termId }) => {
             void (async () => {
               const at = new Date().toISOString();
               const body = redactText(content, collectSecrets(loadHarborConfig().providers));
               // An empty-prompt spawn (a bare agent to drive) packs to no source at all
               // — cloudOutbox drops it rather than shipping an empty object.
-              const source: OutboxSource = { prompt: spec.prompt, cwd: spec.cwd, model: spec.model };
+              // The model it actually ran: a spawn that named none ran the harbor default.
+              const model = spec.model && spec.model.trim() ? spec.model : loadHarborConfig().defaultModel;
+              // termId: the app's Follow up reopens the chat that drove this session.
+              const source: OutboxSource = { prompt: spec.prompt, cwd: spec.cwd, model, termId };
               if (!(await this.postOutbox(title, at, status, body, "task", [], source))) {
                 addPendingCloud({ routine: title, at, status, content: body, kind: "task", source });
               }
@@ -1248,7 +1251,7 @@ export class Harbor {
       try {
         if (!def) throw new Error(`this computer's Privateer doesn't know an agent called "${spec.agent}". Update it, or pick another agent.`);
         const kind = def.kind;
-        const cwd = expandSpawnCwd(spec.cwd, process.cwd());
+        const cwd = expandSpawnCwd(spec.cwd, harborDefaultCwd());
         const { userShellEnv } = await import("../external/userShellEnv.ts");
         const { startExternalAgent } = await import("../external/host.ts");
         const baseEnv = await userShellEnv();
@@ -1266,11 +1269,13 @@ export class Harbor {
           idleReapMs: 30 * 60_000,
           log: (line) => log(`external ${kind}: ${line.replace(/\x1b\[[0-9;]*m/g, "")}`),
           onClosed: (id) => this.liveTasks.delete(id),
-          onResult: ({ title: t, status, content }) => {
+          onResult: ({ title: t, status, content, model, termId }) => {
             void (async () => {
               const at = new Date().toISOString();
               const body = redactText(content, collectSecrets(loadHarborConfig().providers));
-              const source: OutboxSource = { prompt: spec.prompt, cwd: spec.cwd };
+              // Which agent answered, so the app's Inbox shows its mark (and the model
+              // it reported, when it said).
+              const source: OutboxSource = { prompt: spec.prompt, cwd: spec.cwd, agent: kind, termId, ...(model ? { model } : {}) };
               if (!(await this.postOutbox(t, at, status, body, "task", [], source))) {
                 addPendingCloud({ routine: t, at, status, content: body, kind: "task", source });
               }

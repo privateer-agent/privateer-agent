@@ -26,6 +26,7 @@
 // per-instance caches this replaced.
 
 import { readFileSync, existsSync, statSync } from "node:fs";
+import { homeCollapsed } from "../util/homePath.ts";
 import { apiRequest, defaultDeviceLabel, hasCredentials } from "../auth/privateer.ts";
 import { loadAccountSignKey, loadAccountSignPqKey } from "../crypto/accountTrust.ts";
 import { outboxKeyMessage, outboxPqKeyMessage, verifyMlDsa, verifyOutboxKey, verifyOutboxPqKey } from "../crypto/accountVerify.ts";
@@ -94,6 +95,13 @@ export interface OutboxSource {
   model?: string;
   /** The trigger verbatim: a cron expression, or a one-off ISO datetime. */
   schedule?: string;
+  /** Which outside agent ran it (an external/catalog.ts kind: "claude-code", "pi"…).
+   *  Absent = Privateer's own agent. The app's Inbox shows that agent's mark. */
+  agent?: string;
+  /** The live session that answered (its relay terminal: `task-…`, `ext-<kind>-…`, or
+   *  an interactive terminal's id), when one did. The app's Follow up finds the chat
+   *  that drove it, or the agent itself while it still runs. */
+  termId?: string;
 }
 
 /** Clip bounds for `source`. The prompt is the only field that can be long. */
@@ -104,6 +112,8 @@ const SOURCE_FIELD_CAPS: Record<keyof OutboxSource, number> = {
   cwd: 500,
   model: 200,
   schedule: 100,
+  agent: 60,
+  termId: 120,
 };
 
 /**
@@ -118,8 +128,10 @@ export function packSource(source?: OutboxSource): OutboxSource | undefined {
   for (const [key, cap] of Object.entries(SOURCE_FIELD_CAPS) as [keyof OutboxSource, number][]) {
     const raw = source[key];
     if (typeof raw !== "string") continue;
-    const value = raw.trim();
+    let value = raw.trim();
     if (!value) continue;
+    // `~/…`, the form the app's folder browser lists and agents report (homePath.ts).
+    if (key === "cwd") value = homeCollapsed(value);
     out[key] = value.length > cap ? value.slice(0, cap) + "…" : value;
   }
   return Object.keys(out).length > 0 ? out : undefined;
@@ -127,8 +139,12 @@ export function packSource(source?: OutboxSource): OutboxSource | undefined {
 
 let outboxPub: Uint8Array | undefined;
 // The account's X-Wing key (wire v2), once the server serves it and its signature checks
-// out. Absent → seal v1. Re-asked for at most hourly while absent, so a long-running
-// daemon picks up the server's PQ_ACCOUNT_SEAL_ENABLED switch without a restart.
+// out. Absent → seal v1. Re-asked for hourly, present or not: a long-running daemon
+// picks up the server's PQ_ACCOUNT_SEAL_ENABLED switch without a restart, AND lets go
+// of the key when the server stops serving it. The server stops when a device on the
+// account can't open v2 (an older app build signed in: server services/pqReadiness.js);
+// a daemon that kept sealing v2 would hide its results from that device. Dropping it
+// is no new trust in the server: a server could always withhold it from the start.
 let outboxPq: Uint8Array | undefined;
 let outboxPqCheckedAt = 0;
 const OUTBOX_PQ_RECHECK_MS = 60 * 60 * 1000;
@@ -136,7 +152,7 @@ let originCache: { id: string; label: string } | undefined;
 
 /** Fetch + verify the account's outbox public key (cached for the process). */
 export async function ensureOutboxPub(): Promise<Uint8Array | undefined> {
-  if (outboxPub && (outboxPq || Date.now() - outboxPqCheckedAt < OUTBOX_PQ_RECHECK_MS)) return outboxPub;
+  if (outboxPub && Date.now() - outboxPqCheckedAt < OUTBOX_PQ_RECHECK_MS) return outboxPub;
   try {
     const res = await apiRequest("/api/outbox/pubkey");
     if (!res.ok) return outboxPub;
@@ -166,16 +182,31 @@ export async function ensureOutboxPub(): Promise<Uint8Array | undefined> {
     // different one is ignored, not adopted.
     if (outboxPub && Buffer.from(outboxPub).toString("base64") !== data.outboxPublicKey) return outboxPub;
     outboxPub = decodeAccountPublicKey(data.outboxPublicKey);
+    // A verified answer that no longer carries the X-Wing key → back to v1.
+    let nextPq: Uint8Array | undefined;
     if (data.outboxPqPublicKey && data.outboxPqPublicKeySig
       && verifyOutboxPqKey(accountPub, data.outboxPublicKey, data.outboxPqPublicKey, data.outboxPqPublicKeySig)
       && (!accountPqPub || (data.outboxPqPublicKeySigPq
         && verifyMlDsa(accountPqPub, outboxPqKeyMessage(data.outboxPublicKey, data.outboxPqPublicKey), data.outboxPqPublicKeySigPq)))) {
-      try { outboxPq = decodeAccountPqPublicKey(data.outboxPqPublicKey); } catch { /* malformed → stay v1 */ }
+      try { nextPq = decodeAccountPqPublicKey(data.outboxPqPublicKey); } catch { /* malformed → v1 */ }
     }
+    outboxPq = nextPq;
     return outboxPub;
   } catch {
     return outboxPub;
   }
+}
+
+/** Tests only: forget the cached keys so the next ensureOutboxPub() asks again. */
+export function _resetOutboxKeysForTests(): void {
+  outboxPub = undefined;
+  outboxPq = undefined;
+  outboxPqCheckedAt = 0;
+}
+
+/** Tests only: the X-Wing key the next seal would use. */
+export function _outboxPqForTests(): Uint8Array | undefined {
+  return outboxPq;
 }
 
 /** The account's verified X-Wing key, when there is one — pass it to seal/sealJson. */

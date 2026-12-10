@@ -53,7 +53,7 @@ export interface LiveTaskDeps {
   // outbox, so it lands in the app's inbox). A live spawn's feed is otherwise purely
   // ephemeral: close the screen, reap the session, and everything it said is gone —
   // unlike a submitted task or a routine, whose results are always sealed.
-  onResult?: (result: { title: string; status: "ok" | "error"; content: string }) => void;
+  onResult?: (result: { title: string; status: "ok" | "error"; content: string; termId: string }) => void;
 }
 
 // How long to keep a spawned session alive with NO controller ever attaching, and the
@@ -115,6 +115,7 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
           title: title || "Spawned agent",
           status: turnErrored ? "error" : "ok",
           content: answer.slice(0, MAX_RESULT_CHARS),
+          termId,
         });
       } catch (e) {
         deps.log(`live task ${termId} result delivery failed: ${(e as Error).message}`);
@@ -192,6 +193,26 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
     // Slash commands from the app composer fall through to the turn loop (Pi executes
     // extension/skill commands via prompt). No local dispatcher here — this is headless.
     onCommand: (text) => void runTurn(text),
+    // A turn the app drove finished after the app went away (closed, killed, or its
+    // socket reaped while the phone slept). Deliver it NOW rather than at stop(): the
+    // session can sit unreaped for up to MAX_LIFETIME_MS, and until then the answer
+    // existed only in a feed nobody was attached to. Cleared afterwards so stop()
+    // doesn't file the same answer a second time.
+    onUnwatchedResult: ({ prompt, content }) => {
+      if (!deps.onResult || !content.trim()) return;
+      lastAnswer = "";
+      const asked = prompt.replace(/\s+/g, " ").trim();
+      try {
+        deps.onResult({
+          title: title || (asked ? (asked.length > 60 ? asked.slice(0, 57) + "…" : asked) : "Spawned agent"),
+          status: turnErrored ? "error" : "ok",
+          content: content.slice(0, MAX_RESULT_CHARS),
+          termId,
+        });
+      } catch (e) {
+        deps.log(`live task ${termId} unwatched result delivery failed: ${(e as Error).message}`);
+      }
+    },
     onControllerAttached: () => {
       attached = true;
       if (attachTimer) { clearTimeout(attachTimer); attachTimer = undefined; }

@@ -26,11 +26,20 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { emptyUsage, type EngineEvent, type UsageTotals } from "../engine/events.ts";
 import type { DriverHooks, ExternalDriver, ExternalKind, ExternalUi } from "./types.ts";
+import { stopProcessTree, treeSpawnOptions } from "./processTree.ts";
 
 const MAX_TOOL_TEXT = 64 * 1024;
 const STDERR_TAIL = 4000;
 const STOP_GRACE_MS = 3000;
 const START_TIMEOUT_MS = 60_000;
+// The prompt's response ends the turn, but some agents (OpenCode 1.x) send it BEFORE
+// their last session/update chunks: the tail of the reply then arrived after `finish`,
+// so the app's bubble ended mid-word. After the response the driver lets updates drain:
+// at least SETTLE_MIN_MS (lines already read in the same chunk get dispatched), then
+// until none has come for SETTLE_QUIET_MS, never longer than SETTLE_MAX_MS.
+const SETTLE_MIN_MS = 30;
+const SETTLE_QUIET_MS = 80;
+const SETTLE_MAX_MS = 1500;
 const PROTOCOL_VERSION = 1;
 
 export interface AcpDriverOptions {
@@ -113,7 +122,30 @@ export function acpGateView(toolCall: any, agentName = "agent"): { name: string;
     const command = typeof raw.command === "string" && raw.command ? raw.command : title;
     return { name: "bash", input: { command } };
   }
-  return { name: `${title} (${agentName})`, input: raw };
+  return { name: `${title} (${agentName})`, input: Object.keys(raw).length ? raw : describedInput(toolCall) };
+}
+
+const GATE_TEXT_MAX = 2000;
+
+/**
+ * What an agent that sends no rawInput (Gemini CLI) is asking to do, from the parts of
+ * the tool call it does send: the files it touches (`locations`) and the text it would
+ * write (`diff` content). Only for the person deciding: every ACP gate view classifies
+ * as an unknown tool and is asked whatever its input says.
+ */
+function describedInput(toolCall: any): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const files = (Array.isArray(toolCall?.locations) ? toolCall.locations : [])
+    .map((l: any) => (typeof l?.path === "string" ? l.path : null)).filter(Boolean);
+  if (files.length) out.files = files;
+  const changes = (Array.isArray(toolCall?.content) ? toolCall.content : [])
+    .filter((c: any) => c?.type === "diff" && typeof c.path === "string")
+    .map((c: any) => {
+      const text = typeof c.newText === "string" ? c.newText : "";
+      return { path: c.path, newText: text.length > GATE_TEXT_MAX ? `${text.slice(0, GATE_TEXT_MAX)}… (${text.length - GATE_TEXT_MAX} more characters)` : text };
+    });
+  if (changes.length) out.changes = changes;
+  return out;
 }
 
 /** The option to send for a decision. Never one that grants lasting trust. */
@@ -172,6 +204,8 @@ export class AcpDriver implements ExternalDriver {
   private _running = false;
   private readonly held: string[] = [];
   private aborting = false;
+  /** When the last session/update arrived (settleUpdates). */
+  private lastUpdateAt = 0;
   private turnUsage: UsageTotals = emptyUsage();
   // Said to the person driving when the session's mode had to be changed, or couldn't be.
   private modeNote?: string;
@@ -193,6 +227,8 @@ export class AcpDriver implements ExternalDriver {
       cwd: this.opts.cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],
+      // Its own process group, so stop() can end what it starts too (processTree.ts).
+      ...(this.opts.spawnImpl ? {} : treeSpawnOptions()),
     });
     this.child = child;
     const spawned = new Promise<void>((resolve, reject) => {
@@ -275,11 +311,8 @@ export class AcpDriver implements ExternalDriver {
     if (!this.child || this.exited || this.stopping) return;
     this.stopping = true;
     for (const ac of this.dialogs.values()) ac.abort();
-    const done = new Promise<void>((resolve) => this.child!.once("exit", () => resolve()));
-    try { this.child.stdin!.end(); } catch { /* already closed */ }
-    const timer = setTimeout(() => { try { this.child?.kill("SIGTERM"); } catch { /* gone */ } }, STOP_GRACE_MS);
-    await done;
-    clearTimeout(timer);
+    // Closing stdin is the agent's orderly shutdown; then the whole process tree.
+    await stopProcessTree(this.child, { graceMs: STOP_GRACE_MS, ownGroup: !this.opts.spawnImpl, alreadyExited: () => this.exited });
   }
 
   /** One app turn: this prompt, then whatever was held while it ran. */
@@ -298,6 +331,8 @@ export class AcpDriver implements ExternalDriver {
       }
       stopReason = typeof res.result?.stopReason === "string" ? res.result.stopReason : "end_turn";
       if (stopReason === "cancelled" || this.aborting) break;
+      await this.settleUpdates();
+      if (this.exited) return;
       text = this.held.shift();
       if (text !== undefined) this.emit({ type: "step-finish" });
     }
@@ -310,6 +345,19 @@ export class AcpDriver implements ExternalDriver {
       this.emit({ type: "error", error: `${this.opts.name} declined to answer.` });
     } else {
       this.emit({ type: "finish", usage: this.turnUsage, finishReason: stopReason });
+    }
+  }
+
+  /** Let session/update notifications sent after the prompt's response land in this turn. */
+  private async settleUpdates(): Promise<void> {
+    const start = Date.now();
+    await new Promise((r) => setTimeout(r, SETTLE_MIN_MS));
+    for (;;) {
+      if (this.exited || this.aborting) return;
+      const quiet = Date.now() - this.lastUpdateAt;
+      const left = SETTLE_MAX_MS - (Date.now() - start);
+      if (quiet >= SETTLE_QUIET_MS || left <= 0) return;
+      await new Promise((r) => setTimeout(r, Math.min(SETTLE_QUIET_MS - quiet, left)));
     }
   }
 
@@ -378,7 +426,10 @@ export class AcpDriver implements ExternalDriver {
       this.onRequest(msg.id, msg.method, msg.params);
       return;
     }
-    if (msg.method === "session/update") this.onUpdate(msg.params?.update);
+    if (msg.method === "session/update") {
+      this.lastUpdateAt = Date.now();
+      this.onUpdate(msg.params?.update);
+    }
   }
 
   private onUpdate(u: any): void {

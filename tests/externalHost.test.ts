@@ -15,7 +15,7 @@ const HOME = mkdtempSync(join(tmpdir(), "privateer-exthost-"));
 process.env.PRIVATEER_HOME = HOME;
 test.after(() => rmSync(HOME, { recursive: true, force: true }));
 
-const { parseMarkedEnv, fallbackEnv } = await import("../src/external/userShellEnv.ts");
+const { parseMarkedEnv, fallbackEnv, shellAskEnv } = await import("../src/external/userShellEnv.ts");
 const { attachmentNote, safeAttachmentName } = await import("../src/external/host.ts");
 const oc = await import("../src/external/openclawAgent.ts");
 const presence = await import("../src/external/presence.ts");
@@ -126,4 +126,19 @@ test("presence: a record is listed while its process lives, and the tray's stop 
   presence.writePresence({ ...base, termId: "ext-pi-dead", pid: dead.pid! });
   assert.deepEqual(presence.listPresence(), []);
   assert.equal(existsSync(join(presence.presenceDir(), "ext-pi-dead.json")), false);
+});
+
+test("an outside agent never inherits Privateer's own Pi agent dir as the user's (2026-12-10)", () => {
+  const harbor = { PATH: "/usr/bin", HOME: "/h", PI_CODING_AGENT_DIR: "/h/.privateer/agent", PI_SKIP_VERSION_CHECK: "1", PRIVATEER_HOME: "/h/.privateer", KEEP: "y" };
+  // The login shell is started without them, so what it reports is the user's own config.
+  const ask = shellAskEnv(harbor);
+  assert.equal(ask.PI_CODING_AGENT_DIR, undefined);
+  assert.equal(ask.PI_SKIP_VERSION_CHECK, undefined);
+  assert.equal(ask.PRIVATEER_HOME, undefined);
+  assert.equal(ask.PRIVATEER_RESOLVING_SHELL_ENV, "1");
+  assert.equal(ask.KEEP, "y");
+  // And when the shell can't be asked, the fallback drops them too.
+  const fb = fallbackEnv(harbor);
+  assert.equal(fb.PI_CODING_AGENT_DIR, undefined);
+  assert.equal(fb.KEEP, "y");
 });

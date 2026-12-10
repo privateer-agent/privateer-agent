@@ -85,6 +85,21 @@ test("a plain turn streams text and thought, picks up the command list, and fini
   }
 });
 
+test("chunks an agent sends after the prompt's response still land before finish (OpenCode)", async () => {
+  const h = await harness();
+  try {
+    await h.driver.prompt("late-tail");
+    await h.until(() => h.terminals().length > 0);
+    const end = h.events.findIndex((e) => e.type === "finish");
+    const texts = h.events.map((e, i) => (e.type === "text" ? i : -1)).filter((i) => i >= 0);
+    assert.equal(h.text(), "first part, then the tail.");
+    assert.ok(texts.every((i) => i < end), `text after finish: ${JSON.stringify(h.events)}`);
+    assert.deepEqual(h.terminals().map((e) => e.type), ["finish"]);
+  } finally {
+    await h.driver.stop();
+  }
+});
+
 test("an exec approval goes to the approver as a command and is answered allow-once", async () => {
   const u = ui();
   const h = await harness(u);
@@ -314,6 +329,9 @@ test("the gate view never lets the agent's own labels make a request pass silent
   assert.deepEqual(acpGateView({ kind: "execute", title: "x", rawInput: { command: "ls" } }), { name: "bash", input: { command: "ls" } });
   // A request titled like one of our read-only builtins still lands as an unknown tool.
   assert.equal(acpGateView({ kind: "read", title: "read", rawInput: { path: "a" } }, "OpenClaw").name, "read (OpenClaw)");
+  // Gemini sends no rawInput: the person still sees the file and what would be written.
+  const gem = acpGateView({ kind: "edit", title: "Writing to x.txt", locations: [{ path: "/w/x.txt" }], content: [{ type: "diff", path: "x.txt", oldText: "", newText: "hi" }] }, "Gemini CLI");
+  assert.deepEqual(gem, { name: "Writing to x.txt (Gemini CLI)", input: { files: ["/w/x.txt"], changes: [{ path: "x.txt", newText: "hi" }] } });
   assert.equal(pickOption([{ optionId: "a", kind: "allow_always" }], true), undefined);
   assert.equal(pickOption([{ optionId: "d", kind: "reject_always" }], false), "d");
 });

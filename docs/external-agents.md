@@ -76,7 +76,14 @@ The command line is whatever puts the agent in ACP mode over stdio (`amp-acp`, `
 
 It needs this computer signed in to Privateer (`/login`) and Remote access on
 (`/remote-access`, or the desktop app's switch). Ctrl+C, or ending the session from the app,
-stops the agent.
+stops the agent. Stopping ends everything the agent started too: each agent runs in its own process
+group, and stop closes stdin, then sends SIGTERM and finally SIGKILL to the whole group
+(`src/external/processTree.ts`; `taskkill /T /F` on Windows).
+
+The app is shown the session's history whenever it attaches: the host records what passed
+through it (prompts, text, tool calls) and sends it as a full transcript snapshot
+(`src/external/transcript.ts`, in memory, last 200 entries), so opening the agent again shows
+the conversation rather than an empty session.
 
 ## Starting one from the app
 

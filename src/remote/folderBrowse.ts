@@ -15,7 +15,7 @@
 // can't enumerate a linked machine's folders on its own initiative.
 import { readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isAbsolute, join, relative, resolve, sep, parse } from "node:path";
 
 /** Most folders one listing returns; the rest are reported as `truncated`. */
 export const MAX_FOLDER_ENTRIES = 300;
@@ -79,6 +79,16 @@ export function resolveHomeFolder(input: string, home?: string): string | null {
  * absolute path is kept as given. Throws when the folder is not there, so a spawn
  * names the problem instead of starting an agent whose every tool fails.
  */
+/**
+ * Where a harbor puts work the app sent no folder for: its own working folder, unless
+ * that is the filesystem root, which is where a login service (launchd, systemd) and an
+ * app opened from Finder start. An agent there has the whole disk as its workspace, so
+ * the user's home folder is used instead (2026-12-10).
+ */
+export function harborDefaultCwd(cwd: string = process.cwd(), home: string = homedir()): string {
+  return cwd === parse(cwd).root ? home : cwd;
+}
+
 export function expandSpawnCwd(cwd: string | undefined, fallback: string, home?: string): string {
   const raw = (cwd ?? "").trim();
   if (!raw) return fallback;

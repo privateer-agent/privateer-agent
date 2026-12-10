@@ -1,0 +1,185 @@
+// check-external-real.ts — the REAL outside-agent CLIs installed on this machine, driven
+// through Privateer's own drivers (src/external), against a scripted model server.
+//
+// The driver tests (tests/external*.test.ts) use fake CLIs. This is the other half: the
+// real `claude`, `gemini`, `opencode` and the bundled Pi, each in a throwaway HOME, with
+// its model endpoint pointed at the fake server, so nothing reaches a real provider and
+// nothing is billed. The fake server is treeview client/e2e/cross-surface/lib/fakeModels.mjs.
+//
+// Per agent, three turns:
+//   1. chat      "Reply to PV_PING"                     → a finish whose text says PV_ECHO
+//   2. denied    "PV_WRITE <work>/denied.txt"          → approver asked, says NO → no file
+//   3. allowed   "PV_WRITE <work>/allowed.txt"         → approver asked, says yes → file
+// plus: the fake server's log shows this agent's requests (proof the turn went there).
+//
+//   node --import tsx scripts/check-external-real.ts --fake http://127.0.0.1:11998 \
+//        --log /path/fake.log --out /path/results.json [--only claude-code,gemini]
+import { mkdirSync, mkdtempSync, writeFileSync, existsSync, readFileSync, realpathSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import type { ExternalDriver, ExternalUi, DriverHooks } from "../src/external/types.ts";
+import type { EngineEvent } from "../src/engine/events.ts";
+
+const arg = (name: string, dflt = "") => { const i = process.argv.indexOf(`--${name}`); return i > 0 ? process.argv[i + 1] : dflt; };
+const FAKE = arg("fake", "http://127.0.0.1:11998");
+const LOG = arg("log");
+const OUT = arg("out");
+const ONLY = arg("only").split(",").filter(Boolean);
+const TURN_MS = Number(arg("turn-ms", "120000"));
+
+// Every real provider key off, so a CLI that ignores its base URL fails rather than bills.
+const NO_KEYS: Record<string, string> = Object.fromEntries([
+  "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+  "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_PROJECT", "TINFOIL_API_KEY", "NEAR_AI_API_KEY", "GROQ_API_KEY", "XAI_API_KEY",
+].map((k) => [k, ""]));
+
+interface Cell { agent: string; turn: string; ok: boolean; detail: string; ms: number }
+const cells: Cell[] = [];
+
+function sandbox(agent: string) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), `pv-ext-${agent}-`)));
+  const home = join(root, "home"), work = join(root, "work");
+  mkdirSync(home, { recursive: true }); mkdirSync(work, { recursive: true });
+  const env: NodeJS.ProcessEnv = { ...process.env, ...NO_KEYS, HOME: home, XDG_CONFIG_HOME: join(home, ".config"), XDG_DATA_HOME: join(home, ".local/share"), XDG_CACHE_HOME: join(home, ".cache") };
+  for (const k of Object.keys(env)) if (env[k] === "") delete env[k];
+  return { root, home, work, env };
+}
+
+class Recorder implements ExternalUi {
+  allow = false;
+  asked: string[] = [];
+  approveTool(name: string, input: unknown): Promise<boolean> { this.asked.push(`${name} ${JSON.stringify(input).slice(0, 120)}`); return Promise.resolve(this.allow); }
+  confirm(): Promise<boolean> { return Promise.resolve(false); }
+  select(): Promise<string | undefined> { return Promise.resolve(undefined); }
+  input(): Promise<string | undefined> { return Promise.resolve(undefined); }
+  notify(): void {}
+}
+
+class Turns implements DriverHooks {
+  events: EngineEvent[] = [];
+  exited?: { code: number | null; expected: boolean; stderrTail: string };
+  private waiter?: (ev: EngineEvent | null) => void;
+  onEvent(ev: EngineEvent) {
+    this.events.push(ev);
+    if (ev.type === "finish" || ev.type === "error" || ev.type === "aborted") this.waiter?.(ev);
+  }
+  onExit(info: { code: number | null; signal: NodeJS.Signals | null; expected: boolean; stderrTail: string }) { this.exited = info; this.waiter?.(null); }
+  async run(driver: ExternalDriver, text: string): Promise<{ end: EngineEvent | null; text: string; tools: string[]; timedOut: boolean }> {
+    const from = this.events.length;
+    let timer: NodeJS.Timeout | undefined;
+    const end = await new Promise<EngineEvent | null | "timeout">((resolve) => {
+      this.waiter = resolve;
+      timer = setTimeout(() => resolve("timeout"), TURN_MS);
+      void driver.prompt(text);
+    });
+    clearTimeout(timer);
+    this.waiter = undefined;
+    const slice = this.events.slice(from);
+    return {
+      end: end === "timeout" ? null : end,
+      timedOut: end === "timeout",
+      text: slice.filter((e) => e.type === "text").map((e: any) => e.text).join(""),
+      tools: slice.filter((e) => e.type === "tool-call" || e.type === "tool-result" || e.type === "tool-error").map((e: any) => `${e.type}:${e.name}`),
+    };
+  }
+}
+
+function fakeHits(since: number): number {
+  if (!LOG || !existsSync(LOG)) return 0;
+  return readFileSync(LOG, "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } })
+    .filter((e) => e && Date.parse(e.at) >= since && e.protocol !== "unknown" && e.path !== "/v1/models" && e.path !== "/api/tags").length;
+}
+
+async function exercise(agent: string, make: (ui: Recorder, hooks: Turns, sb: ReturnType<typeof sandbox>) => Promise<ExternalDriver>) {
+  if (ONLY.length && !ONLY.includes(agent)) return;
+  const sb = sandbox(agent);
+  const ui = new Recorder();
+  const hooks = new Turns();
+  const since = Date.now();
+  let driver: ExternalDriver | undefined;
+  const record = (turn: string, ok: boolean, detail: string, t0: number) => {
+    cells.push({ agent, turn, ok, detail, ms: Date.now() - t0 });
+    console.log(`${ok ? "PASS" : "FAIL"} ${agent.padEnd(12)} ${turn.padEnd(8)} ${detail}`);
+  };
+  let t0 = Date.now();
+  try {
+    driver = await make(ui, hooks, sb);
+    await driver.start();
+    record("start", true, `model=${driver.model ?? "?"}`, t0);
+  } catch (e) {
+    record("start", false, String((e as Error).message ?? e).slice(0, 300) + (hooks.exited ? ` | stderr: ${hooks.exited.stderrTail.slice(-300)}` : ""), t0);
+    try { await driver?.stop(); } catch { /* gone */ }
+    return;
+  }
+
+  t0 = Date.now();
+  const chat = await hooks.run(driver, "Reply to PV_PING please.");
+  record("chat", chat.end?.type === "finish" && /PV_ECHO/.test(chat.text),
+    chat.timedOut ? `timed out after ${TURN_MS}ms` : `${chat.end?.type}${chat.end?.type === "error" ? ` ${(chat.end as any).error}` : ""} text=${JSON.stringify(chat.text.slice(0, 100))}`, t0);
+
+  t0 = Date.now();
+  ui.allow = false; ui.asked = [];
+  const denyPath = join(sb.work, "denied.txt");
+  const denied = await hooks.run(driver, `PV_WRITE ${denyPath}`);
+  record("deny", ui.asked.length > 0 && !existsSync(denyPath) && !denied.timedOut,
+    `${denied.timedOut ? "TIMED OUT " : ""}end=${denied.end?.type} asked=${ui.asked.length}${ui.asked[0] ? ` (${ui.asked[0].slice(0, 70)})` : ""} file=${existsSync(denyPath)} tools=${denied.tools.join(",")}`, t0);
+
+  t0 = Date.now();
+  ui.allow = true; ui.asked = [];
+  const allowPath = join(sb.work, "allowed.txt");
+  const allowed = await hooks.run(driver, `PV_WRITE ${allowPath}`);
+  record("allow", ui.asked.length > 0 && existsSync(allowPath) && allowed.end?.type === "finish",
+    `${allowed.timedOut ? "TIMED OUT " : ""}end=${allowed.end?.type} asked=${ui.asked.length} file=${existsSync(allowPath)} tools=${allowed.tools.join(",")} text=${JSON.stringify(allowed.text.slice(0, 60))}`, t0);
+
+  t0 = Date.now();
+  await driver.stop();
+  const hits = fakeHits(since);
+  record("routed", hits > 0, `${hits} model calls reached the fake server`, t0);
+}
+
+const { PiRpcDriver } = await import("../src/external/piRpc.ts");
+const { ClaudeCodeDriver } = await import("../src/external/claudeCode.ts");
+const { AcpDriver } = await import("../src/external/acpClient.ts");
+
+await exercise("pi", async (ui, hooks, sb) => {
+  const agentDir = join(sb.home, ".pi", "agent");
+  mkdirSync(agentDir, { recursive: true });
+  writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: { fake: { name: "Fake (no cost)", baseUrl: `${FAKE}/v1`, api: "openai-completions", apiKey: "fake-no-cost", authHeader: true,
+    models: [{ id: "pv-fake", name: "pv-fake", contextWindow: 128000, maxTokens: 4096, input: ["text"] }] } } }));
+  return new PiRpcDriver({ cwd: sb.work, userAgentDir: agentDir, args: ["--provider", "fake", "--model", "pv-fake"], baseEnv: sb.env }, ui, hooks);
+});
+
+await exercise("claude-code", async (ui, hooks, sb) => {
+  const cfg = join(sb.home, ".claude");
+  mkdirSync(cfg, { recursive: true });
+  writeFileSync(join(sb.home, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true }));
+  const env = { ...sb.env, CLAUDE_CONFIG_DIR: cfg, ANTHROPIC_BASE_URL: FAKE, ANTHROPIC_API_KEY: "sk-ant-fake-no-cost",
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_TELEMETRY: "1", DISABLE_AUTOUPDATER: "1", DISABLE_ERROR_REPORTING: "1" };
+  return new ClaudeCodeDriver({ cwd: sb.work, baseEnv: env }, ui, hooks);
+});
+
+await exercise("gemini", async (ui, hooks, sb) => {
+  const gh = join(sb.home, "gemini-home");
+  mkdirSync(join(gh, ".gemini"), { recursive: true });
+  writeFileSync(join(gh, ".gemini", "settings.json"), JSON.stringify({ security: { auth: { selectedType: "gemini-api-key" } }, general: { disableAutoUpdate: true }, privacy: { usageStatisticsEnabled: false }, telemetry: { enabled: false } }));
+  const attach = join(sb.root, "attach"); mkdirSync(attach, { recursive: true });
+  const env = { ...sb.env, GEMINI_CLI_HOME: gh, GEMINI_API_KEY: "fake-no-cost", GOOGLE_GEMINI_BASE_URL: FAKE };
+  return new AcpDriver({ kind: "gemini", name: "Gemini CLI", command: "gemini", baseArgs: ["--experimental-acp", "--approval-mode", "default", "--include-directories", attach], cwd: sb.work, baseEnv: env }, ui, hooks);
+});
+
+await exercise("opencode", async (ui, hooks, sb) => {
+  const conf = join(sb.root, "opencode.json");
+  writeFileSync(conf, JSON.stringify({
+    $schema: "https://opencode.ai/config.json",
+    model: "fake/pv-fake", small_model: "fake/pv-fake", autoupdate: false, share: "disabled",
+    permission: { edit: "ask", bash: "ask", webfetch: "ask" },
+    provider: { fake: { npm: "@ai-sdk/openai-compatible", name: "Fake (no cost)", options: { baseURL: `${FAKE}/v1`, apiKey: "fake-no-cost" }, models: { "pv-fake": { name: "pv-fake" } } } },
+  }));
+  const env = { ...sb.env, OPENCODE_CONFIG: conf, OPENCODE_DISABLE_AUTOUPDATE: "1", OPENCODE_DISABLE_SHARE: "1" };
+  return new AcpDriver({ kind: "opencode", name: "OpenCode", command: "opencode", baseArgs: ["acp"], cwd: sb.work, baseEnv: env }, ui, hooks);
+});
+
+if (OUT) writeFileSync(OUT, JSON.stringify(cells, null, 2));
+const failed = cells.filter((c) => !c.ok).length;
+console.log(`${cells.length - failed}/${cells.length} passed`);
+process.exit(0);

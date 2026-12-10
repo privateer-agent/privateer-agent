@@ -39,6 +39,8 @@ import type { RemoteAttachment } from "../remote/remoteBridge.ts";
 import { EXTERNAL_TERM_PREFIX, type ExternalDriver, type ExternalKind, type ExternalUi } from "./types.ts";
 import { resolveAgent, type AgentDef } from "./catalog.ts";
 import { clearPresence, takeStopRequest, writePresence } from "./presence.ts";
+import { ExternalTranscript } from "./transcript.ts";
+import { dataUseLine, externalDataUse, type ExternalDataUse } from "./googlePlan.ts";
 
 export interface ExternalHostOptions {
   /** A built-in, preset or custom agent's id, or an alias (catalog.ts). */
@@ -66,7 +68,7 @@ export interface ExternalSessionOptions extends ExternalHostOptions {
   /** The session ended, for whatever reason. */
   onClosed?: (termId: string) => void;
   /** The closing answer, when there was one (the harbor seals it to the inbox). */
-  onResult?: (result: { title: string; status: "ok" | "error"; content: string }) => void;
+  onResult?: (result: { title: string; status: "ok" | "error"; content: string; model?: string; termId: string }) => void;
 }
 
 export interface ExternalSession {
@@ -75,6 +77,8 @@ export interface ExternalSession {
   name: string;
   model: string | undefined;
   gateNote: string | undefined;
+  /** Its provider may train on what is sent (googlePlan.ts), as of start. */
+  dataUse: ExternalDataUse | undefined;
   /** Pi only: no `pi` on PATH, so this is the copy that comes with Privateer. */
   bundled: boolean;
   /** OpenClaw only: the locked-down agent isn't set up, so OpenClaw's own settings apply. */
@@ -184,6 +188,19 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
   let lastAnswer = "";
   let turnErrored = false;
   let lastActive = Date.now();
+  // The training warning last put in the context frame (googlePlan.ts). Asked again
+  // after each turn: the person can switch Pi to the Ultra plan mid-session.
+  let dataUse: ExternalDataUse | undefined;
+  const sendContext = () => relay?.sendContext({ model: driver?.model, cwd, version: agentVersion(), external: { kind, name, ...(dataUse ? { dataUse } : {}) } });
+  const refreshDataUse = () => {
+    const next = externalDataUse(kind, driver?.model, baseEnv);
+    if (next === dataUse) return;
+    dataUse = next;
+    if (next) log(`${YELLOW}⚠ ${dataUseLine(next, name)}${RESET}`);
+    if (attached) sendContext();
+  };
+  // What the session has said, replayed to the app on every (re)attach (transcript.ts).
+  const transcript = new ExternalTranscript();
   let resolveDone!: (code: number) => void;
   const done = new Promise<number>((r) => (resolveDone = r));
   const timeouts: ReturnType<typeof setTimeout>[] = [];
@@ -203,7 +220,7 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
     for (const t of intervals) clearInterval(t);
     const answer = lastAnswer.trim();
     if (answer && opts.onResult) {
-      try { opts.onResult({ title: label, status: turnErrored ? "error" : "ok", content: answer.slice(0, MAX_RESULT_CHARS) }); } catch { /* delivery never blocks teardown */ }
+      try { opts.onResult({ title: label, status: turnErrored ? "error" : "ok", content: answer.slice(0, MAX_RESULT_CHARS), model: driver?.model, termId }); } catch { /* delivery never blocks teardown */ }
     }
     try { relay?.stop(); } catch { /* already stopped */ }
     try { await driver?.stop(); } catch { /* already gone */ }
@@ -248,6 +265,7 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
       if (staged.length) log(`${DIM}⟿ [app] ${staged.length} attached file${staged.length === 1 ? "" : "s"} saved in ${attachDir}${RESET}`);
       // A message into a running turn steers it; the closing answer is the one after it.
       if (!driver?.running) { lastAnswer = ""; turnErrored = false; }
+      transcript.addPrompt(text);
       void driver?.prompt(text + attachmentNote(staged));
     },
     // Slash commands go to the agent as typed: each agent expands its own (Pi: /skill:,
@@ -255,9 +273,20 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
     onCommand: (text) => {
       log(`${DIM}⟿ [app] ${text}${RESET}`);
       lastActive = Date.now();
+      transcript.addPrompt(text);
       void driver?.prompt(text);
     },
     onInterrupt: () => void driver?.abort(),
+    // A turn the app drove finished with the app gone (closed, killed, socket reaped
+    // while the phone slept). File it now instead of at shutdown — an idle-reaped
+    // session can sit for idleReapMs first — and clear it so shutdown doesn't file
+    // the same answer twice. Only a harbor spawn passes onResult; a session started
+    // in a terminal has the terminal.
+    onUnwatchedResult: ({ content }) => {
+      if (!opts.onResult || !content.trim()) return;
+      lastAnswer = "";
+      try { opts.onResult({ title: label, status: turnErrored ? "error" : "ok", content: content.slice(0, MAX_RESULT_CHARS), model: driver?.model, termId }); } catch { /* best effort */ }
+    },
     onTerminate: () => void shutdown(0, `The app ended this ${name} session.`),
     onRevoked: () => {
       priv.handleServerRevoke();
@@ -268,10 +297,11 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
       lastActive = Date.now();
       presence();
       log(`${GREEN}●${RESET} ${name} is being driven from the Privateer app.`);
-      // No transcript of the foreign agent's history to replay; say whether it is mid-turn
-      // so the app's working pill is right on reattach.
-      relay?.sendSnapshot([], { full: false, running: driver?.running ?? false });
-      relay?.sendContext({ model: driver?.model, cwd, version: agentVersion(), external: { kind, name } });
+      // What this session has said so far, as the app's feed: opening it again shows the
+      // conversation, not an empty session. `running` sets the working pill on reattach.
+      relay?.sendSnapshot(transcript.snapshot(), { full: true, running: driver?.running ?? false });
+      dataUse = externalDataUse(kind, driver?.model, baseEnv);
+      sendContext();
       relay?.sendCommands((driver as { commands?: { name: string; description?: string }[] } | null)?.commands ?? []);
       // What Privateer's approvals cover for this agent, when it is less than every call.
       const note = (driver as { gateNote?: string } | null)?.gateNote;
@@ -329,12 +359,13 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
   const hooks = {
     onEvent: (ev: EngineEvent) => {
       bridge.forwardEvent(ev);
+      transcript.onEvent(ev);
       if (ev.type === "text" && lastAnswer.length < MAX_RESULT_CHARS) lastAnswer += ev.text;
       if (ev.type === "error") { turnErrored = true; log(`${YELLOW}✗ ${ev.error}${RESET}`); }
       if (isTerminal(ev)) {
         lastActive = Date.now();
         bridge.settleTurn(ev.type === "error" ? ev.error : undefined);
-        if (!finished) presence();
+        if (!finished) { presence(); refreshDataUse(); }
       }
     },
     onExit: (info: { code: number | null; expected: boolean; stderrTail: string }) => {
@@ -442,6 +473,7 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
   }
 
   presence();
+  dataUse = externalDataUse(kind, driver!.model, baseEnv);
   // The desktop tray's Stop (presence.ts): a file it drops beside ours.
   intervals.push(setInterval(() => {
     if (takeStopRequest(termId)) void shutdown(0, "Stopped from the Privateer desktop app.");
@@ -466,6 +498,7 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
     name,
     model: driver!.model,
     gateNote: (driver as { gateNote?: string }).gateNote,
+    dataUse,
     bundled: (driver as { bundled?: boolean }).bundled === true,
     hint,
     stop: (why?: string) => shutdown(0, why),
@@ -487,6 +520,7 @@ export async function runExternalAgent(opts: ExternalHostOptions): Promise<numbe
   if (session.bundled) log(`${DIM}No \`pi\` on your PATH, so this is the copy of Pi that comes with Privateer, using your own ~/.pi settings.${RESET}`);
   log(`${GREEN}●${RESET} ${name} is on the relay as "${session.label}"${session.model ? ` (${session.model})` : ""}, working in ${resolve(opts.cwd)}`);
   log(`${DIM}  Open Privateer on your phone or desktop → Agents to drive it. ${name} uses its own model settings, so Privateer's privacy protections don't cover what it sends. Ctrl+C to stop.${RESET}`);
+  if (session.dataUse) log(`${YELLOW}  ⚠ ${dataUseLine(session.dataUse, name)}${RESET}`);
   if (session.gateNote) log(`${YELLOW}  ${session.gateNote}${RESET}`);
   if (session.hint) log(`${DIM}  ${session.hint}${RESET}`);
 

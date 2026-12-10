@@ -46,6 +46,25 @@ export function parseMarkedEnv(out: string, marker: string): NodeJS.ProcessEnv |
 /** Variables that describe the harbor process, not the user, and must not reach the agent. */
 const HARBOR_ONLY = new Set(["ELECTRON_RUN_AS_NODE", "PRIVATEER_RESOLVING_SHELL_ENV"]);
 
+/**
+ * Variables Privateer's own boot sets for its embedded engine (boot.ts). They are not
+ * the user's, and the login shell must not be STARTED with them either: it inherits the
+ * harbor's environment and echoes it back, so Privateer's PI_CODING_AGENT_DIR came out
+ * looking like the user's own. An outside Pi started from the phone then ran on
+ * Privateer's models.json — the guest provider — instead of the user's ~/.pi/agent, and
+ * its first turn failed against our guest endpoint (2026-12-10). Dropped before asking,
+ * so a value the shell does report can only come from the user's own shell config.
+ */
+const PRIVATEER_PINNED = new Set(["PI_CODING_AGENT_DIR", "PI_SUBAGENT_PI_BINARY", "PI_SKIP_VERSION_CHECK", "PI_BG_DISABLE_UPDATE_CHECK"]);
+
+/** The environment the login shell is started with: ours, minus what Privateer pinned. Exported for the test. */
+export function shellAskEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(base)) if (!PRIVATEER_PINNED.has(k) && !k.startsWith("PRIVATEER_")) env[k] = v;
+  env.PRIVATEER_RESOLVING_SHELL_ENV = "1";
+  return env;
+}
+
 function scrub(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(env)) if (!HARBOR_ONLY.has(k)) out[k] = v;
@@ -61,7 +80,9 @@ export function fallbackEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.Proce
   ];
   const have = (base.PATH ?? "").split(delimiter).filter(Boolean);
   const path = [...have, ...extra.filter((d) => !have.includes(d))].join(delimiter);
-  return scrub({ ...base, PATH: path });
+  const env = scrub({ ...base, PATH: path });
+  for (const k of PRIVATEER_PINNED) delete env[k];
+  return env;
 }
 
 function askShell(): Promise<NodeJS.ProcessEnv | null> {
@@ -77,7 +98,7 @@ function askShell(): Promise<NodeJS.ProcessEnv | null> {
     try {
       child = spawn(shell, ["-ilc", script], {
         stdio: ["ignore", "pipe", "ignore"],
-        env: { ...process.env, PRIVATEER_RESOLVING_SHELL_ENV: "1" },
+        env: shellAskEnv(),
         cwd: homedir(),
         detached: false,
       });

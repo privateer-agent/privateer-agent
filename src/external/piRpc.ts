@@ -27,6 +27,7 @@ import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { emptyUsage, addUsage, type EngineEvent, type UsageTotals } from "../engine/events.ts";
 import type { DriverHooks, ExternalDriver, ExternalUi } from "./types.ts";
+import { stopProcessTree, treeSpawnOptions } from "./processTree.ts";
 
 /** Must match piGateExtension.ts. */
 export const APPROVE_TITLE = "privateer:approve-tool";
@@ -188,6 +189,8 @@ export class PiRpcDriver implements ExternalDriver {
       cwd: this.opts.cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],
+      // Its own process group, so stop() can end what it starts too (processTree.ts).
+      ...(this.opts.spawnImpl ? {} : treeSpawnOptions()),
     });
     this.child = child;
     const spawned = new Promise<void>((resolve, reject) => {
@@ -251,11 +254,8 @@ export class PiRpcDriver implements ExternalDriver {
     this.stopping = true;
     for (const ac of this.dialogs.values()) ac.abort();
     // Closing stdin is Pi's orderly shutdown; a kill only if it doesn't take.
-    const done = new Promise<void>((resolve) => this.child!.once("exit", () => resolve()));
-    try { this.child.stdin!.end(); } catch { /* already closed */ }
-    const timer = setTimeout(() => { try { this.child?.kill("SIGTERM"); } catch { /* gone */ } }, STOP_GRACE_MS);
-    await done;
-    clearTimeout(timer);
+    // Closing stdin is the agent's orderly shutdown; then the whole process tree.
+    await stopProcessTree(this.child, { graceMs: STOP_GRACE_MS, ownGroup: !this.opts.spawnImpl, alreadyExited: () => this.exited });
   }
 
   // ── protocol ────────────────────────────────────────────────────────────────

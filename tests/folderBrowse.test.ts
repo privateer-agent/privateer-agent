@@ -94,3 +94,12 @@ test("dirs_list is read-only, so a replay of the latest signed listing is accept
   assert.equal(controlRequiresFreshTs("dirs_list"), false);
   assert.equal(controlRequiresFreshTs("task_spawn"), true);
 });
+
+test("a harbor with no folder from the app never works in the filesystem root (2026-12-10)", async () => {
+  const { harborDefaultCwd } = await import("../src/remote/folderBrowse.ts");
+  // launchd and an app opened from Finder start in "/": the agent would get the whole disk.
+  assert.equal(harborDefaultCwd("/", "/Users/someone"), "/Users/someone");
+  // A harbor started in a terminal keeps the folder it was started in.
+  assert.equal(harborDefaultCwd("/Users/someone/project", "/Users/someone"), "/Users/someone/project");
+  if (process.platform === "win32") assert.equal(harborDefaultCwd("C:\\", "C:\\Users\\someone"), "C:\\Users\\someone");
+});

@@ -30,6 +30,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { emptyUsage, addUsage, type EngineEvent, type UsageTotals } from "../engine/events.ts";
 import type { DriverHooks, ExternalDriver, ExternalUi } from "./types.ts";
+import { stopProcessTree, treeSpawnOptions } from "./processTree.ts";
 
 const MAX_TOOL_TEXT = 64 * 1024;
 const STDERR_TAIL = 4000;
@@ -172,6 +173,8 @@ export class ClaudeCodeDriver implements ExternalDriver {
       cwd: this.opts.cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],
+      // Its own process group, so stop() can end what it starts too (processTree.ts).
+      ...(this.opts.spawnImpl ? {} : treeSpawnOptions()),
     });
     this.child = child;
     const spawned = new Promise<void>((resolve, reject) => {
@@ -247,11 +250,8 @@ export class ClaudeCodeDriver implements ExternalDriver {
     this.stopping = true;
     this.cancelSettle();
     for (const ac of this.dialogs.values()) ac.abort();
-    const done = new Promise<void>((resolve) => this.child!.once("exit", () => resolve()));
-    try { this.child.stdin!.end(); } catch { /* already closed */ }
-    const timer = setTimeout(() => { try { this.child?.kill("SIGTERM"); } catch { /* gone */ } }, STOP_GRACE_MS);
-    await done;
-    clearTimeout(timer);
+    // Closing stdin is the agent's orderly shutdown; then the whole process tree.
+    await stopProcessTree(this.child, { graceMs: STOP_GRACE_MS, ownGroup: !this.opts.spawnImpl, alreadyExited: () => this.exited });
   }
 
   // ── protocol ────────────────────────────────────────────────────────────────

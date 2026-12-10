@@ -17,6 +17,7 @@
 //   crash          exits mid-turn
 //   env            reports which of a few variables it can see
 //   mode           reports the session's current mode
+//   late-tail      answers end_turn BEFORE its last two chunks (as OpenCode 1.x does)
 //   anything else  "echo: <text>" after a short pause
 //
 // FAKE_ACP_NOSESSION=1 refuses session/new; FAKE_ACP_NOSESSION=auth refuses it for want of a sign-in.
@@ -113,6 +114,11 @@ async function prompt(id, text) {
     done("end_turn");
   } else if (text === "crash") {
     process.exit(4);
+  } else if (text === "late-tail") {
+    say("first part, ");
+    done("end_turn");
+    say("then the ");
+    setTimeout(() => say("tail."), 20);
   } else if (text === "env") {
     const seen = ["PRIVATEER_SECRET", "KEEP_ME", "CUSTOM_VAR"].filter((k) => process.env[k] !== undefined);
     say(`seen=${seen.join(",")}`);
