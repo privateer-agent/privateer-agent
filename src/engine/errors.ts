@@ -124,8 +124,8 @@ export function isAccountCapCode(code: string | null | undefined): boolean {
  */
 function capHint(code: string | null | undefined): string {
   return typeof code === "string" && /^GUEST_/i.test(code)
-    ? "Create a free Privateer account to keep going, or run /provider to use your own API key."
-    : "Upgrade or top up your Privateer account, or run /provider to use your own API key.";
+    ? "Create a free Privateer account to keep going, or run /login keys to use your own API key."
+    : "Upgrade or top up your Privateer account, or run /login keys to use your own API key.";
 }
 
 /**
@@ -343,7 +343,7 @@ export function describeError(err: unknown): DescribedError {
   if (status === 401 || status === 403) {
     return out({
       message: `Authentication failed${forProvider} (${status}).`,
-      hint: "Check the API key — run /provider, or set the provider's API key env var.",
+      hint: "Check the API key: run /login keys, or set the provider's API key env var.",
     });
   }
   if (status === 402) {
