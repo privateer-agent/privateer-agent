@@ -20,7 +20,8 @@
 //
 // MAINTENANCE: sessions are in-memory, per conversation, and evicted after 30 min
 // idle or at a 500-session cap. A restart resets all live state to config (roles,
-// posture). Every prompt/approval is appended to ~/.privateer/channels-audit.log.
+// posture). Who prompted or approved what, and when (never the content), is appended
+// to ~/.privateer/channels-audit.log.
 // Tokens live in config.json in plaintext — protect that file's permissions.
 //
 // Config lives in ~/.privateer/config.json (the same file the harbor reads):
@@ -54,6 +55,7 @@ import { WEB_TOOL_NAMES } from "../tools/web.ts";
 import { CRYPTO_TOOL_NAMES } from "../tools/crypto.ts";
 import { MEDIA_TOOL_NAMES } from "../tools/media.ts";
 import { rotateLogIfLarge } from "../harbor/logRotate.ts";
+import { AUDIT_MAX_BYTES, scrubLegacyAuditLog } from "./auditLog.ts";
 import { logFilePath } from "../harbor/service.ts";
 
 // Read-only default toolset — same rationale as the routines harbor's SAFE_TOOLS:
@@ -179,12 +181,17 @@ async function main() {
   const secrets = [...collectSecrets(cfg.providers), ...buzzRedactionSecrets()];
   const redact = (t: string) => redactText(t, secrets);
 
-  // Append-only security audit log — every prompt, approval request/decision, and
-  // refused non-admin approval, one JSON object per line.
+  // Security audit log — who sent a prompt, asked for or decided an approval, or was
+  // refused, one JSON object per line. Never what was said (see AuditEvent in
+  // bridge.ts). Owner-only, and bounded: rotated to .1 past AUDIT_MAX_BYTES, so at
+  // most two files' worth is ever kept.
   const auditPath = join(globalDir(), "channels-audit.log");
+  scrubLegacyAuditLog(auditPath);
+  let auditWrites = 0;
   const onAudit = (e: any) => {
     try {
-      appendFileSync(auditPath, JSON.stringify(e) + "\n");
+      if (auditWrites++ % 50 === 0) rotateLogIfLarge(auditPath, AUDIT_MAX_BYTES);
+      appendFileSync(auditPath, JSON.stringify(e) + "\n", { mode: 0o600 });
     } catch {
       /* best effort — never let auditing break a turn */
     }

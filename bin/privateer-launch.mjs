@@ -929,6 +929,10 @@ else {
   // Session sealing (bin/session-seal.mjs): the codec has to be in place before Pi's
   // main() opens a session, so it rides in as a preload on EVERY run that can write one.
   nodeArgs.push("--import", pathToFileURL(path.join(HERE, "session-seal-preload.mjs")).href);
+  // Provider API keys (bin/key-vault.mjs): `/login keys` stores them in the OS credential
+  // store, and plaintext ones left in auth.json move there. Before Pi, for the same
+  // reason as the codec: Pi reads auth.json before any extension loads.
+  nodeArgs.push("--import", pathToFileURL(path.join(HERE, "key-vault-preload.mjs")).href);
 
   // The boot splash. `--import` so it runs before Pi's entry module — most of the wait
   // it covers IS that module graph loading, so a splash started any later would miss it.

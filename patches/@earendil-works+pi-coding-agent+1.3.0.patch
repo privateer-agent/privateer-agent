@@ -445,6 +445,79 @@ index 197bccc..bc9ac3f 100644
 +}
  //# sourceMappingURL=auth-guidance.js.map
 \ No newline at end of file
+diff --git a/node_modules/@earendil-works/pi-coding-agent/dist/core/auth-storage.js b/node_modules/@earendil-works/pi-coding-agent/dist/core/auth-storage.js
+index 021c379..12c79ff 100644
+--- a/node_modules/@earendil-works/pi-coding-agent/dist/core/auth-storage.js
++++ b/node_modules/@earendil-works/pi-coding-agent/dist/core/auth-storage.js
+@@ -26,6 +26,12 @@ function getRetryableLockErrorCode(error) {
+ // The mode applies only on creation so administrator-managed modes and ACLs remain intact.
+ const AUTH_FILE_WRITE_OPTIONS = { encoding: "utf-8", mode: 0o600 };
+ let sharedAuthFileReadState;
++// [privateer] API keys in the OS credential store (privateer-agent bin/key-vault.mjs).
++// The launcher installs a vault on globalThis before Pi starts; with it, a file-backed
++// store keeps an api_key entry's key in the Keychain / Secret Service / DPAPI and writes
++// only a reference ("!command") to auth.json. Absent vault → upstream behaviour, and a
++// reference still resolves through resolveConfigValue like any "!command" key.
++const PRIVATEER_KEY_VAULT = Symbol.for("privateer.keyVault");
+ export class FileAuthStorageBackend {
+     authPath;
+     constructor(authPath = join(getAgentDir(), "auth.json")) {
+@@ -380,11 +386,21 @@ export class AuthStorage {
+             return credential;
+         if (credential.key === undefined)
+             return credential;
++        // [privateer] Resolve a vault reference in-process: no shell, no event-loop stall.
++        const vault = this.authPath ? globalThis[PRIVATEER_KEY_VAULT] : undefined;
++        if (vault?.isReference(credential.key))
++            return { ...credential, key: await vault.resolve(credential.key) };
+         return { ...credential, key: resolveConfigValue(credential.key, credential.env) };
+     }
+     async modify(provider, fn, options) {
+         let latestData = this.readState.data;
+         let revision;
++        // [privateer] The vault swaps an api_key's key for a reference before the write,
++        // so the raw key never reaches auth.json; afterwards it drops a secret the old
++        // entry pointed at. Callers still get back the credential they asked to store.
++        const vault = this.authPath ? globalThis[PRIVATEER_KEY_VAULT] : undefined;
++        let vaultPrevious;
++        let vaultStored;
+         const result = await this.storage.withLockAsync(async (content) => {
+             const currentData = this.parseStorageData(content);
+             const next = await fn(currentData[provider]);
+@@ -393,22 +409,32 @@ export class AuthStorage {
+                 revision = this.authPath ? getFileRevision(this.authPath) : undefined;
+                 return { result: currentData[provider] };
+             }
+-            const merged = { ...currentData, [provider]: next };
++            vaultPrevious = currentData[provider];
++            vaultStored = vault ? await vault.protect(provider, next, vaultPrevious, this.authPath) : next;
++            const merged = { ...currentData, [provider]: vaultStored };
+             latestData = merged;
+             return { result: next, next: JSON.stringify(merged, null, 2) };
+         }, options);
+         this.updateReadState(latestData, revision);
++        if (vault && vaultStored !== undefined)
++            await vault.release(provider, vaultPrevious, vaultStored).catch(() => { });
+         return result;
+     }
+     async delete(provider, options) {
+         let latestData = this.readState.data;
++        const vault = this.authPath ? globalThis[PRIVATEER_KEY_VAULT] : undefined;
++        let vaultPrevious;
+         await this.storage.withLockAsync(async (content) => {
+             const currentData = this.parseStorageData(content);
++            vaultPrevious = currentData[provider];
+             delete currentData[provider];
+             latestData = currentData;
+             return { result: undefined, next: JSON.stringify(currentData, null, 2) };
+         }, options);
+         this.updateReadState(latestData);
++        // [privateer] Removing the entry removes the key from the OS store too.
++        if (vault)
++            await vault.release(provider, vaultPrevious, undefined).catch(() => { });
+     }
+     /** List credential metadata without resolving configured key values. */
+     async list(options) {
 diff --git a/node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/loader.js b/node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/loader.js
 index f9292e8..07c79da 100644
 --- a/node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/loader.js
@@ -2117,7 +2190,7 @@ index d447db5..8f7de42 100644
          if (content) {
              text += `\n\n${content}`;
 diff --git a/node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js b/node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js
-index d2343a5..9d1e23e 100644
+index d2343a5..93bbf5b 100644
 --- a/node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js
 +++ b/node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js
 @@ -11,7 +11,7 @@ import * as TuiLayouts from "@earendil-works/pi-tui";
@@ -2421,6 +2494,43 @@ index d2343a5..9d1e23e 100644
          this.ui.requestRender();
      }
      showWarning(warningMessage) {
+@@ -5053,6 +5193,13 @@ export class InteractiveMode {
+     }
+     async completeProviderAuthentication(providerId, providerName, authType, previousModel) {
+         const actionLabel = authType === "oauth" ? `Logged in to ${providerName}` : `Saved API key for ${providerName}`;
++        // [privateer] An API key may now live in the OS credential store rather than in
++        // auth.json (privateer-agent bin/key-vault.mjs): say where it actually went,
++        // including when no store was available and it fell back to the file.
++        const keyVaultNotice = authType === "api_key"
++            ? globalThis[Symbol.for("privateer.keyVault")]?.consumeNotice?.(providerId)
++            : undefined;
++        const savedTo = keyVaultNotice ?? `Credentials saved to ${getAuthPath()}`;
+         const session = this.session;
+         // Dynamic catalogs may be empty until the first authenticated network refresh.
+         const deferSelection = isUnknownModel(previousModel) &&
+@@ -5101,11 +5248,11 @@ export class InteractiveMode {
+             this.footer.invalidate();
+             this.updateEditorBorderColor();
+             if (selectedModel) {
+-                this.showStatus(`${actionLabel}. Selected ${selectedModel.id}. Credentials saved to ${getAuthPath()}`);
++                this.showStatus(`${actionLabel}. Selected ${selectedModel.id}. ${savedTo}`);
+                 void this.maybeWarnAboutAnthropicSubscriptionAuth(selectedModel);
+             }
+             else {
+-                this.showStatus(`${actionLabel}. Credentials saved to ${getAuthPath()}`);
++                this.showStatus(`${actionLabel}. ${savedTo}`);
+                 if (selectionError) {
+                     this.showError(selectionError);
+                 }
+@@ -5115,7 +5262,7 @@ export class InteractiveMode {
+             }
+         };
+         if (deferSelection) {
+-            this.showStatus(`${actionLabel}. Credentials saved to ${getAuthPath()}. Refreshing model catalog…`);
++            this.showStatus(`${actionLabel}. ${savedTo.replace(/\.$/, "")}. Refreshing model catalog…`);
+         }
+         else {
+             await finishAuthentication();
 diff --git a/node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/dark.json b/node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/dark.json
 index 0a82c28..f9c106b 100644
 --- a/node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/dark.json

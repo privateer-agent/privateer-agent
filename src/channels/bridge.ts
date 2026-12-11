@@ -50,7 +50,11 @@ export interface TurnMeta {
 }
 
 // A security-audit event. The bridge emits these at authorization-relevant moments;
-// run.ts appends them to an on-disk log. `detail` is redacted before it's emitted.
+// run.ts appends them to an on-disk log. The log records WHO did WHAT and WHEN, never
+// what was said: a prompt is logged by its length only (`chars`), and an approval by
+// its tool title, not the command or file it carries. The file is plaintext on disk and
+// outlives the conversation, so content in it was a second, unencrypted transcript.
+// `detail` is redacted before it's emitted and never holds message text.
 export interface AuditEvent {
   at: string;
   event: "prompt" | "approval_request" | "approval_decision" | "interrupt" | "denied";
@@ -58,6 +62,8 @@ export interface AuditEvent {
   userId?: string;
   role?: "admin" | "member";
   detail?: string;
+  /** For a prompt: its length in characters. The text itself is never logged. */
+  chars?: number;
   /** The platform id of the triggering message, when the platform has one — makes an
    *  audit line traceable back to the exact message in the channel. Note we
    *  deliberately do NOT log `mentions`: other participants' ids are third-party PII
@@ -244,7 +250,9 @@ export class MessagingBridge {
     this.approvals.get(chatId)?.("deny");
 
     const prompt = approvalPrompt(req);
-    const detail = `${req.title}: ${req.detail}`;
+    // The title only ("Run command", "Edit file"): the command or path in
+    // req.detail is content, and stays out of the on-disk log.
+    const detail = req.title;
     this.cfg.onAudit?.({
       at: new Date().toISOString(),
       event: "approval_request",
@@ -294,7 +302,7 @@ export class MessagingBridge {
     return { replyTo: last.messageId, threadRoot: last.threadRootId ?? last.messageId };
   }
 
-  private audit(m: InboundMessage, event: AuditEvent["event"], detail?: string): void {
+  private audit(m: InboundMessage, event: AuditEvent["event"], detail?: string, chars?: number): void {
     if (!this.cfg.onAudit) return;
     const red = detail && this.cfg.redact ? this.cfg.redact(detail) : detail;
     this.cfg.onAudit({
@@ -303,7 +311,8 @@ export class MessagingBridge {
       chatId: m.chatId,
       userId: m.userId,
       role: this.cfg.isAdmin(m) ? "admin" : "member",
-      detail: red,
+      ...(red !== undefined ? { detail: red } : {}),
+      ...(chars !== undefined ? { chars } : {}),
       messageId: m.messageId,
     });
   }
@@ -381,7 +390,7 @@ export class MessagingBridge {
   private async handle(m: InboundMessage): Promise<void> {
     const { chatId } = m;
     const isAdmin = this.cfg.isAdmin(m);
-    this.audit(m, "prompt", m.text.trim().slice(0, 200));
+    this.audit(m, "prompt", undefined, m.text.trim().length);
     const ac = new AbortController();
     this.aborts.set(chatId, ac);
     this.cfg.adapter.sendTyping?.(chatId);

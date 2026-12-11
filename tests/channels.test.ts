@@ -363,6 +363,13 @@ test("audit sink records prompt, approval_request, and approval_decision", async
   assert.ok(kinds.includes("prompt"));
   assert.ok(kinds.includes("approval_request"));
   assert.ok(kinds.includes("approval_decision"));
+  // Never content: the prompt is logged by length, the approval by its title.
+  const flat = JSON.stringify(events);
+  assert.ok(!flat.includes("list files"), "prompt text must not reach the audit log");
+  assert.ok(!flat.includes("ls -la"), "approved command must not reach the audit log");
+  const p = events.find((e) => e.event === "prompt") as any;
+  assert.equal(p.chars, "list files".length);
+  assert.equal(p.detail, undefined);
 });
 
 test("chunkText splits long text under the cap, preferring newlines", () => {

@@ -335,7 +335,7 @@ export function makeMcpControl(opts?: {
 
   function writeSource(src: SourceFile): void {
     mkdirSync(dirname(sourcePath()), { recursive: true });
-    writeFileAtomic(sourcePath(), JSON.stringify(src, null, 2) + "\n");
+    writeFileAtomic(sourcePath(), JSON.stringify(src, null, 2) + "\n", { mode: 0o600 });
     project(src);
   }
 
@@ -353,7 +353,7 @@ export function makeMcpControl(opts?: {
       mcpServers[name] = e.enabled === false ? { ...toPiServerEntry(e), enabled: false } : toPiServerEntry(e);
     }
     mkdirSync(dirname(projectionPath()), { recursive: true });
-    writeFileAtomic(projectionPath(), JSON.stringify({ mcpServers }, null, 2) + "\n");
+    writeFileAtomic(projectionPath(), JSON.stringify({ mcpServers }, null, 2) + "\n", { mode: 0o600 });
   }
 
   function toRemote(name: string, e: SourceEntry): RemoteMcpServer {
