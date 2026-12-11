@@ -20,12 +20,17 @@
 // agent, Privateer's approvals cover exactly what the agent puts up for approval, and
 // the driver's `gateNote` says that in words the host shows the person driving.
 //
+// The app's model and effort picks go through the agent's own switches: a session's
+// `configOptions` of category "model" / "thought_level" (session/set_config_option,
+// updated by config_option_update), else the older `models` block (session/set_model).
+// Never a "mode" option: which mode a session runs in is chooseSafeMode's call alone.
+//
 // One prompt at a time: ACP has no steering, so a message sent mid-turn is held and
 // sent when the turn ends, and the app sees one turn for the lot.
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { emptyUsage, type EngineEvent, type UsageTotals } from "../engine/events.ts";
-import type { DriverHooks, ExternalDriver, ExternalKind, ExternalUi } from "./types.ts";
+import type { AgentCommand, AgentControls, AgentModelChoice, DriverHooks, ExternalDriver, ExternalKind, ExternalUi, SwitchableDriver } from "./types.ts";
 import { stopProcessTree, treeSpawnOptions } from "./processTree.ts";
 
 const MAX_TOOL_TEXT = 64 * 1024;
@@ -179,7 +184,64 @@ function rpcErrorText(err: any): string {
   return (detail && detail !== msg ? `${msg}: ${detail}` : msg).slice(0, 500);
 }
 
-export class AcpDriver implements ExternalDriver {
+const MAX_ACP_CHOICES = 200;
+
+/** A select config option's choices, flat or grouped (ACP session config options). */
+function selectValues(opt: any): { value: string; name: string; description?: string }[] {
+  const out: { value: string; name: string; description?: string }[] = [];
+  const add = (o: any) => {
+    if (!o || typeof o.value !== "string" || !o.value) return;
+    out.push({ value: o.value, name: typeof o.name === "string" && o.name ? o.name : o.value, ...(typeof o.description === "string" && o.description ? { description: o.description } : {}) });
+  };
+  for (const o of Array.isArray(opt?.options) ? opt.options : []) {
+    if (Array.isArray(o?.options)) o.options.forEach(add);
+    else add(o);
+  }
+  return out.slice(0, MAX_ACP_CHOICES);
+}
+
+/** What an ACP session lets the app switch: its model and thought level. Exported for the test. */
+export interface AcpSwitches {
+  models: AgentModelChoice[];
+  model?: string;
+  /** Set when the model is a config option (else session/set_model). */
+  modelConfigId?: string;
+  efforts?: string[];
+  effort?: string;
+  effortConfigId?: string;
+}
+
+export function acpSwitches(configOptions: unknown, models: unknown): AcpSwitches {
+  const opts = Array.isArray(configOptions) ? configOptions : [];
+  const modelOpt = opts.find((o: any) => o?.category === "model" && o?.type === "select" && typeof o.id === "string");
+  const thoughtOpt = opts.find((o: any) => o?.category === "thought_level" && o?.type === "select" && typeof o.id === "string");
+  const out: AcpSwitches = { models: [] };
+  if (thoughtOpt) {
+    const levels = selectValues(thoughtOpt).map((v) => v.value);
+    if (levels.length >= 2) {
+      out.efforts = levels;
+      out.effortConfigId = thoughtOpt.id;
+      if (typeof thoughtOpt.currentValue === "string") out.effort = thoughtOpt.currentValue;
+    }
+  }
+  const efforts = out.efforts ? { efforts: out.efforts } : {};
+  if (modelOpt) {
+    out.modelConfigId = modelOpt.id;
+    out.models = selectValues(modelOpt).map((v) => ({ id: v.value, name: v.name, ...(v.description ? { description: v.description } : {}), ...efforts }));
+    if (typeof modelOpt.currentValue === "string") out.model = modelOpt.currentValue;
+  } else {
+    const m = models as { availableModels?: unknown; currentModelId?: unknown } | null | undefined;
+    for (const a of Array.isArray(m?.availableModels) ? m!.availableModels as any[] : []) {
+      if (!a || typeof a.modelId !== "string" || !a.modelId) continue;
+      out.models.push({ id: a.modelId, name: typeof a.name === "string" && a.name ? a.name : a.modelId, ...(typeof a.description === "string" && a.description ? { description: a.description } : {}), ...efforts });
+      if (out.models.length >= MAX_ACP_CHOICES) break;
+    }
+    if (typeof m?.currentModelId === "string") out.model = m.currentModelId;
+  }
+  return out;
+}
+
+export class AcpDriver implements ExternalDriver, SwitchableDriver {
   private child?: ChildProcess;
   private buf = "";
   private stderrTail = "";
@@ -200,7 +262,11 @@ export class AcpDriver implements ExternalDriver {
   private exited = false;
   private sessionId?: string;
   private _model?: string;
-  private _commands: { name: string; description?: string }[] = [];
+  private _commands: AgentCommand[] = [];
+  private switches: AcpSwitches = { models: [] };
+  // The raw blocks they came from, so an update to one keeps the other.
+  private rawConfig: unknown;
+  private rawModels: unknown;
   private _running = false;
   private readonly held: string[] = [];
   private aborting = false;
@@ -215,7 +281,46 @@ export class AcpDriver implements ExternalDriver {
   get kind(): ExternalKind { return this.opts.kind; }
   get model(): string | undefined { return this._model; }
   get running(): boolean { return this._running; }
-  get commands(): { name: string; description?: string }[] { return this._commands; }
+  get commands(): AgentCommand[] { return this._commands; }
+
+  controls(): AgentControls | null {
+    const s = this.switches;
+    if (!s.models.length && !s.efforts) return null;
+    return { models: s.models, ...(s.model ? { model: s.model } : {}), ...(s.effort ? { effort: s.effort } : {}) };
+  }
+
+  async setModel(id: string): Promise<string | undefined> {
+    const s = this.switches;
+    if (!this.sessionId || !s.models.some((m) => m.id === id)) return `${this.opts.name} has no model called "${id}".`;
+    if (s.modelConfigId) return this.setConfig(s.modelConfigId, id);
+    const res = await this.call("session/set_model", { sessionId: this.sessionId, modelId: id }, START_TIMEOUT_MS);
+    if (res.error) return `${this.opts.name} refused: ${rpcErrorText(res.error)}`;
+    this.rawModels = { ...(this.rawModels as object ?? {}), currentModelId: id };
+    this.switches = acpSwitches(this.rawConfig, this.rawModels);
+    this._model = id;
+    return undefined;
+  }
+
+  async setEffort(level: string): Promise<string | undefined> {
+    const s = this.switches;
+    if (!this.sessionId || !s.effortConfigId || !s.efforts?.includes(level)) return `${this.opts.name} doesn't take the effort "${level}".`;
+    return this.setConfig(s.effortConfigId, level);
+  }
+
+  private async setConfig(configId: string, value: string): Promise<string | undefined> {
+    const res = await this.call("session/set_config_option", { sessionId: this.sessionId, configId, value }, START_TIMEOUT_MS);
+    if (res.error) return `${this.opts.name} refused: ${rpcErrorText(res.error)}`;
+    // The answer carries every option as it now stands (a model change can change the levels).
+    if (Array.isArray(res.result?.configOptions)) this.rawConfig = res.result.configOptions;
+    else if (Array.isArray(this.rawConfig)) this.rawConfig = (this.rawConfig as any[]).map((o) => (o?.id === configId ? { ...o, currentValue: value } : o));
+    this.applySwitches();
+    return undefined;
+  }
+
+  private applySwitches(): void {
+    this.switches = acpSwitches(this.rawConfig, this.rawModels);
+    if (this.switches.model) this._model = this.switches.model;
+  }
   get gateNote(): string | undefined {
     return [this.opts.gateNote, this.modeNote].filter(Boolean).join(" ") || undefined;
   }
@@ -270,6 +375,9 @@ export class AcpDriver implements ExternalDriver {
     this.sessionId = sess.result.sessionId;
     const current = sess.result?.models?.currentModelId;
     if (typeof current === "string" && current) this._model = current;
+    this.rawConfig = sess.result?.configOptions;
+    this.rawModels = sess.result?.models;
+    this.applySwitches();
 
     const mode = chooseSafeMode(sess.result?.modes);
     if (mode.switchTo) {
@@ -459,8 +567,20 @@ export class AcpDriver implements ExternalDriver {
       case "available_commands_update":
         if (Array.isArray(u.availableCommands)) {
           this._commands = u.availableCommands
-            .filter((c: any) => c && typeof c.name === "string")
-            .map((c: any) => ({ name: c.name, description: typeof c.description === "string" ? c.description : undefined }));
+            .filter((c: any) => c && typeof c.name === "string" && c.name)
+            .map((c: any) => ({
+              name: c.name,
+              ...(typeof c.description === "string" && c.description ? { description: c.description } : {}),
+              ...(typeof c.input?.hint === "string" && c.input.hint ? { hint: c.input.hint } : {}),
+            }));
+          this.hooks.onControlsChanged?.();
+        }
+        return;
+      case "config_option_update":
+        if (Array.isArray(u.configOptions)) {
+          this.rawConfig = u.configOptions;
+          this.applySwitches();
+          this.hooks.onControlsChanged?.();
         }
         return;
       default:

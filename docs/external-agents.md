@@ -85,6 +85,24 @@ through it (prompts, text, tool calls) and sends it as a full transcript snapsho
 (`src/external/transcript.ts`, in memory, last 200 entries), so opening the agent again shows
 the conversation rather than an empty session.
 
+### Picking it up on another device
+
+An agent started on one device (phone, web, desktop) can be driven from any other device
+signed in to the same account. Its row is in that device's side nav (the desktop lists the
+agents on its own computer). The relay lets one device drive at a time. Opening the agent on
+a second device, or sending to it there, takes it over (treeview `services/harborBrain.ts`
+`takeOverOnce`). The device it was taken from is told in its chat ("Pi · on another device")
+and stops showing the agent's approvals. Sending from there takes it back. A chat this device
+already drives the agent from catches up first: turns the agent had on the other device are
+added to the chat before the new message (`utils/agentTranscript.ts` `turnsMissedByChat`).
+Approvals go to whichever device holds it. A turn running when another device takes over
+keeps running on the agent, and the device it was taken from ends its turn with a note
+saying so (not an error). Not yet handled: the device that took over doesn't follow a turn
+already in flight. Its chat shows that prompt as unanswered (with a Retry that would send it
+again) until the turn ends and the chat is opened again, which then adds the answer.
+Checked end to end for every built-in, preset and a custom agent by treeview
+`client/e2e/cross-surface/web-cross-device.mjs`.
+
 ## Starting one from the app
 
 A machine running the Local Harbor can start one without a terminal: in the chat's harbor
@@ -144,6 +162,24 @@ An outside agent is marked as one everywhere it appears, before the first prompt
 
 The app knows from the terminal id (`ext-<kind>-<uuid>`) alone, so the mark is there before
 the session's first context frame arrives. The frame then carries `external: {kind, name}`.
+
+## Switching the agent's model and effort
+
+In a chat driving an outside agent, the model chip lists **the agent's own models**, not
+Privateer's, plus the effort levels of the model in use and the agent's commands. The host
+sends them as an `agent_controls` frame (and a `commands` frame) on attach and whenever
+they change. A pick comes back as `/model <id>` or `/effort <level>`, which the host
+answers through the agent's own switch instead of passing it on as text:
+
+| Agent | Models | Effort |
+|---|---|---|
+| Claude Code | initialize's `models` → `set_model` control request | `apply_flag_settings {effortLevel}`; `get_settings` reports what applied |
+| Pi | `get_available_models` → `set_model {provider, modelId}` | `set_thinking_level` (levels from the model's `reasoning` / `thinkingLevelMap`) |
+| ACP agents | a `model` config option → `session/set_config_option`, else `models` → `session/set_model` | a `thought_level` config option |
+
+An ACP agent's `mode` option is never offered: which mode a session runs in is
+`chooseSafeMode`'s decision alone. `/model` or `/effort` typed with no argument opens the
+choices as a sheet. An agent that offers no choice keeps its own `/model`, if it has one.
 
 ## What Privateer does and doesn't cover
 

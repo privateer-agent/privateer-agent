@@ -26,10 +26,15 @@
 //     messages it sent and ends the app's turn after the last one.
 //   • Interrupt is the `interrupt` control request; the turn then ends with an
 //     `error_during_execution` result.
+//   • The model and effort switch mid-session through control requests too (checked
+//     against claude 2.1.341): `set_model {model}` takes one of initialize's
+//     `models[].value` and answers with the resolved id; `apply_flag_settings
+//     {settings:{effortLevel}}` sets the effort; `get_settings` reports both under
+//     `applied`. Each model in initialize lists its `supportedEffortLevels`.
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { emptyUsage, addUsage, type EngineEvent, type UsageTotals } from "../engine/events.ts";
-import type { DriverHooks, ExternalDriver, ExternalUi } from "./types.ts";
+import type { AgentCommand, AgentControls, AgentModelChoice, DriverHooks, ExternalDriver, ExternalUi, SwitchableDriver } from "./types.ts";
 import { stopProcessTree, treeSpawnOptions } from "./processTree.ts";
 
 const MAX_TOOL_TEXT = 64 * 1024;
@@ -134,7 +139,43 @@ function resultError(rec: any): string | undefined {
 
 type Outcome = { kind: "finish"; reason: string } | { kind: "aborted" } | { kind: "error"; error: string };
 
-export class ClaudeCodeDriver implements ExternalDriver {
+const CONTROL_TIMEOUT_MS = 15_000;
+
+/** initialize's `models` as the app's choices, plus each one's resolved id. Exported for the test. */
+export function claudeModelChoices(raw: unknown): { choices: AgentModelChoice[]; resolved: Map<string, string> } {
+  const choices: AgentModelChoice[] = [];
+  const resolved = new Map<string, string>();
+  for (const m of Array.isArray(raw) ? raw : []) {
+    if (!m || typeof m.value !== "string" || !m.value) continue;
+    const efforts = m.supportsEffort === true && Array.isArray(m.supportedEffortLevels)
+      ? m.supportedEffortLevels.filter((e: unknown): e is string => typeof e === "string" && !!e)
+      : [];
+    choices.push({
+      id: m.value,
+      name: typeof m.displayName === "string" && m.displayName ? m.displayName : m.value,
+      ...(typeof m.description === "string" && m.description ? { description: m.description } : {}),
+      ...(efforts.length >= 2 ? { efforts } : {}),
+    });
+    if (typeof m.resolvedModel === "string" && m.resolvedModel) resolved.set(m.value, m.resolvedModel);
+  }
+  return { choices, resolved };
+}
+
+/** initialize's `commands` for the app. Exported for the test. */
+export function claudeCommands(raw: unknown): AgentCommand[] {
+  const out: AgentCommand[] = [];
+  for (const c of Array.isArray(raw) ? raw : []) {
+    if (!c || typeof c.name !== "string" || !c.name) continue;
+    out.push({
+      name: c.name,
+      ...(typeof c.description === "string" && c.description ? { description: c.description } : {}),
+      ...(typeof c.argumentHint === "string" && c.argumentHint.trim() ? { hint: c.argumentHint.trim() } : {}),
+    });
+  }
+  return out;
+}
+
+export class ClaudeCodeDriver implements ExternalDriver, SwitchableDriver {
   readonly kind = "claude-code" as const;
   private child?: ChildProcess;
   private buf = "";
@@ -146,7 +187,12 @@ export class ClaudeCodeDriver implements ExternalDriver {
   private stopping = false;
   private exited = false;
   private _model?: string;
-  private _commands: { name: string; description?: string }[] = [];
+  private _commands: AgentCommand[] = [];
+  private _choices: AgentModelChoice[] = [];
+  private _resolved = new Map<string, string>();
+  // The choice in use (a `models[].value`) and the effort, as Claude Code last said.
+  private _choice?: string;
+  private _effort?: string;
   private _running = false;
   // Messages sent whose turn hasn't produced a result yet.
   private pending = 0;
@@ -164,7 +210,65 @@ export class ClaudeCodeDriver implements ExternalDriver {
   get model(): string | undefined { return this._model; }
   get running(): boolean { return this._running; }
   /** Claude Code's slash commands, for the app's command list. */
-  get commands(): { name: string; description?: string }[] { return this._commands; }
+  get commands(): AgentCommand[] { return this._commands; }
+
+  controls(): AgentControls | null {
+    if (!this._choices.length) return null;
+    return { models: this._choices, ...(this._choice ? { model: this._choice } : {}), ...(this._effort ? { effort: this._effort } : {}) };
+  }
+
+  async setModel(id: string): Promise<string | undefined> {
+    if (!this._choices.some((c) => c.id === id)) return `Claude Code has no model called "${id}".`;
+    const res = await this.control({ subtype: "set_model", model: id });
+    if (!res) return "Claude Code didn't answer.";
+    if (res.subtype !== "success") return `Claude Code refused: ${String(res.error ?? "unknown error")}`;
+    this._choice = id;
+    const now = typeof res.response?.model === "string" ? res.response.model : this._resolved.get(id);
+    if (now) this._model = now;
+    // A model that doesn't take the effort in use: Claude Code picks its own, so ask.
+    await this.readSettings();
+    return undefined;
+  }
+
+  async setEffort(level: string): Promise<string | undefined> {
+    const choice = this._choices.find((c) => c.id === this._choice) ?? this._choices[0];
+    if (!choice?.efforts?.includes(level)) return `${choice?.name ?? "This model"} doesn't take the effort "${level}".`;
+    const res = await this.control({ subtype: "apply_flag_settings", settings: { effortLevel: level } });
+    if (!res) return "Claude Code didn't answer.";
+    if (res.subtype !== "success") return `Claude Code refused: ${String(res.error ?? "unknown error")}`;
+    this._effort = level;
+    await this.readSettings();
+    return undefined;
+  }
+
+  /** The model and effort Claude Code says it applied. Older CLIs without get_settings keep what we have. */
+  private async readSettings(): Promise<void> {
+    const res = await this.control({ subtype: "get_settings" });
+    const applied = res?.subtype === "success" ? res.response?.applied : undefined;
+    if (!applied || typeof applied !== "object") return;
+    // null = the model in use takes no effort.
+    if ("effort" in applied) this._effort = typeof applied.effort === "string" && applied.effort ? applied.effort : undefined;
+    if (typeof applied.model === "string" && applied.model) {
+      this._model = applied.model;
+      // Keep the choice we set when it still resolves there; otherwise find the one that does
+      // (a --model in the user's args or settings), "default" first.
+      if (!this._choice || this._resolved.get(this._choice) !== applied.model) {
+        const match = this._choices.find((c) => this._resolved.get(c.id) === applied.model && c.id === "default")
+          ?? this._choices.find((c) => this._resolved.get(c.id) === applied.model);
+        this._choice = match?.id ?? this._choice;
+      }
+    }
+  }
+
+  private async control(request: Record<string, unknown>): Promise<any | null> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const res = await Promise.race([
+      this.request(request),
+      new Promise<null>((r) => (timer = setTimeout(() => r(null), CONTROL_TIMEOUT_MS))),
+    ]);
+    clearTimeout(timer);
+    return res;
+  }
 
   async start(): Promise<void> {
     const env = claudeChildEnv(this.opts.baseEnv ?? process.env);
@@ -213,11 +317,13 @@ export class ClaudeCodeDriver implements ExternalDriver {
     const models = Array.isArray(init.models) ? init.models : [];
     const def = models.find((m: any) => m?.value === "default") ?? models[0];
     if (typeof def?.resolvedModel === "string") this._model = def.resolvedModel;
-    if (Array.isArray(init.commands)) {
-      this._commands = init.commands
-        .filter((c: any) => c && typeof c.name === "string")
-        .map((c: any) => ({ name: c.name, description: typeof c.description === "string" ? c.description : undefined }));
-    }
+    const { choices, resolved } = claudeModelChoices(models);
+    this._choices = choices;
+    this._resolved = resolved;
+    if (choices.some((c) => c.id === "default")) this._choice = "default";
+    if (Array.isArray(init.commands)) this._commands = claudeCommands(init.commands);
+    // What the user's settings or --model actually put it on, and its effort.
+    if (choices.length) await this.readSettings();
   }
 
   async prompt(text: string): Promise<void> {

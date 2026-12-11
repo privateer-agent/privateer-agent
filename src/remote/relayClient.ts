@@ -1517,10 +1517,33 @@ export class RelayClient {
   // Advertise the terminal's available slash commands (this CLI's built-ins PLUS
   // whatever Pi extensions have registered) so the app's composer can autocomplete
   // them. Pushed on controller attach. NON-PII: command names + descriptions only.
-  sendCommands(commands: { name: string; description?: string }[]): void {
+  sendCommands(commands: { name: string; description?: string; hint?: string }[]): void {
     this.rawSend({
       type: "commands",
-      commands: commands.slice(0, 200).map((c) => ({ name: c.name, description: c.description ? safe(c.description, 200) : undefined })),
+      commands: commands.slice(0, 200).map((c) => ({
+        name: c.name,
+        description: c.description ? safe(c.description, 200) : undefined,
+        ...(c.hint ? { hint: redactSecrets(c.hint).slice(0, 80) } : {}),
+      })),
+    });
+  }
+
+  // What the app may switch on an outside agent (external/types.ts AgentControls): its
+  // models in the agent's own terms and their effort levels, plus the ones in use. The
+  // app's picker lists these instead of Privateer's catalog, and a pick comes back as
+  // `/model <id>` or `/effort <level>`. Labels only, cut rather than clipped.
+  sendAgentControls(controls: { models: { id: string; name: string; description?: string; efforts?: string[] }[]; model?: string; effort?: string } | null): void {
+    const short = (s: string, max: number) => redactSecrets(s).slice(0, max);
+    this.rawSend({
+      type: "agent_controls",
+      models: (controls?.models ?? []).slice(0, 200).map((m) => ({
+        id: short(m.id, 160),
+        name: short(m.name, 80),
+        ...(m.description ? { description: short(m.description, 200) } : {}),
+        ...(m.efforts?.length ? { efforts: m.efforts.slice(0, 12).map((e) => short(e, 24)) } : {}),
+      })),
+      ...(controls?.model ? { model: short(controls.model, 160) } : {}),
+      ...(controls?.effort ? { effort: short(controls.effort, 24) } : {}),
     });
   }
 

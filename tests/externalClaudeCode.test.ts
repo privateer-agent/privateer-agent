@@ -18,10 +18,15 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ClaudeCodeDriver, claudeChildEnv, gateViewOf } from "../src/external/claudeCode.ts";
+import { ClaudeCodeDriver, claudeChildEnv, claudeCommands, gateViewOf } from "../src/external/claudeCode.ts";
 import { makeExternalApprover } from "../src/external/gate.ts";
 import type { ExternalUi } from "../src/external/types.ts";
 import type { EngineEvent } from "../src/engine/events.ts";
+
+// The no-quarter state lives in the environment (permissions/noQuarter.ts), and this
+// suite may run from a --no-quarter or shift+tab terminal: inherit it and every gate
+// test below passes with nothing asked, which is exactly what they exist to catch.
+delete process.env.PRIVATEER_NO_QUARTER;
 
 const FAKE = fileURLToPath(new URL("./fixtures/fake-claude-stream.mjs", import.meta.url));
 const fakeSpawn = ((_bin: string, args: string[], opts: any) => spawn(process.execPath, [FAKE, ...args], opts)) as any;
@@ -277,4 +282,34 @@ test("gate: Claude Code's Bash, edits, outside reads and web calls are put to th
   assert.equal(await g.judge("WebFetch", { url: "https://example.com", prompt: "x" }), false);
   assert.equal(await g.judge("SomeNewTool", { x: 1 }), false);
   assert.equal(g.asked.length, 7);
+});
+
+test("the app can switch Claude Code's model and effort through its own control requests", async () => {
+  const h = await harness();
+  try {
+    const c0 = h.driver.controls();
+    assert.deepEqual(c0?.models.map((m) => m.id), ["default", "quick"]);
+    assert.deepEqual(c0?.models[0].efforts, ["low", "high"]);
+    assert.equal(c0?.models[1].efforts, undefined, "a model without effort levels offers none");
+    assert.equal(c0?.model, "default");
+    assert.equal(c0?.effort, "high", "the effort comes from get_settings at start");
+
+    assert.equal(await h.driver.setEffort("low"), undefined);
+    assert.equal(h.driver.controls()?.effort, "low");
+    assert.match((await h.driver.setEffort("max")) ?? "", /doesn't take/, "an effort the model lacks is refused before asking");
+
+    assert.equal(await h.driver.setModel("quick"), undefined);
+    assert.equal(h.driver.model, "claude-test-quick");
+    assert.equal(h.driver.controls()?.model, "quick");
+    assert.equal(h.driver.controls()?.effort, undefined, "a model without effort clears it");
+    assert.match((await h.driver.setModel("nope")) ?? "", /no model called/);
+  } finally {
+    await h.driver.stop();
+  }
+});
+
+test("Claude Code's command hints ride along", () => {
+  assert.deepEqual(claudeCommands([{ name: "review", description: "Review", argumentHint: " [pr] " }, { name: "" }, null]), [
+    { name: "review", description: "Review", hint: "[pr]" },
+  ]);
 });

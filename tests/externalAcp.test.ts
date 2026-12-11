@@ -335,3 +335,47 @@ test("the gate view never lets the agent's own labels make a request pass silent
   assert.equal(pickOption([{ optionId: "a", kind: "allow_always" }], true), undefined);
   assert.equal(pickOption([{ optionId: "d", kind: "reject_always" }], false), "d");
 });
+
+test("config options: the app switches model and thought level, never the mode", async () => {
+  const h = await harness(ui(), { ...process.env, FAKE_ACP_CONFIG: "1" });
+  try {
+    const c0 = h.driver.controls();
+    assert.deepEqual(c0?.models.map((m) => m.id), ["fast", "smart"], "grouped choices are flattened");
+    assert.deepEqual(c0?.models[1], { id: "smart", name: "Smart", description: "Thinks longer", efforts: ["low", "high"] });
+    assert.equal(c0?.model, "fast");
+    assert.equal(c0?.effort, "low");
+    assert.equal(await h.driver.setModel("smart"), undefined);
+    assert.equal(h.driver.controls()?.model, "smart");
+    assert.equal(h.driver.model, "smart");
+    assert.equal(await h.driver.setEffort("high"), undefined);
+    assert.equal(h.driver.controls()?.effort, "high");
+    assert.match((await h.driver.setModel("yolo")) ?? "", /no model called/, "a mode value is not a model");
+    assert.match((await h.driver.setEffort("max")) ?? "", /doesn't take/);
+  } finally {
+    await h.driver.stop();
+  }
+});
+
+test("the older models block switches through session/set_model", async () => {
+  const h = await harness(ui(), { ...process.env, FAKE_ACP_MODELS: "1" });
+  try {
+    const c0 = h.driver.controls();
+    assert.deepEqual(c0?.models.map((m) => m.id), ["m-small", "m-big"]);
+    assert.equal(c0?.model, "m-small");
+    assert.equal(c0?.models[0].efforts, undefined);
+    assert.equal(await h.driver.setModel("m-big"), undefined);
+    assert.equal(h.driver.controls()?.model, "m-big");
+    assert.match((await h.driver.setEffort("high")) ?? "", /doesn't take/);
+  } finally {
+    await h.driver.stop();
+  }
+});
+
+test("an agent that offers neither has no controls", async () => {
+  const h = await harness();
+  try {
+    assert.equal(h.driver.controls(), null);
+  } finally {
+    await h.driver.stop();
+  }
+});

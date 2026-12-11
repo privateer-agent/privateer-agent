@@ -23,7 +23,14 @@
 // FAKE_ACP_NOSESSION=1 refuses session/new; FAKE_ACP_NOSESSION=auth refuses it for want of a sign-in.
 // FAKE_ACP_MODES="current:id1,id2,…" makes session/new report those modes; FAKE_ACP_SETMODE=fail
 // refuses session/set_mode.
+// FAKE_ACP_CONFIG=1 makes session/new report model + thought_level config options (and a
+// mode option the driver must never offer); FAKE_ACP_MODELS=1 the older `models` block.
 
+const config = [
+  { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: "ask", options: [{ value: "ask", name: "Ask" }, { value: "yolo", name: "Yolo" }] },
+  { id: "model", name: "Model", category: "model", type: "select", currentValue: "fast", options: [{ group: "g", name: "Group", options: [{ value: "fast", name: "Fast" }, { value: "smart", name: "Smart", description: "Thinks longer" }] }] },
+  { id: "think", name: "Thinking", category: "thought_level", type: "select", currentValue: "low", options: [{ value: "low", name: "Low" }, { value: "high", name: "High" }] },
+];
 let buf = "";
 let seq = 1000;
 const pending = new Map();
@@ -151,7 +158,20 @@ function onMessage(msg) {
         const [cur, ids] = process.env.FAKE_ACP_MODES.split(":");
         currentMode = cur;
         out({ id: msg.id, result: { sessionId: sid, modes: { currentModeId: cur, availableModes: ids.split(",").map((id) => ({ id, name: id })) } } });
-      } else out({ id: msg.id, result: { sessionId: sid } });
+      } else if (process.env.FAKE_ACP_CONFIG === "1") out({ id: msg.id, result: { sessionId: sid, configOptions: config } });
+      else if (process.env.FAKE_ACP_MODELS === "1") out({ id: msg.id, result: { sessionId: sid, models: { currentModelId: "m-small", availableModels: [{ modelId: "m-small", name: "Small" }, { modelId: "m-big", name: "Big", description: "Slower" }] } } });
+      else out({ id: msg.id, result: { sessionId: sid } });
+      return;
+    case "session/set_config_option": {
+      const o = config.find((c) => c.id === msg.params?.configId);
+      if (!o) { out({ id: msg.id, error: { code: -32602, message: "no such option" } }); return; }
+      o.currentValue = msg.params.value;
+      out({ id: msg.id, result: { configOptions: config } });
+      return;
+    }
+    case "session/set_model":
+      if (process.env.FAKE_ACP_MODELS !== "1") { out({ id: msg.id, error: { code: -32601, message: "Method not found" } }); return; }
+      out({ id: msg.id, result: {} });
       return;
     case "session/set_mode":
       if (process.env.FAKE_ACP_SETMODE === "fail") { out({ id: msg.id, error: { code: -32603, message: "nope" } }); return; }

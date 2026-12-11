@@ -24,6 +24,7 @@ let busy = false;
 let gateId = null;
 let interruptWaiter = null;
 const session = "sess-1";
+const applied = { model: "claude-test-1", effort: "high" };
 
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\n");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -153,11 +154,27 @@ function onRecord(rec) {
           request_id: rec.request_id,
           response: {
             commands: [{ name: "compact", description: "Compact the conversation" }],
-            models: [{ value: "default", resolvedModel: "claude-test-1" }],
+            models: [
+              { value: "default", resolvedModel: "claude-test-1", displayName: "Default", supportsEffort: true, supportedEffortLevels: ["low", "high"] },
+              { value: "quick", resolvedModel: "claude-test-quick", displayName: "Quick", description: "Fast and cheap" },
+            ],
             hook_on_failure_supported: process.env.FAKE_CLAUDE_OLD !== "1",
           },
         },
       });
+    } else if (q.subtype === "set_model") {
+      // Mid-session switches (claude 2.1.341): set_model answers with the resolved id,
+      // get_settings reports what is applied. Quick takes no effort, so it drops it.
+      const resolved = { default: "claude-test-1", quick: "claude-test-quick" }[q.model];
+      if (!resolved) { out({ type: "control_response", response: { subtype: "error", request_id: rec.request_id, error: `unknown model ${q.model}` } }); return; }
+      applied.model = resolved;
+      if (q.model === "quick") applied.effort = null;
+      out({ type: "control_response", response: { subtype: "success", request_id: rec.request_id, response: { model: resolved } } });
+    } else if (q.subtype === "apply_flag_settings") {
+      if (typeof q.settings?.effortLevel === "string") applied.effort = q.settings.effortLevel;
+      out({ type: "control_response", response: { subtype: "success", request_id: rec.request_id } });
+    } else if (q.subtype === "get_settings") {
+      out({ type: "control_response", response: { subtype: "success", request_id: rec.request_id, response: { applied: { ...applied } } } });
     } else if (q.subtype === "interrupt") {
       out({ type: "control_response", response: { subtype: "success", request_id: rec.request_id, response: { still_queued: [] } } });
       queue.length = 0;

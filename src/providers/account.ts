@@ -528,6 +528,31 @@ export function accountMaxOutputTokens(id: string): number | undefined {
   return accountMaxOutputMap.get(id) ?? cachedCapabilityMaps().maxOutputs.get(id);
 }
 
+// List prices per token, keyed by modelId, plus the factor terminal turns are billed
+// at over them (the server's AGENT_CLI_MARKUP_FACTOR; null = billed at app rates, which
+// the catalog doesn't state). Live fetch only, never cached: they feed nothing but the
+// opt-in usage footer's cost ESTIMATE (extensions/privateer-usage.ts), which may
+// simply say nothing until the fetch lands. Billing is the server's, always.
+export interface AccountModelRates {
+  input: number;
+  output: number;
+  cacheRead?: number;
+}
+const accountRateMap = new Map<string, AccountModelRates>();
+let accountCliMarkupFactor: number | null = null;
+
+export function accountModelRates(id: string): AccountModelRates | undefined {
+  return accountRateMap.get(id);
+}
+
+export function accountCliMarkup(): number | null {
+  return accountCliMarkupFactor;
+}
+
+function validRate(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
 // The server-asserted baseline tier for an account model, or undefined if we haven't
 // seen it in a catalog fetch. Used by the /models picker (privateer-models.ts).
 export function accountBaselineTier(modelId: string): PrivacyTier | undefined {
@@ -557,8 +582,28 @@ export async function fetchAccountCatalog(): Promise<AccountModelInfo[]> {
       infos = fallback();
     } else {
       const data = (await res.json()) as {
-        models?: { modelId?: string; privacy?: { tier?: string }; contextLength?: unknown; maxCompletionTokens?: unknown }[];
+        models?: {
+          modelId?: string;
+          privacy?: { tier?: string };
+          contextLength?: unknown;
+          maxCompletionTokens?: unknown;
+          ratePerInputToken?: unknown;
+          ratePerOutputToken?: unknown;
+          cachedRatePerInputToken?: unknown;
+        }[];
+        billing?: { agentCliMarkup?: unknown };
       };
+      const markup = data.billing?.agentCliMarkup;
+      accountCliMarkupFactor = typeof markup === "number" && Number.isFinite(markup) && markup >= 1 ? markup : null;
+      accountRateMap.clear();
+      for (const m of data.models ?? []) {
+        const input = validRate(m.ratePerInputToken);
+        const output = validRate(m.ratePerOutputToken);
+        // 0/0 is an admin row with no rates on it, not a free model: no estimate.
+        if (!m.modelId || input === undefined || output === undefined || input + output === 0) continue;
+        const cacheRead = validRate(m.cachedRatePerInputToken);
+        accountRateMap.set(m.modelId, { input, output, ...(cacheRead !== undefined ? { cacheRead } : {}) });
+      }
       const parsed = (data.models ?? [])
         .map((m): AccountModelInfo | null =>
           m.modelId

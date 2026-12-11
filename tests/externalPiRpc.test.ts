@@ -15,10 +15,15 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PiRpcDriver, childEnv, modelLabel } from "../src/external/piRpc.ts";
+import { PiRpcDriver, childEnv, modelLabel, piThinkingLevels } from "../src/external/piRpc.ts";
 import { makeExternalApprover } from "../src/external/gate.ts";
 import type { ExternalUi } from "../src/external/types.ts";
 import type { EngineEvent } from "../src/engine/events.ts";
+
+// The no-quarter state lives in the environment (permissions/noQuarter.ts), and this
+// suite may run from a --no-quarter or shift+tab terminal: inherit it and every gate
+// test below passes with nothing asked, which is exactly what they exist to catch.
+delete process.env.PRIVATEER_NO_QUARTER;
 
 const FAKE = fileURLToPath(new URL("./fixtures/fake-pi-rpc.mjs", import.meta.url));
 const fakeSpawn = ((_bin: string, args: string[], opts: any) => spawn(process.execPath, [FAKE, ...args], opts)) as any;
@@ -252,4 +257,34 @@ test("resolvePiCommand: --bin wins, then pi on PATH, then the bundled copy under
   assert.equal(bundled.bundled, true);
   assert.equal(bundled.command, process.execPath);
   assert.match(bundled.prefix[0], /pi-coding-agent[\\/]dist[\\/]bundle[\\/]cli\.js$/);
+});
+
+test("the app can switch Pi's model and thinking level, and sees its commands", async () => {
+  const h = await harness();
+  try {
+    const c0 = h.driver.controls();
+    assert.deepEqual(c0?.models.map((m) => m.id), ["anthropic/claude-x", "local/plain-1"]);
+    assert.deepEqual(c0?.models[0].efforts, ["off", "minimal", "low", "medium", "high", "xhigh"], "max is offered only when the model's map names it");
+    assert.equal(c0?.models[1].efforts, undefined, "a model that can't think offers no levels");
+    assert.equal(c0?.model, "anthropic/claude-x");
+    assert.equal(c0?.effort, "medium");
+    assert.deepEqual(h.driver.commands.map((c) => c.name), ["fix-tests", "skill:deploy"]);
+
+    assert.equal(await h.driver.setEffort("high"), undefined);
+    assert.equal(h.driver.controls()?.effort, "high");
+    assert.match((await h.driver.setEffort("max")) ?? "", /doesn't take/);
+
+    assert.equal(await h.driver.setModel("local/plain-1"), undefined);
+    assert.equal(h.driver.model, "local:plain-1");
+    assert.equal(h.driver.controls()?.model, "local/plain-1");
+    assert.equal(h.driver.controls()?.effort, undefined);
+    assert.match((await h.driver.setModel("nope")) ?? "", /no model called/);
+  } finally {
+    await h.driver.stop();
+  }
+});
+
+test("Pi's thinking levels follow its own rule", () => {
+  assert.deepEqual(piThinkingLevels({ reasoning: false }), []);
+  assert.deepEqual(piThinkingLevels({ reasoning: true, thinkingLevelMap: { minimal: null, max: "max" } }), ["off", "low", "medium", "high", "max"]);
 });

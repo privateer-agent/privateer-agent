@@ -44,10 +44,55 @@ export interface ExternalUi {
   notify(text: string): void;
 }
 
+/** One slash command an outside agent offers, for the app's command list. */
+export interface AgentCommand {
+  name: string;
+  description?: string;
+  /** What goes after the name (Claude Code's argumentHint, ACP's input hint). */
+  hint?: string;
+}
+
+/** One model an outside agent can switch to, in the agent's OWN terms. */
+export interface AgentModelChoice {
+  /** What the agent's own switch takes (Claude Code "opus", Pi "anthropic/claude-…"). */
+  id: string;
+  name: string;
+  description?: string;
+  /** The effort levels this model takes, lowest first; absent = no effort choice. */
+  efforts?: string[];
+}
+
+/**
+ * What the app may change on an outside agent while it runs: its model and its
+ * effort, through the agent's OWN switches (Claude Code's control requests, Pi's RPC,
+ * ACP's session/set_model or config options). The host relays it as `agent_controls`
+ * and turns the app's `/model <id>` and `/effort <level>` into these calls.
+ */
+export interface AgentControls {
+  models: AgentModelChoice[];
+  /** The id of the model in use, when it is one of `models`. */
+  model?: string;
+  effort?: string;
+}
+
+/** A driver that can switch model or effort mid-session. */
+export interface SwitchableDriver {
+  controls(): AgentControls | null;
+  /** Resolve with an error message for the person, or undefined once switched. */
+  setModel(id: string): Promise<string | undefined>;
+  setEffort(level: string): Promise<string | undefined>;
+}
+
+export function isSwitchable(d: unknown): d is SwitchableDriver {
+  return !!d && typeof (d as SwitchableDriver).controls === "function" && typeof (d as SwitchableDriver).setModel === "function";
+}
+
 export interface ExternalDriver {
   readonly kind: ExternalKind;
   /** "provider:id" once known, for the app's banner. */
   readonly model: string | undefined;
+  /** The agent's slash commands, for the app's command list. */
+  readonly commands?: AgentCommand[];
   /** True from an accepted prompt until the agent settles. */
   readonly running: boolean;
   start(): Promise<void>;
@@ -64,6 +109,8 @@ export interface ExternalDriver {
 
 export interface DriverHooks {
   onEvent(ev: EngineEvent): void;
+  /** The agent's commands, models or effort changed outside a switch we asked for. */
+  onControlsChanged?(): void;
   /** The child went away. `expected` is false for a crash. */
   onExit(info: { code: number | null; signal: NodeJS.Signals | null; expected: boolean; stderrTail: string }): void;
 }

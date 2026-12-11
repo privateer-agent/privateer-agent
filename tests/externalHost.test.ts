@@ -16,7 +16,7 @@ process.env.PRIVATEER_HOME = HOME;
 test.after(() => rmSync(HOME, { recursive: true, force: true }));
 
 const { parseMarkedEnv, fallbackEnv, shellAskEnv } = await import("../src/external/userShellEnv.ts");
-const { attachmentNote, safeAttachmentName } = await import("../src/external/host.ts");
+const { advertisedCommands, attachmentNote, effortsInUse, parseSwitchCommand, safeAttachmentName } = await import("../src/external/host.ts");
 const oc = await import("../src/external/openclawAgent.ts");
 const presence = await import("../src/external/presence.ts");
 
@@ -141,4 +141,22 @@ test("an outside agent never inherits Privateer's own Pi agent dir as the user's
   const fb = fallbackEnv(harbor);
   assert.equal(fb.PI_CODING_AGENT_DIR, undefined);
   assert.equal(fb.KEEP, "y");
+});
+
+test("/model and /effort are read as the host's switches", () => {
+  assert.deepEqual(parseSwitchCommand("/model opus"), { what: "model", value: "opus" });
+  assert.deepEqual(parseSwitchCommand("  /Effort  high "), { what: "effort", value: "high" });
+  assert.deepEqual(parseSwitchCommand("/model"), { what: "model", value: "" });
+  assert.equal(parseSwitchCommand("/models"), null);
+  assert.equal(parseSwitchCommand("/compact"), null);
+  assert.equal(parseSwitchCommand("switch /model opus"), null);
+});
+
+test("the app's command list leads with /model and /effort and drops the agent's own", () => {
+  const controls = { models: [{ id: "opus", name: "Opus", efforts: ["low", "high"] }, { id: "haiku", name: "Haiku" }], model: "opus", effort: "high" };
+  const own = [{ name: "compact" }, { name: "model", description: "the agent's own" }];
+  assert.deepEqual(advertisedCommands(own, controls).map((c) => c.name), ["model", "effort", "compact"]);
+  assert.deepEqual(advertisedCommands(own, { ...controls, model: "haiku" }).map((c) => c.name), ["model", "compact"], "no /effort for a model without levels");
+  assert.deepEqual(advertisedCommands(own, null), own, "an agent without switches keeps its own list");
+  assert.deepEqual(effortsInUse({ models: [{ id: "only", name: "Only", efforts: ["a", "b"] }] }), ["a", "b"], "a lone model is the one in use");
 });

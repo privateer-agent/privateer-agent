@@ -700,6 +700,7 @@ yours load the same way, gated like the rest.
 | `/speak` · `/talk` | read answers aloud / voice input (**alt+t** is push-to-talk) |
 | `/mood` | pick a voice mood, or `/mood save <name>` to keep your current setup |
 | `/fresh` | replace this agent with a new process and stop everything it started (`/resume` still reaches the old session) |
+| `/usage` | this session's context size, cache share, tokens and estimated cost; `/usage on` keeps them in the footer (off by default) |
 | `/extensions` | list loaded Pi extensions |
 | `/web-tools` | point web search and fetch at your own provider |
 | `/init` | scaffold a starter `PRIVATEER.md` |

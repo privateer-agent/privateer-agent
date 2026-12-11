@@ -67,10 +67,32 @@ async function run(text) {
   out({ type: "agent_settled", aborted: false });
 }
 
+// Model objects as Pi's RPC sends them (rpc-commands.md "Model object").
+const MODELS = [
+  { id: "claude-x", name: "Claude X", provider: "anthropic", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" } },
+  { id: "plain-1", name: "Plain", provider: "local", reasoning: false },
+];
+let current = MODELS[0];
+let thinkingLevel = "medium";
+
 function onCommand(cmd) {
   switch (cmd.type) {
     case "get_state":
-      return respond(cmd.id, "get_state", { model: { id: "claude-x", provider: "anthropic" }, isStreaming: running });
+      return respond(cmd.id, "get_state", { model: current, thinkingLevel, isStreaming: running });
+    case "get_available_models":
+      return respond(cmd.id, "get_available_models", { models: MODELS });
+    case "set_model": {
+      const m = MODELS.find((x) => x.provider === cmd.provider && x.id === cmd.modelId);
+      if (!m) return out({ id: cmd.id, type: "response", command: "set_model", success: false, error: `Model not found: ${cmd.provider}/${cmd.modelId}` });
+      current = m;
+      if (!m.reasoning) thinkingLevel = "off";
+      return respond(cmd.id, "set_model", m);
+    }
+    case "set_thinking_level":
+      thinkingLevel = cmd.level;
+      return respond(cmd.id, "set_thinking_level");
+    case "get_commands":
+      return respond(cmd.id, "get_commands", { commands: [{ name: "fix-tests", description: "Fix failing tests", source: "prompt" }, { name: "skill:deploy", source: "skill" }] });
     case "prompt": {
       if (cmd.message === "/handled") return respond(cmd.id, "prompt", { disposition: "handled" });
       if (running && !cmd.streamingBehavior) return out({ id: cmd.id, type: "response", command: "prompt", success: false, error: "Agent is streaming" });

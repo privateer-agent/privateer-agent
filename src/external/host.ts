@@ -36,7 +36,7 @@ import { tmpdir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
 import type { EngineEvent } from "../engine/events.ts";
 import type { RemoteAttachment } from "../remote/remoteBridge.ts";
-import { EXTERNAL_TERM_PREFIX, type ExternalDriver, type ExternalKind, type ExternalUi } from "./types.ts";
+import { EXTERNAL_TERM_PREFIX, isSwitchable, type AgentCommand, type AgentControls, type ExternalDriver, type ExternalKind, type ExternalUi } from "./types.ts";
 import { resolveAgent, type AgentDef } from "./catalog.ts";
 import { clearPresence, takeStopRequest, writePresence } from "./presence.ts";
 import { ExternalTranscript } from "./transcript.ts";
@@ -139,6 +139,34 @@ export function attachmentNote(files: { path: string; name: string; mediaType: s
 }
 
 /**
+ * `/model …` or `/effort …` from the app, when the host answers it rather than the
+ * agent: the agent's own switches (types.ts SwitchableDriver). Exported for the test.
+ */
+export function parseSwitchCommand(text: string): { what: "model" | "effort"; value: string } | null {
+  const m = /^\/(model|effort)(?:\s+(\S.*))?$/i.exec(text.trim());
+  return m ? { what: m[1].toLowerCase() as "model" | "effort", value: (m[2] ?? "").trim() } : null;
+}
+
+/** The effort levels the model in use takes. */
+export function effortsInUse(c: AgentControls | null): string[] {
+  if (!c) return [];
+  return (c.models.find((m) => m.id === c.model) ?? (c.models.length === 1 ? c.models[0] : undefined))?.efforts ?? [];
+}
+
+/**
+ * The command list the app gets: the agent's own, led by /model and /effort when the
+ * host switches those (the agent's own commands of that name are never reached).
+ * Exported for the test.
+ */
+export function advertisedCommands(own: AgentCommand[], controls: AgentControls | null): AgentCommand[] {
+  const lead: AgentCommand[] = [];
+  if (controls?.models.length) lead.push({ name: "model", description: "Switch this agent's model", hint: "[model]" });
+  if (effortsInUse(controls).length) lead.push({ name: "effort", description: "Set how hard the model thinks", hint: "[level]" });
+  const taken = new Set(lead.map((c) => c.name));
+  return [...lead, ...own.filter((c) => !taken.has(c.name.replace(/^\//, "")))];
+}
+
+/**
  * Start one outside agent and put it on the relay. Resolves once it is registered;
  * throws ExternalStartError with a message for the person when it can't be.
  */
@@ -192,6 +220,43 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
   // after each turn: the person can switch Pi to the Ultra plan mid-session.
   let dataUse: ExternalDataUse | undefined;
   const sendContext = () => relay?.sendContext({ model: driver?.model, cwd, version: agentVersion(), external: { kind, name, ...(dataUse ? { dataUse } : {}) } });
+  const controlsOf = (): AgentControls | null => (isSwitchable(driver) ? driver.controls() : null);
+  // The commands and the model/effort switches, as they stand now; re-sent when either changes.
+  let controlsSig = "";
+  const sendControls = (force = false) => {
+    const controls = controlsOf();
+    const commands = advertisedCommands(driver?.commands ?? [], controls);
+    const sig = JSON.stringify([commands, controls]);
+    if (!force && sig === controlsSig) return;
+    controlsSig = sig;
+    relay?.sendCommands(commands);
+    relay?.sendAgentControls(controls);
+  };
+  // `/model <id>` / `/effort <level>`: through the agent's own switch, answered with a
+  // notice. Bare, it asks with the choices (the app's sheet), like Privateer's own /model.
+  const runSwitch = async (what: "model" | "effort", value: string) => {
+    if (!isSwitchable(driver)) return;
+    const sw = driver;
+    const controls = sw.controls();
+    if (!value) {
+      const options = what === "model"
+        ? (controls?.models ?? []).map((m) => ({ value: m.id, label: m.name, ...(m.description ? { hint: m.description } : {}) }))
+        : effortsInUse(controls).map((e) => ({ value: e, label: e }));
+      if (!options.length) { bridge.sendNotice(what === "model" ? `${name} doesn't offer a model choice.` : `${name}'s model doesn't take an effort level.`); return; }
+      const picked = await bridge.selectRemote({ title: what === "model" ? `${name}: choose a model` : `${name}: choose the effort`, options, current: what === "model" ? controls?.model : controls?.effort });
+      if (!picked) return;
+      value = picked;
+    }
+    const err = what === "model" ? await sw.setModel(value) : await sw.setEffort(value);
+    if (err) { bridge.sendNotice(err); log(`${YELLOW}✗ ${err}${RESET}`); return; }
+    const now = sw.controls();
+    const label = what === "model" ? (now?.models.find((m) => m.id === now.model)?.name ?? value) : (now?.effort ?? value);
+    log(`${DIM}⟿ ${what} → ${label}${RESET}`);
+    refreshDataUse();
+    sendContext();
+    sendControls(true);
+    bridge.sendNotice(what === "model" ? `${name} model → ${label}` : `${name} effort → ${label}`);
+  };
   const refreshDataUse = () => {
     const next = externalDataUse(kind, driver?.model, baseEnv);
     if (next === dataUse) return;
@@ -273,6 +338,9 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
     onCommand: (text) => {
       log(`${DIM}⟿ [app] ${text}${RESET}`);
       lastActive = Date.now();
+      // /model and /effort are the host's when the agent has those switches.
+      const sw = parseSwitchCommand(text);
+      if (sw && controlsOf()) { void runSwitch(sw.what, sw.value); return; }
       transcript.addPrompt(text);
       void driver?.prompt(text);
     },
@@ -302,7 +370,7 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
       relay?.sendSnapshot(transcript.snapshot(), { full: true, running: driver?.running ?? false });
       dataUse = externalDataUse(kind, driver?.model, baseEnv);
       sendContext();
-      relay?.sendCommands((driver as { commands?: { name: string; description?: string }[] } | null)?.commands ?? []);
+      sendControls(true);
       // What Privateer's approvals cover for this agent, when it is less than every call.
       const note = (driver as { gateNote?: string } | null)?.gateNote;
       if (note) bridge.sendNotice(note);
@@ -357,6 +425,12 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
   };
 
   const hooks = {
+    // The agent's commands or switches changed on its own (an ACP update, a Pi turn).
+    onControlsChanged: () => {
+      if (!attached || finished) return;
+      sendControls();
+      sendContext();
+    },
     onEvent: (ev: EngineEvent) => {
       bridge.forwardEvent(ev);
       transcript.onEvent(ev);

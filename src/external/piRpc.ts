@@ -14,6 +14,10 @@
 //     can follow. `agent_settled` is, and it is the only place a turn finishes.
 //   • Extension dialogs (`extension_ui_request` select/confirm/input/editor) block
 //     until answered with an `extension_ui_response` of the same id.
+//   • The app's model and effort picks use Pi's own `get_available_models` /
+//     `set_model {provider, modelId}` and `set_thinking_level`; `get_state` reports
+//     `thinkingLevel`. Its commands (extension, prompt-template and skill) come from
+//     `get_commands`; the TUI's built-ins aren't there and don't run over RPC.
 //
 // Which `pi`: the one on PATH (or --bin), with the user's own ~/.pi settings, model
 // and keys. Driving the user's agent is the point; running Privateer's bundled copy
@@ -26,7 +30,7 @@ import { existsSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { emptyUsage, addUsage, type EngineEvent, type UsageTotals } from "../engine/events.ts";
-import type { DriverHooks, ExternalDriver, ExternalUi } from "./types.ts";
+import type { AgentCommand, AgentControls, AgentModelChoice, DriverHooks, ExternalDriver, ExternalUi, SwitchableDriver } from "./types.ts";
 import { stopProcessTree, treeSpawnOptions } from "./processTree.ts";
 
 /** Must match piGateExtension.ts. */
@@ -154,7 +158,31 @@ export function modelLabel(m: any): string | undefined {
   return provider ? `${provider}:${id}` : id;
 }
 
-export class PiRpcDriver implements ExternalDriver {
+// Pi's own rule (pi-ai getSupportedThinkingLevels): a model without `reasoning` only
+// has "off"; xhigh and max only when its thinkingLevelMap names them; null drops a level.
+const PI_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const MAX_PI_MODELS = 200;
+
+/** The thinking levels a Pi model object takes. Exported for the test. */
+export function piThinkingLevels(m: any): string[] {
+  if (!m?.reasoning) return [];
+  const map = m.thinkingLevelMap && typeof m.thinkingLevelMap === "object" ? m.thinkingLevelMap : {};
+  return PI_THINKING_LEVELS.filter((l) => map[l] !== null && (l === "xhigh" || l === "max" ? map[l] !== undefined : true));
+}
+
+/** A Pi model object as an app choice: id "provider/modelId", what set_model takes back. */
+export function piModelChoice(m: any): AgentModelChoice | null {
+  if (!m || typeof m.id !== "string" || !m.id || typeof m.provider !== "string" || !m.provider) return null;
+  const efforts = piThinkingLevels(m);
+  return {
+    id: `${m.provider}/${m.id}`,
+    name: typeof m.name === "string" && m.name ? m.name : m.id,
+    description: m.provider,
+    ...(efforts.length >= 2 ? { efforts } : {}),
+  };
+}
+
+export class PiRpcDriver implements ExternalDriver, SwitchableDriver {
   readonly kind = "pi" as const;
   private child?: ChildProcess;
   private buf = "";
@@ -178,6 +206,68 @@ export class PiRpcDriver implements ExternalDriver {
 
   get model(): string | undefined { return this._model; }
   get running(): boolean { return this._running; }
+  get commands(): AgentCommand[] { return this._commands; }
+
+  private _commands: AgentCommand[] = [];
+  private _choices: AgentModelChoice[] = [];
+  private _choice?: string;
+  private _effort?: string;
+
+  controls(): AgentControls | null {
+    if (!this._choices.length) return null;
+    return { models: this._choices, ...(this._choice ? { model: this._choice } : {}), ...(this._effort ? { effort: this._effort } : {}) };
+  }
+
+  async setModel(id: string): Promise<string | undefined> {
+    const at = id.indexOf("/");
+    if (at <= 0 || !this._choices.some((c) => c.id === id)) return `Pi has no model called "${id}".`;
+    const res = await this.command({ type: "set_model", provider: id.slice(0, at), modelId: id.slice(at + 1) });
+    if (!res) return "Pi didn't answer.";
+    if (!res.success) return `Pi refused: ${String(res.error ?? "unknown error")}`;
+    // Pi clamps the thinking level to what the new model takes.
+    await this.readState();
+    return undefined;
+  }
+
+  async setEffort(level: string): Promise<string | undefined> {
+    const choice = this._choices.find((c) => c.id === this._choice);
+    if (!choice?.efforts?.includes(level)) return `${choice?.name ?? "This model"} doesn't take the effort "${level}".`;
+    const res = await this.command({ type: "set_thinking_level", level });
+    if (!res) return "Pi didn't answer.";
+    if (!res.success) return `Pi refused: ${String(res.error ?? "unknown error")}`;
+    await this.readState();
+    return undefined;
+  }
+
+  private async readState(): Promise<void> {
+    const state = await this.command({ type: "get_state" });
+    if (!state?.success) return;
+    this.applyState(state.data);
+  }
+
+  private applyState(data: any): void {
+    this._model = modelLabel(data?.model);
+    const m = data?.model;
+    this._choice = m && typeof m.provider === "string" && typeof m.id === "string" ? `${m.provider}/${m.id}` : undefined;
+    // "off" on a model that can't think is no choice at all.
+    const level = typeof data?.thinkingLevel === "string" ? data.thinkingLevel : undefined;
+    const choice = this._choices.find((c) => c.id === this._choice);
+    this._effort = choice?.efforts?.length ? level : undefined;
+  }
+
+  /** The models and commands Pi offers. Older Pis without these just offer none. */
+  private async readCatalog(): Promise<void> {
+    const models = await this.command({ type: "get_available_models" });
+    if (models?.success && Array.isArray(models.data?.models)) {
+      this._choices = models.data.models.map(piModelChoice).filter((c: AgentModelChoice | null): c is AgentModelChoice => !!c).slice(0, MAX_PI_MODELS);
+    }
+    const cmds = await this.command({ type: "get_commands" });
+    if (cmds?.success && Array.isArray(cmds.data?.commands)) {
+      this._commands = cmds.data.commands
+        .filter((c: any) => c && typeof c.name === "string" && c.name)
+        .map((c: any) => ({ name: c.name, ...(typeof c.description === "string" && c.description ? { description: c.description } : {}) }));
+    }
+  }
 
   async start(): Promise<void> {
     const env = childEnv(this.opts.baseEnv ?? process.env, this.opts.userAgentDir);
@@ -212,7 +302,8 @@ export class PiRpcDriver implements ExternalDriver {
     // mode exits here, and the exit is what the caller sees.
     const state = await this.command({ type: "get_state" });
     if (!state?.success) throw new Error(`Pi refused get_state: ${state?.error ?? "no answer"}`);
-    this._model = modelLabel(state.data?.model);
+    await this.readCatalog();
+    this.applyState(state.data);
   }
 
   async prompt(text: string): Promise<void> {
@@ -363,6 +454,8 @@ export class PiRpcDriver implements ExternalDriver {
         else if (this.lastError) this.emit({ type: "error", error: this.lastError });
         else this.emit({ type: "finish", usage: this.turnUsage, finishReason: "stop" });
         this.lastError = undefined;
+        // An extension command may have switched the model or thinking level.
+        if (this._choices.length) void this.readState().then(() => this.hooks.onControlsChanged?.());
         return;
       }
       default:

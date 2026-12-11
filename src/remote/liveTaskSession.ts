@@ -71,7 +71,8 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
   // it here; a folder that isn't there fails the spawn with that reason rather than
   // starting an agent whose every tool errors.
   const cwd = expandSpawnCwd(spec.cwd, process.cwd());
-  const modelSpec = spec.model && spec.model.trim() ? spec.model : deps.defaultModel;
+  // What the session runs on; `/model` from the app switches it in place (switchModel).
+  let modelSpec = spec.model && spec.model.trim() ? spec.model : deps.defaultModel;
   const title = spec.title && spec.title.trim() ? spec.title.trim() : "";
   const termId = `task-${randomUUID()}`;
   const label = title ? `Task: ${title}`.slice(0, 60) : "Privateer Task";
@@ -84,6 +85,9 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
   let stopped = false;
   let spawnedAccount = false;
   let leasedAccount = false;
+
+  // Set once the session exists (below); a `/model` before then has nothing to switch.
+  let switchModel: (spec: string) => Promise<void> = async () => {};
 
   let attachTimer: ReturnType<typeof setTimeout> | undefined;
   let lifeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -190,9 +194,14 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
   const bridge = new RemoteBridge({
     onPrompt: (text) => void runTurn(text),
     onInterrupt: () => void session?.abort?.(),
-    // Slash commands from the app composer fall through to the turn loop (Pi executes
+    // `/model <spec>` switches in place (the app's model picker, harborBrain
+    // applyModelInPlace). Other slash commands fall through to the turn loop (Pi executes
     // extension/skill commands via prompt). No local dispatcher here — this is headless.
-    onCommand: (text) => void runTurn(text),
+    onCommand: (text) => {
+      const m = /^\/model\s+(\S+)\s*$/.exec(text.trim());
+      if (m) void switchModel(m[1]);
+      else void runTurn(text);
+    },
     // A turn the app drove finished after the app went away (closed, killed, or its
     // socket reaped while the phone slept). Deliver it NOW rather than at stop(): the
     // session can sit unreaped for up to MAX_LIFETIME_MS, and until then the answer
@@ -227,7 +236,8 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
       // or defaulted to the harbor's own, and they have no other way to see which.
       // Every file this agent touches is under it.
       relay?.sendContext({ model: modelSpec, cwd, version: agentVersion() });
-      relay?.sendCommands([]);
+      // `/model` is what tells the app it can switch this agent without replacing it.
+      relay?.sendCommands([{ name: "/model", description: "Switch the model" }]);
       // Deliver the spawn's initial prompt exactly once, THROUGH the bridge's own prompt
       // path so it counts as a driven turn (remote=true → tools relay to the app).
       if (!initialPromptSent && spec.prompt && spec.prompt.trim()) {
@@ -284,11 +294,15 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
     },
   });
 
-  const { provider, modelId } = deps.parseSpec(modelSpec);
-  if (provider === "privateer" && deps.account) {
-    leasedAccount = true; // set before the await, so stop() always releases what we took
-    await deps.account.acquire();
-  } else if (provider === "privateer") {
+  // The account channel a `privateer/*` model runs on, taken once: at start, or at the
+  // first switch to one.
+  const armAccount = async (): Promise<void> => {
+    if (leasedAccount || spawnedAccount) return;
+    if (deps.account) {
+      leasedAccount = true; // set before the await, so stop() always releases what we took
+      await deps.account.acquire();
+      return;
+    }
     try {
       const creds = await spawnAccountCredentials();
       await persistAccountCredential(creds);
@@ -297,7 +311,37 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
     } catch (e) {
       deps.log(`live task ${termId} account channel unavailable: ${(e as Error).message}`);
     }
-  }
+  };
+
+  const findModel = async (provider: string, modelId: string): Promise<any> =>
+    provider === "privateer"
+      ? await resolveAccountModel(services, modelId)
+      : (modelRegistryOf(services) as any).find(provider, modelId);
+
+  // The app's pick, applied to the running session instead of replacing it. The app
+  // waits for the context frame to name the new spec; a failure says why in a notice.
+  switchModel = async (want: string): Promise<void> => {
+    if (stopped || !session) return;
+    if (want === modelSpec) { relay?.sendContext({ model: modelSpec, cwd, version: agentVersion() }); return; }
+    if (turnActive) { bridge.sendNotice("Stop or finish the current turn before switching the model."); return; }
+    const { provider, modelId } = deps.parseSpec(want);
+    try {
+      if (!modelId) throw new Error("expected provider/model");
+      if (provider === "privateer") { await armAccount(); await ensureAccountArmed(undefined); }
+      const model = await findModel(provider, modelId);
+      if (!model) throw new Error(`model ${want} not found`);
+      await session.setModel(model);
+      modelSpec = want;
+      deps.log(`live task ${termId} model → ${want}`);
+      relay?.sendContext({ model: modelSpec, cwd, version: agentVersion() });
+      bridge.sendNotice(`model → ${want}`);
+    } catch (e) {
+      bridge.sendNotice(`Couldn't switch model: ${(e as Error).message}`);
+    }
+  };
+
+  const { provider, modelId } = deps.parseSpec(modelSpec);
+  if (provider === "privateer") await armAccount();
 
   // From here on any failure MUST tear down (stop() revokes the account child session we
   // just spawned + closes the relay), or a throw would leak an orphaned account "device"
@@ -306,9 +350,7 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
   // The account channel can reach the registry after this point (a sealed model before
   // its shim is up, or a catalog entry newer than the on-disk cache), so a `privateer/*`
   // miss refreshes and retries before giving up. See resolveAccountModel.
-  const model = provider === "privateer"
-    ? await resolveAccountModel(services, modelId)
-    : (modelRegistryOf(services) as any).find(provider, modelId);
+  const model = await findModel(provider, modelId);
   if (!model) {
     throw new Error(`model ${provider}/${modelId} not found`);
   }
