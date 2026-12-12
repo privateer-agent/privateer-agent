@@ -1,6 +1,6 @@
 // The chat channels' security audit log on disk (~/.privateer/channels-audit.log).
 //
-// Until 0.15.12 each prompt line carried the first 200 characters of the message and
+// Until 1.0.0 each prompt line carried the first 200 characters of the message and
 // each approval line the command or path being approved: a second, unencrypted
 // transcript that grew forever. The log now records who did what and when, never
 // content (see AuditEvent in bridge.ts), and is rotated by size. Files written by an
