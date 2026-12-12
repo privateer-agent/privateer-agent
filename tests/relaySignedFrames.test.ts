@@ -104,6 +104,17 @@ test("unsigned prompts work until the app is known to sign, then are refused", (
   assert.deepEqual(h.got.prompts, ["old app", "new app"]);
 });
 
+test("a replayed signed prompt runs once (strict)", () => {
+  const h = harness();
+  const frame = h.signed("prompt", "prompt", { text: "deploy and push" });
+  h.feed(frame);
+  h.feed(frame);
+  h.feed(frame);
+  assert.deepEqual(h.got.prompts, ["deploy and push"]);
+  h.feed(h.signed("prompt", "prompt", { text: "next" }));
+  assert.deepEqual(h.got.prompts, ["deploy and push", "next"]);
+});
+
 test("a prompt signed for different text, or by another account, is refused", () => {
   const h = harness();
   const good = h.signed("prompt", "prompt", { text: "summarize README" });

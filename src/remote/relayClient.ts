@@ -835,8 +835,11 @@ export class RelayClient {
         // no-ops a blank prompt that has no attachments, so this stays safe.
         // A prompt runs a turn, and a turn reads this machine's files: once the app is
         // known to sign (appSignsFrames), an unsigned or forged one is refused.
+        // Strict, like `command`: a prompt runs a turn, so a relay replaying the last
+        // signed one (same ts as the watermark) must not run it again. The app makes
+        // its signed ts strictly increasing, so two real sends never share one.
         if (typeof frame.text !== "string") break;
-        if (this.inboundFrame("prompt", { text: frame.text }, frame) === "refused") break;
+        if (this.inboundFrame("prompt", { text: frame.text }, frame, { strict: true }) === "refused") break;
         this.cb.onPrompt(frame.text);
         break;
       case "interrupt":
