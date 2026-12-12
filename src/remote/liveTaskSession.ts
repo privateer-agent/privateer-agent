@@ -54,6 +54,10 @@ export interface LiveTaskDeps {
   // ephemeral: close the screen, reap the session, and everything it said is gone —
   // unlike a submitted task or a routine, whose results are always sealed.
   onResult?: (result: { title: string; status: "ok" | "error"; content: string; termId: string }) => void;
+  // Register as PRIVATE to this machine (TaskSpec.private): the desktop started it for
+  // itself. While private, its answers are NOT filed to the account's Inbox either —
+  // the Inbox is every device's, and that is the leak private exists to close.
+  private?: boolean;
 }
 
 // How long to keep a spawned session alive with NO controller ever attaching, and the
@@ -78,6 +82,15 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
   const label = title ? `Task: ${title}`.slice(0, 60) : "Privateer Task";
 
   let relay: RelayClient | undefined;
+  // Every answer leaves through here, so private covers the closing answer and an
+  // unwatched one alike (see LiveTaskDeps.private).
+  const fileResult = (r: { title: string; status: "ok" | "error"; content: string; termId: string }) => {
+    if (relay?.isPrivate() ?? deps.private === true) {
+      deps.log(`live task ${r.termId} is private to this computer: its answer stays out of the Inbox`);
+      return;
+    }
+    deps.onResult?.(r);
+  };
   let session: any;
   let turnActive = false;
   let attached = false;
@@ -115,7 +128,7 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
     const answer = lastAnswer.trim();
     if (answer && deps.onResult) {
       try {
-        deps.onResult({
+        fileResult({
           title: title || "Spawned agent",
           status: turnErrored ? "error" : "ok",
           content: answer.slice(0, MAX_RESULT_CHARS),
@@ -212,7 +225,7 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
       lastAnswer = "";
       const asked = prompt.replace(/\s+/g, " ").trim();
       try {
-        deps.onResult({
+        fileResult({
           title: title || (asked ? (asked.length > 60 ? asked.slice(0, 57) + "…" : asked) : "Spawned agent"),
           status: turnErrored ? "error" : "ok",
           content: content.slice(0, MAX_RESULT_CHARS),
@@ -399,7 +412,7 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
     }
   });
 
-  relay = new RelayClient(bridge.callbacks, { termId, label });
+  relay = new RelayClient(bridge.callbacks, { termId, label, private: deps.private === true });
   bridge.attachRelay(relay);
   await relay.start();
   // start() resolves before the socket registers; confirm the terminal is actually live on

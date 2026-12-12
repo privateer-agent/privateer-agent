@@ -59,6 +59,9 @@ export interface ExternalHostOptions {
 export interface ExternalSessionOptions extends ExternalHostOptions {
   /** Who started it: shown in the desktop tray. */
   startedBy?: "terminal" | "app";
+  /** Private to this machine (TaskSpec.private): the desktop started it for itself. Its
+   *  answers stay out of the account's Inbox while it is. */
+  private?: boolean;
   /** Sent as the first message once someone attaches (a spawn from the app with a task). */
   initialPrompt?: string;
   /** Stop if nobody attaches within this long (app spawns). */
@@ -208,6 +211,11 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
   const allowedOutsideRoots: string[] = [attachDir];
 
   let relay: InstanceType<typeof RelayClient> | null = null;
+  // Every answer leaves through here; a private agent's stay on this computer.
+  const fileResult: NonNullable<ExternalSessionOptions["onResult"]> = (r) => {
+    if (relay?.isPrivate() ?? opts.private === true) return;
+    opts.onResult?.(r);
+  };
   let driver: ExternalDriver | null = null;
   let finished = false;
   let exitCode = 0;
@@ -285,7 +293,7 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
     for (const t of intervals) clearInterval(t);
     const answer = lastAnswer.trim();
     if (answer && opts.onResult) {
-      try { opts.onResult({ title: label, status: turnErrored ? "error" : "ok", content: answer.slice(0, MAX_RESULT_CHARS), model: driver?.model, termId }); } catch { /* delivery never blocks teardown */ }
+      try { fileResult({ title: label, status: turnErrored ? "error" : "ok", content: answer.slice(0, MAX_RESULT_CHARS), model: driver?.model, termId }); } catch { /* delivery never blocks teardown */ }
     }
     try { relay?.stop(); } catch { /* already stopped */ }
     try { await driver?.stop(); } catch { /* already gone */ }
@@ -353,7 +361,7 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
     onUnwatchedResult: ({ content }) => {
       if (!opts.onResult || !content.trim()) return;
       lastAnswer = "";
-      try { opts.onResult({ title: label, status: turnErrored ? "error" : "ok", content: content.slice(0, MAX_RESULT_CHARS), model: driver?.model, termId }); } catch { /* best effort */ }
+      try { fileResult({ title: label, status: turnErrored ? "error" : "ok", content: content.slice(0, MAX_RESULT_CHARS), model: driver?.model, termId }); } catch { /* best effort */ }
     },
     onTerminate: () => void shutdown(0, `The app ended this ${name} session.`),
     onRevoked: () => {
@@ -536,7 +544,7 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
     await failStart(`Couldn't start ${name}: ${why}`);
   }
 
-  relay = new RelayClient(bridge.callbacks, { termId, label });
+  relay = new RelayClient(bridge.callbacks, { termId, label, private: opts.private === true });
   bridge.attachRelay(relay);
   try {
     await relay.start();

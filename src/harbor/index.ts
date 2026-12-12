@@ -1196,6 +1196,7 @@ export class Harbor {
       try {
         const handle = await createLiveTaskSession(spec, {
           defaultModel: loadHarborConfig().defaultModel,
+          private: spec.private === true,
           parseSpec,
           log,
           account: this.account,
@@ -1264,6 +1265,7 @@ export class Harbor {
           baseEnv,
           userAgentDir: baseEnv.PI_CODING_AGENT_DIR,
           startedBy: "app",
+          private: spec.private === true,
           initialPrompt: spec.prompt,
           attachGraceMs: 180_000,
           idleReapMs: 30 * 60_000,

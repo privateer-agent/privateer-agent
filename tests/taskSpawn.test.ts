@@ -221,3 +221,26 @@ test("relay awaitRegistered rejects on timeout when the terminal never registers
   const relay = new RelayClient({} as any, { termId: "task-never", label: "t" });
   await assert.rejects(relay.awaitRegistered(50), /timed out/i);
 });
+
+// Private spawns (2026-12-12): the desktop starts an agent for itself, and the spawn
+// registers as private to this machine. The flag is parsed but NEVER signed (it can only
+// narrow who sees the agent), so an app that predates it still verifies, and it can't be
+// smuggled in as a string.
+test("task_spawn: `private` is parsed, left out of the signature, and only ever true", () => {
+  const spec = parseTaskSpec({ prompt: "", agent: "pi", private: true });
+  assert.equal(spec.private, true);
+  assert.deepEqual(taskControlArgs(spec), { prompt: "", cwd: null, model: null, tools: null, title: null, agent: "pi" });
+  assert.equal(parseTaskSpec({ prompt: "", private: "yes" as unknown as boolean }).private, undefined);
+});
+
+test("relay: a private terminal says so, and the server's visibility frame flips it", () => {
+  const relay = new RelayClient({} as any, { termId: "ext-pi-private-test", label: "Pi", private: true }) as any;
+  assert.equal(relay.isPrivate(), true);
+  relay.handle(Buffer.from(JSON.stringify({ type: "visibility", private: false })));
+  assert.equal(relay.isPrivate(), false);
+  relay.handle(Buffer.from(JSON.stringify({ type: "visibility", private: true })));
+  assert.equal(relay.isPrivate(), true);
+  relay.handle(Buffer.from(JSON.stringify({ type: "visibility", private: "no" })));
+  assert.equal(relay.isPrivate(), true, "a malformed frame changes nothing");
+  assert.equal(new RelayClient({} as any, { termId: "task-shared-test", label: "t" }).isPrivate(), false);
+});

@@ -73,9 +73,11 @@ export function parseTaskSpec(frame: {
   title?: string;
   tools?: unknown;
   agent?: unknown;
+  private?: unknown;
 }): TaskSpec {
   const spec: TaskSpec = { prompt: typeof frame.prompt === "string" ? frame.prompt : "" };
   if (typeof frame.agent === "string" && frame.agent) spec.agent = frame.agent;
+  if (frame.private === true) spec.private = true;
   if (typeof frame.cwd === "string") spec.cwd = frame.cwd;
   if (typeof frame.model === "string") spec.model = frame.model;
   if (typeof frame.title === "string") spec.title = frame.title;
@@ -115,6 +117,11 @@ export interface TaskSpec {
   // Privateer session — "claude-code", "gemini", "openclaw", "pi". Signed like the rest,
   // but only when present (taskControlArgs), so an app that predates it still verifies.
   agent?: string;
+  // task_spawn only: the DESKTOP started this for itself, so the spawn registers as a
+  // PRIVATE relay terminal (server routes/relay.js): seen and driven from this machine
+  // only, until the user shares it. Deliberately NOT signed (taskControlArgs leaves it
+  // out): it can only narrow who sees the agent, and an older harbor ignores it.
+  private?: boolean;
 }
 
 export interface RelayCallbacks {
@@ -489,6 +496,10 @@ export class RelayClient {
   // random one each time).
   private readonly termId: string;
   private readonly label: string;
+  // Registered as private to this machine (see TaskSpec.private). The server says when
+  // that changes (`visibility`, from the desktop's Share switch); the first ticket asks
+  // for it, and the server keeps a later share across reconnects.
+  private privateToMachine: boolean;
   // First-registration signal (opt-in via awaitRegistered): `start()` resolves before the
   // socket actually opens, so a caller that must not act until the terminal is truly live on
   // the relay — e.g. a live-task spawn that announces `task_spawned` — waits on this instead.
@@ -506,10 +517,16 @@ export class RelayClient {
 
   constructor(
     private readonly cb: RelayCallbacks,
-    opts?: { termId?: string; label?: string },
+    opts?: { termId?: string; label?: string; private?: boolean },
   ) {
     this.termId = opts?.termId ?? randomUUID();
     this.label = opts?.label ?? terminalLabel();
+    this.privateToMachine = opts?.private === true;
+  }
+
+  /** Private to this machine right now: its answers stay out of the account's Inbox. */
+  isPrivate(): boolean {
+    return this.privateToMachine;
   }
 
   // This terminal's relay id — the value the app signs into a control envelope's
@@ -582,7 +599,7 @@ export class RelayClient {
       const res = await apiRequest("/relay/ticket", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ role: "agent", termId: this.termId, label: this.label }),
+        body: JSON.stringify({ role: "agent", termId: this.termId, label: this.label, ...(this.privateToMachine ? { private: true } : {}) }),
       });
       if (!res.ok) {
         // Carry the server's reason, not just the status. A 403 here is almost always
@@ -601,7 +618,11 @@ export class RelayClient {
         e.status = res.status;
         throw e;
       }
-      const { ticket } = (await res.json()) as { ticket: string };
+      const minted = (await res.json()) as { ticket: string; private?: boolean };
+      const { ticket } = minted;
+      // The server's answer wins over ours: a share made while this was reconnecting
+      // arrived as a `visibility` frame nobody was listening for.
+      if (typeof minted.private === "boolean") this.privateToMachine = minted.private;
 
       const wsUrl =
         serverBaseUrl().replace(/^http/, "ws") + `/relay?ticket=${encodeURIComponent(ticket)}`;
@@ -832,6 +853,10 @@ export class RelayClient {
         break;
       case "terminate":
         this.cb.onTerminate?.();
+        break;
+      case "visibility":
+        // Server-originated (POST /relay/terminals/:id/visibility), so not signed.
+        if (typeof (frame as { private?: unknown }).private === "boolean") this.privateToMachine = (frame as { private: boolean }).private;
         break;
       case "session_revoked":
         this.cb.onRevoked?.();
