@@ -86,7 +86,7 @@ export interface CustomAgentInput {
 
 /** Every id and alias taken by a built-in or a preset. */
 function reservedIds(): Set<string> {
-  const s = new Set<string>(["add", "remove", "rm", "list", "ls", "help", "custom"]);
+  const s = new Set<string>(["add", "remove", "rm", "list", "ls", "help", "custom", "login", "signin", "sign-in"]);
   for (const d of [...BUILTIN, ...PRESETS]) {
     s.add(d.kind);
     for (const a of d.aliases ?? []) s.add(a);
@@ -239,6 +239,10 @@ export interface AgentListing {
   source: AgentSource;
   installed: boolean;
   install?: string;
+  /** Set only for an installed agent we are SURE isn't signed in (signIn.ts). */
+  signIn?: "needed";
+  /** The vendor's own sign-in command as typed ("codex login"), when there is one. */
+  signInHint?: string;
 }
 
 /**
@@ -252,5 +256,23 @@ export function listAgentsForApp(env: NodeJS.ProcessEnv, path = customAgentsPath
     source: d.source,
     installed: d.driver === "pi" ? true : findOnPath(d.command, env) !== null,
     ...(d.install ? { install: d.install } : null),
+  }));
+}
+
+/**
+ * The list with each installed agent's sign-in checked (signIn.ts): `signIn: "needed"`
+ * where we are sure it isn't signed in, and the sign-in command to show. What the
+ * harbor sends the app; the checks run side by side and each is bounded.
+ */
+export async function listAgentsForAppWithSignIn(env: NodeJS.ProcessEnv, path = customAgentsPath()): Promise<AgentListing[]> {
+  const { signInState, signInHint } = await import("./signIn.ts");
+  const defs = allAgents(path);
+  const base = listAgentsForApp(env, path);
+  return Promise.all(base.map(async (a, i) => {
+    const def = defs[i];
+    if (!a.installed || !def || def.kind !== a.kind) return a;
+    const hint = signInHint(def);
+    const state = await signInState(def, env).catch(() => "unknown" as const);
+    return { ...a, ...(state === "needed" ? { signIn: "needed" as const } : null), ...(hint ? { signInHint: hint } : null) };
   }));
 }

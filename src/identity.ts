@@ -26,7 +26,7 @@ const PI_DOCS_HEADER =
 export function privateerCliBlock(cmd: string = process.env.PRIVATEER_CMD || "privateer"): string {
   return `\n\n${IDENTITY_MARKER}\n<privateer_cli>
 You are running inside Privateer; its command is \`${cmd}\`. Privateer is built on the Pi SDK, but \`pi\` is NOT a command you may use: never run \`pi\`, \`pi -p\` or any other \`pi …\` invocation. It bypasses Privateer's permission gate, spending caps, privacy routing and account. Wherever Pi's docs show \`pi\`, the command here is \`${cmd}\`.
-- One-shot / headless run (a script, a cron job, handing a task to a separate agent process): \`${cmd} -p "…"\`. It has no screen, so anything that needs approval is DENIED, including every billed media tool.
+- One-shot / headless run (a script, a cron job, handing a task to a separate agent process when you have no start_agents tool): \`${cmd} -p "…"\`. It has no screen, so anything that needs approval is DENIED, including every billed media tool.
 - Let that run spend on named billed tools, capped: \`${cmd} -p --allow-spend <tool[,tool…]> --max-calls <n> [--max-spend <usd>] "…"\`
 - Or send each approval to the user's Privateer app: \`${cmd} -p --approve-in-app [--approval-timeout <seconds>] "…"\`
 - A program that must answer approvals itself drives Privateer over ACP: \`${cmd} acp\`.

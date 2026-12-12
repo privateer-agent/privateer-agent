@@ -40,7 +40,11 @@ import { EXTERNAL_TERM_PREFIX, isSwitchable, type AgentCommand, type AgentContro
 import { resolveAgent, type AgentDef } from "./catalog.ts";
 import { clearPresence, takeStopRequest, writePresence } from "./presence.ts";
 import { ExternalTranscript } from "./transcript.ts";
+import { looksLikeSignInError, signInAdvice } from "./signIn.ts";
 import { dataUseLine, externalDataUse, type ExternalDataUse } from "./googlePlan.ts";
+import type { ChildReport, FleetParent } from "../fleet/fleet.ts";
+import { fleetAccess, type FleetAccess } from "../fleet/expose.ts";
+import { sendFileFromDisk } from "../tools/sendFile.ts";
 
 export interface ExternalHostOptions {
   /** A built-in, preset or custom agent's id, or an alias (catalog.ts). */
@@ -72,6 +76,18 @@ export interface ExternalSessionOptions extends ExternalHostOptions {
   onClosed?: (termId: string) => void;
   /** The closing answer, when there was one (the harbor seals it to the inbox). */
   onResult?: (result: { title: string; status: "ok" | "error"; content: string; model?: string; termId: string }) => void;
+  /**
+   * Give this agent the "Privateer agents" tools (fleet/fleet.ts) and send_file_to_app:
+   * it is registered as a parent once it's running, and dropped when it ends. With
+   * `child` set too it gets send_file_to_app alone.
+   */
+  fleet?: { register(p: FleetParent): string; drop(token: string): void };
+  /**
+   * Another agent started this one (fleet/fleet.ts): it runs its task at once instead
+   * of waiting for someone to open it, holds approvals for whoever does, and reports
+   * how it's doing.
+   */
+  child?: { report(r: ChildReport): void };
 }
 
 export interface ExternalSession {
@@ -87,12 +103,21 @@ export interface ExternalSession {
   /** OpenClaw only: the locked-down agent isn't set up, so OpenClaw's own settings apply. */
   hint?: string;
   stop(why?: string): Promise<void>;
+  /** Send it a message, as if from the app (fleet's message_agent). */
+  send(text: string): void;
   /** Resolves with the exit code once the session has ended. */
   done: Promise<number>;
 }
 
 /** A start that failed for a reason the person should read as-is. */
-export class ExternalStartError extends Error {}
+export class ExternalStartError extends Error {
+  /** The agent's kind when it couldn't start because it isn't signed in to its vendor. */
+  signIn?: string;
+  constructor(message: string, opts?: { signIn?: string }) {
+    super(message);
+    if (opts?.signIn) this.signIn = opts.signIn;
+  }
+}
 
 const DIM = "\x1b[2m";
 const RESET = "\x1b[0m";
@@ -211,6 +236,8 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
   const allowedOutsideRoots: string[] = [attachDir];
 
   let relay: InstanceType<typeof RelayClient> | null = null;
+  // The "Privateer agents" token, when this agent has the tools (opts.fleet).
+  let fleetToken: string | undefined;
   // Every answer leaves through here; a private agent's stay on this computer.
   const fileResult: NonNullable<ExternalSessionOptions["onResult"]> = (r) => {
     if (relay?.isPrivate() ?? opts.private === true) return;
@@ -288,6 +315,8 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
     if (finished) return;
     finished = true;
     exitCode = code;
+    if (fleetToken) { try { opts.fleet?.drop(fleetToken); } catch { /* gone */ } }
+    try { opts.child?.report({ ended: true }); } catch { /* the fleet's problem */ }
     if (why) log(`${DIM}${why}${RESET}`);
     for (const t of timeouts) clearTimeout(t);
     for (const t of intervals) clearInterval(t);
@@ -330,6 +359,10 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
     return out;
   };
 
+  // Prompts another agent sent this one (the task it started with, `message_agent`
+  // after), waiting for the bridge to hand them on: the transcript marks them so the
+  // app keeps them out of its chat (transcriptSnapshot markAgentPrompts).
+  const fromAgent: string[] = [];
   const bridge = new RemoteBridge({
     onPrompt: (text, attachments) => {
       log(`${DIM}⟿ [app] ${text.length > 120 ? text.slice(0, 117) + "…" : text}${RESET}`);
@@ -338,7 +371,9 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
       if (staged.length) log(`${DIM}⟿ [app] ${staged.length} attached file${staged.length === 1 ? "" : "s"} saved in ${attachDir}${RESET}`);
       // A message into a running turn steers it; the closing answer is the one after it.
       if (!driver?.running) { lastAnswer = ""; turnErrored = false; }
-      transcript.addPrompt(text);
+      const agentAt = fromAgent.indexOf(text);
+      if (agentAt >= 0) fromAgent.splice(agentAt, 1);
+      transcript.addPrompt(text, agentAt >= 0 ? "agent" : undefined);
       void driver?.prompt(text + attachmentNote(staged));
     },
     // Slash commands go to the agent as typed: each agent expands its own (Pi: /skill:,
@@ -382,6 +417,7 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
       // What Privateer's approvals cover for this agent, when it is less than every call.
       const note = (driver as { gateNote?: string } | null)?.gateNote;
       if (note) bridge.sendNotice(note);
+      if (toolsNote) bridge.sendNotice(toolsNote);
       // A spawn's task, delivered once, THROUGH the bridge so it counts as a driven turn.
       if (!initialSent && opts.initialPrompt?.trim()) {
         initialSent = true;
@@ -395,6 +431,7 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
       log(`${DIM}○ The app let go of ${name}.${RESET}`);
     },
     onStatus: (t) => log(`${DIM}⟿ ${t}${RESET}`),
+    ...(opts.child ? { holdApprovals: { onWaiting: (waiting: boolean) => opts.child?.report({ waiting }) } } : {}),
   });
 
   // Privateer's gate, pointed at the bridge (external/gate.ts).
@@ -440,12 +477,19 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
       sendContext();
     },
     onEvent: (ev: EngineEvent) => {
+      // A turn that failed on the agent's own vendor login ("Not logged in · Please run
+      // /login", an expired token): marked, so the app offers Sign in on this computer
+      // instead of only Retry, which would fail the same way.
+      if (ev.type === "error" && !ev.signIn && looksLikeSignInError(ev.error)) {
+        ev = { ...ev, signIn: kind, hint: ev.hint ?? signInAdvice(def) };
+      }
       bridge.forwardEvent(ev);
       transcript.onEvent(ev);
       if (ev.type === "text" && lastAnswer.length < MAX_RESULT_CHARS) lastAnswer += ev.text;
       if (ev.type === "error") { turnErrored = true; log(`${YELLOW}✗ ${ev.error}${RESET}`); }
       if (isTerminal(ev)) {
         lastActive = Date.now();
+        try { opts.child?.report({ running: false, answer: lastAnswer.trim(), failed: ev.type === "error" }); } catch { /* the fleet's problem */ }
         bridge.settleTurn(ev.type === "error" ? ev.error : undefined);
         if (!finished) { presence(); refreshDataUse(); }
       }
@@ -458,16 +502,39 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
     },
   };
 
+  // ACP agents' own settings decide what they ask about, so a start isn't sure to reach
+  // the person through Privateer's gate: the fleet asks itself. Claude Code and Pi stop
+  // every call at our gate (permissions/classify.ts words the start).
+  // An agent another agent started gets send_file_to_app alone (fleet.ts filesOnly).
+  let fleet: FleetAccess | undefined;
+  if (opts.fleet) {
+    const confirmed = def.driver === "claude-code" || def.driver === "pi";
+    const filesOnly = !!opts.child;
+    fleetToken = opts.fleet.register({
+      termId,
+      name,
+      cwd,
+      private: opts.private === true,
+      ...(confirmed || filesOnly ? {} : { confirm: (title: string, detail: string) => ui.confirm(title, detail, new AbortController().signal) }),
+      // Its send_file_to_app: through this agent's own bridge, to whoever has it open.
+      sendFile: (abs: string) => sendFileFromDisk(bridge, abs),
+      ...(filesOnly ? { filesOnly } : {}),
+    });
+    fleet = fleetAccess(fleetToken, filesOnly);
+  }
+
   let hint: string | undefined;
+  // Why this agent won't have Privateer's tools, when we can tell (Gemini only, below).
+  let toolsNote: string | undefined;
   switch (def.driver) {
     case "pi": {
       const { PiRpcDriver } = await import("./piRpc.ts");
-      driver = new PiRpcDriver({ cwd, bin: opts.bin, args: opts.args, userAgentDir: opts.userAgentDir, baseEnv }, ui, hooks);
+      driver = new PiRpcDriver({ cwd, bin: opts.bin, args: opts.args, userAgentDir: opts.userAgentDir, baseEnv, ...(fleet ? { fleet } : {}) }, ui, hooks);
       break;
     }
     case "claude-code": {
       const { ClaudeCodeDriver } = await import("./claudeCode.ts");
-      driver = new ClaudeCodeDriver({ cwd, bin: opts.bin, args: opts.args, baseEnv }, ui, hooks);
+      driver = new ClaudeCodeDriver({ cwd, bin: opts.bin, args: opts.args, baseEnv, ...(fleet ? { fleet } : {}) }, ui, hooks);
       break;
     }
     case "openclaw": {
@@ -488,6 +555,7 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
         args: opts.args,
         baseEnv,
         gateNote: locked ? OPENCLAW_LOCKED_NOTE : OPENCLAW_DEFAULT_NOTE,
+        ...(fleet ? { fleet } : {}),
       }, ui, hooks);
       break;
     }
@@ -505,6 +573,7 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
         args: opts.args,
         baseEnv,
         gateNote: GEMINI_GATE_NOTE,
+        ...(fleet ? { fleet } : {}),
       }, ui, hooks);
       break;
     }
@@ -521,17 +590,19 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
         env: def.env,
         install: def.install,
         gateNote: acpGateNote(def),
+        ...(fleet ? { fleet } : {}),
       }, ui, hooks);
       break;
     }
   }
 
-  const failStart = async (message: string): Promise<never> => {
+  const failStart = async (message: string, signIn?: string): Promise<never> => {
     finished = true;
+    if (fleetToken) { try { opts.fleet?.drop(fleetToken); } catch { /* gone */ } }
     try { await driver?.stop(); } catch { /* never started */ }
     bridge.dispose();
     try { rmSync(attachDir, { recursive: true, force: true }); } catch { /* best effort */ }
-    throw new ExternalStartError(message);
+    throw new ExternalStartError(message, { signIn });
   };
 
   try {
@@ -541,7 +612,18 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
     // --bin is a terminal flag; someone starting it from the app can't pass one, and what
     // decides there is the PATH of the user's login shell (userShellEnv.ts).
     if (opts.startedBy === "app") why = why.replace(/, or pass --bin with its path\./, " on this computer, so it's on the PATH your login shell sets up.");
-    await failStart(`Couldn't start ${name}: ${why}`);
+    // Its own vendor login is missing or expired: say so in a way the app can act on.
+    const signIn = (e as { signIn?: boolean })?.signIn === true || looksLikeSignInError(why) ? kind : undefined;
+    await failStart(`Couldn't start ${name}: ${why}`, signIn);
+  }
+
+  // Gemini CLI skips Privateer's tools without a word when it is too old or the folder
+  // isn't trusted (geminiTrust.ts): say so, on each attach, instead of leaving the person
+  // to find out when it says it can't send a file.
+  if (fleet && def.driver === "gemini") {
+    const { geminiToolsNote } = await import("./geminiTrust.ts");
+    toolsNote = geminiToolsNote(cwd, (driver as { agentVersion?: string } | null)?.agentVersion, baseEnv);
+    if (toolsNote) log(`${YELLOW}  ${toolsNote}${RESET}`);
   }
 
   relay = new RelayClient(bridge.callbacks, { termId, label, private: opts.private === true });
@@ -560,6 +642,14 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
   intervals.push(setInterval(() => {
     if (takeStopRequest(termId)) void shutdown(0, "Stopped from the Privateer desktop app.");
   }, 2000));
+  // Started by another agent: its task runs now, unwatched, through the bridge so it
+  // counts as a driven turn (approvals are held for whoever opens it).
+  if (opts.child && opts.initialPrompt?.trim() && !initialSent) {
+    initialSent = true;
+    opts.child.report({ running: true });
+    fromAgent.push(opts.initialPrompt);
+    bridge.callbacks.onPrompt(opts.initialPrompt);
+  }
   if (opts.attachGraceMs) {
     timeouts.push(setTimeout(() => {
       if (!attached && !initialSent) void shutdown(0, `Nobody opened ${name} from the app, so it was stopped.`);
@@ -584,6 +674,12 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
     bundled: (driver as { bundled?: boolean }).bundled === true,
     hint,
     stop: (why?: string) => shutdown(0, why),
+    send: (text: string) => {
+      if (finished) return;
+      try { opts.child?.report({ running: true }); } catch { /* the fleet's problem */ }
+      if (opts.child) fromAgent.push(text);
+      bridge.callbacks.onPrompt(text);
+    },
     done,
   };
 }

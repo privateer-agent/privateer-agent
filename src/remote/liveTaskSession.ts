@@ -26,18 +26,22 @@ import { modelRegistryOf } from "../providers/piAuthStore.ts";
 import { RelayClient, type TaskSpec } from "./relayClient.ts";
 import { expandSpawnCwd } from "./folderBrowse.ts";
 import { RemoteBridge } from "./remoteBridge.ts";
-import { transcriptSnapshot, type SnapshotEntry } from "./transcriptSnapshot.ts";
+import { markAgentPrompts, transcriptSnapshot, type SnapshotEntry } from "./transcriptSnapshot.ts";
 import { AttachmentStore, type StoredAttachment } from "../util/attachmentStore.ts";
 import { spawnAccountCredentials, revokeAccountSession } from "../auth/privateer.ts";
 import { createUIContext } from "../ext/headlessUi.ts";
 import { noQuarterActive } from "../permissions/noQuarter.ts";
 import type { AccountLease } from "../harbor/accountLease.ts";
 import { closeSession } from "../harbor/closeSession.ts";
+import type { ChildReport, FleetParent } from "../fleet/fleet.ts";
+import { fleetAccess } from "../fleet/expose.ts";
 
 export interface LiveTaskHandle {
   termId: string;
   label: string;
   stop: () => Promise<void>;
+  /** Send it a message, as if from the app (fleet's message_agent). */
+  send?: (text: string) => void;
 }
 
 export interface LiveTaskDeps {
@@ -58,6 +62,13 @@ export interface LiveTaskDeps {
   // itself. While private, its answers are NOT filed to the account's Inbox either —
   // the Inbox is every device's, and that is the leak private exists to close.
   private?: boolean;
+  // Give this agent the "Privateer agents" tools (fleet/fleet.ts): registered as a
+  // parent at start, dropped at stop.
+  fleet?: { register(p: FleetParent): string; drop(token: string): void };
+  // Another agent started this one (fleet/fleet.ts): its task runs at once instead of
+  // waiting for someone to attach, approvals are held for whoever does, nobody attaching
+  // doesn't reap it, and it reports how it's doing.
+  child?: { report(r: ChildReport): void };
 }
 
 // How long to keep a spawned session alive with NO controller ever attaching, and the
@@ -95,6 +106,9 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
   let turnActive = false;
   let attached = false;
   let initialPromptSent = false;
+  // What another agent told this one (deps.child: its task, then message_agent), so the
+  // snapshot can mark those prompts and the app keep them out of its chat.
+  const fromAgent: string[] = [];
   let stopped = false;
   let spawnedAccount = false;
   let leasedAccount = false;
@@ -103,6 +117,8 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
   let switchModel: (spec: string) => Promise<void> = async () => {};
 
   let attachTimer: ReturnType<typeof setTimeout> | undefined;
+  // The "Privateer agents" token, when this agent has the tools (deps.fleet).
+  const fleetToken = deps.fleet?.register({ termId, name: "Privateer", cwd, private: deps.private === true });
   let lifeTimer: ReturnType<typeof setTimeout> | undefined;
 
   // Files the app sends down mid-session, keyed by the "#n" ref save_attachment writes
@@ -122,6 +138,8 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
   const stop = async (): Promise<void> => {
     if (stopped) return;
     stopped = true;
+    if (fleetToken) { try { deps.fleet?.drop(fleetToken); } catch { /* gone */ } }
+    try { deps.child?.report({ ended: true }); } catch { /* the fleet's problem */ }
     // Hand the closing answer over BEFORE tearing anything down. Best-effort by
     // design: no answer (nothing ever ran, or the model only used tools) means
     // nothing to deliver, and a delivery failure must never block teardown.
@@ -170,6 +188,7 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
       return;
     }
     turnActive = true;
+    try { deps.child?.report({ running: true }); } catch { /* the fleet's problem */ }
     let failure: string | undefined;
     lastAnswer = "";   // keep the CLOSING answer, not the whole session
     turnErrored = false;
@@ -200,6 +219,7 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
       deps.log(`live task ${termId} turn error: ${failure}`);
     } finally {
       turnActive = false;
+      try { deps.child?.report({ running: false, answer: lastAnswer.trim(), failed: !!failure }); } catch { /* the fleet's problem */ }
       bridge.settleTurn(failure);
     }
   };
@@ -241,7 +261,7 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
       // The session's transcript, so an app back from sleep catches up (transcriptSnapshot.ts).
       {
         let entries: SnapshotEntry[] = [];
-        try { entries = transcriptSnapshot(session?.sessionManager?.getBranch?.() ?? []); } catch { /* no session yet */ }
+        try { entries = markAgentPrompts(transcriptSnapshot(session?.sessionManager?.getBranch?.() ?? []), fromAgent); } catch { /* no session yet */ }
         relay?.sendSnapshot(entries, { full: entries.length > 0, running: turnActive });
       }
       // cwd rides along here (and nowhere else — see RelayClient.sendContext): this
@@ -261,6 +281,7 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
     onAttachment: (file) => sinceLastPrompt.push(attachments.register(file)),
     onTerminate: () => void stop(),
     onStatus: (t) => deps.log(`live task ${termId}: ${t}`),
+    ...(deps.child ? { holdApprovals: { onWaiting: (waiting: boolean) => deps.child?.report({ waiting }) } } : {}),
   });
 
   const gate: GateController = {
@@ -303,6 +324,7 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
         kind: "live-task",
         gate,
         relayFiles: { bridge, attachments },
+        ...(fleetToken ? { agents: fleetAccess(fleetToken) } : {}),
       })) as any),
     },
   });
@@ -421,13 +443,31 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
   // so the harbor reports task_spawn_error instead of pointing the app at a dead terminal.
   await relay.awaitRegistered(REGISTER_TIMEOUT_MS);
 
-  // Reap if nobody ever attaches, and cap the absolute lifetime regardless.
-  attachTimer = setTimeout(() => { if (!attached) void stop(); }, ATTACH_GRACE_MS);
+  // Reap if nobody ever attaches, and cap the absolute lifetime regardless. One another
+  // agent started works before anyone opens it: its task goes in now, through the
+  // bridge so it counts as a driven turn.
+  if (deps.child) {
+    if (spec.prompt && spec.prompt.trim() && !initialPromptSent) {
+      initialPromptSent = true;
+      fromAgent.push(spec.prompt);
+      bridge.callbacks.onPrompt(spec.prompt);
+    }
+  } else {
+    attachTimer = setTimeout(() => { if (!attached) void stop(); }, ATTACH_GRACE_MS);
+  }
   lifeTimer = setTimeout(() => void stop(), MAX_LIFETIME_MS);
   } catch (err) {
     await stop(); // revoke the account child session + close the relay before propagating
     throw err;
   }
 
-  return { termId, label, stop };
+  return {
+    termId,
+    label,
+    stop,
+    send: (text: string) => {
+      if (deps.child) fromAgent.push(text);
+      bridge.callbacks.onPrompt(text);
+    },
+  };
 }

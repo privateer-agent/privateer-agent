@@ -40,7 +40,11 @@ export type IpcRequest =
   | { cmd: "pause"; idOrName: string }
   | { cmd: "resume"; idOrName: string }
   | { cmd: "run-now"; idOrName: string }
-  | { cmd: "reload" };
+  | { cmd: "reload" }
+  // An agent starting, listing, messaging or stopping agents of its own (fleet/fleet.ts).
+  // `token` is the one the harbor gave that agent; `register` (no token) is how an agent
+  // that isn't one of the harbor's own (a desktop window, a terminal) gets one.
+  | { cmd: "fleet"; token?: string; op: string; args?: unknown };
 
 /**
  * Why a harbor isn't on the relay, as a code rather than a sentence.
@@ -93,6 +97,9 @@ export interface IpcResponse {
   uptimeSec?: number;
   // Relay reachability for `status` — see RelayStatus.
   relay?: RelayStatus;
+  // `fleet`: the answer for the model in words, and the same in structure.
+  text?: string;
+  data?: unknown;
 }
 
 export type IpcHandler = (req: IpcRequest) => Promise<IpcResponse> | IpcResponse;

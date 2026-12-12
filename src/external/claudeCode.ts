@@ -36,6 +36,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { emptyUsage, addUsage, type EngineEvent, type UsageTotals } from "../engine/events.ts";
 import type { AgentCommand, AgentControls, AgentModelChoice, DriverHooks, ExternalDriver, ExternalUi, SwitchableDriver } from "./types.ts";
 import { stopProcessTree, treeSpawnOptions } from "./processTree.ts";
+import { claudeMcpConfig, type FleetAccess } from "../fleet/expose.ts";
 
 const MAX_TOOL_TEXT = 64 * 1024;
 const STDERR_TAIL = 4000;
@@ -69,6 +70,8 @@ export interface ClaudeCodeOptions {
   spawnImpl?: typeof spawn;
   /** The environment the child inherits from: the user's, from before Privateer loaded anything. */
   baseEnv?: NodeJS.ProcessEnv;
+  /** The "Privateer agents" tools, as an MCP server beside the user's own (fleet/expose.ts). */
+  fleet?: FleetAccess;
 }
 
 /** The child's environment: the user's, minus Privateer's and minus a parent Claude Code's markers. */
@@ -273,7 +276,9 @@ export class ClaudeCodeDriver implements ExternalDriver, SwitchableDriver {
   async start(): Promise<void> {
     const env = claudeChildEnv(this.opts.baseEnv ?? process.env);
     const bin = this.opts.bin ?? "claude";
-    const child = (this.opts.spawnImpl ?? spawn)(bin, [...CLAUDE_CODE_ARGS, ...(this.opts.args ?? [])], {
+    // --mcp-config ADDS to the user's servers (no --strict-mcp-config).
+    const fleetArgs = this.opts.fleet ? ["--mcp-config", claudeMcpConfig(this.opts.fleet)] : [];
+    const child = (this.opts.spawnImpl ?? spawn)(bin, [...CLAUDE_CODE_ARGS, ...fleetArgs, ...(this.opts.args ?? [])], {
       cwd: this.opts.cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],

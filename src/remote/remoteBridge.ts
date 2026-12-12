@@ -207,13 +207,27 @@ export interface RemoteBridgeConfig {
   // A file finished transferring down from the app. The owner registers it (e.g. into
   // an AttachmentStore) so the save_attachment tool can persist it.
   onAttachment?: (file: RemoteAttachment) => void;
+  // An agent another agent started (fleet/fleet.ts): it runs before anyone opens it, so
+  // an approval asked with nobody attached is HELD (sent when someone attaches, with a
+  // content-free push meanwhile) instead of denied, and a controller leaving doesn't deny
+  // what is open. Still fail-closed: nothing is ever approved without an answer, and a
+  // hold nobody answers within holdMs is denied.
+  holdApprovals?: {
+    holdMs?: number;
+    // Approvals are waiting (or no longer are), for the agent's status.
+    onWaiting?: (waiting: boolean) => void;
+  };
 }
+
+const approvalHoldMs = (): number => Number(process.env.PRIVATEER_APPROVAL_HOLD_MS) || 60 * 60_000;
 
 export class RemoteBridge {
   private relay?: RelayLike;
   private remote = false;
   private noQuarter = noQuarterActive();
   private readonly pending = new Map<string, (d: AskOutcome) => void>();
+  // holdApprovals only: each open approval's request, re-sent to a controller that attaches.
+  private readonly heldReqs = new Map<string, PermissionRequest>();
   // Open questions keep their request so a reattaching app can be sent them again.
   private readonly pendingSelects = new Map<string, { resolve: (v: string | null) => void; req: SelectRequest }>();
   private readonly pendingInputs = new Map<string, { resolve: (v: string | null) => void; req: InputRequest }>();
@@ -261,6 +275,7 @@ export class RemoteBridge {
   /** Release what outlives a socket. Safe to call twice. */
   dispose(): void {
     this.unwatchPrivacy();
+    this.rejectAllPending();
     if (this.questionGrace) clearTimeout(this.questionGrace);
     this.questionGrace = undefined;
     this.relay = undefined;
@@ -344,6 +359,7 @@ export class RemoteBridge {
     onChannelsList: () => {},
     // The outside agents a machine can start are the harbor's to list.
     onOutsideAgentsList: () => {},
+    onHarnessSignInRequest: () => {},
     onChannelsSave: () => {},
     onChannelsRemove: () => {},
     // MCP connectors, like channels, are managed on the harbor (the host that runs the
@@ -427,6 +443,7 @@ export class RemoteBridge {
       // terminal to say what is still being asked. Re-send under the SAME ids, so an
       // answer to the earlier frame (one that was in flight across the blip) still lands.
       this.resendOpenQuestions();
+      for (const [id, req] of this.heldReqs) this.relay?.requestApproval(id, req);
       this.cfg.onControllerAttached?.();
     },
     // The app left while we're still running. Same posture as a dropped socket: stop
@@ -436,7 +453,8 @@ export class RemoteBridge {
     // `remote`) survives the departure.
     onControllerDetached: () => {
       this.remote = false;
-      this.rejectAllPending();
+      if (!this.cfg.holdApprovals) this.rejectAllPending();
+      else if (this.pending.size) requestAttentionPush();
       this.holdOpenQuestions();
       if (this.hasOpenQuestion()) this.questionUnwatched();
       this.cfg.onControllerDetached?.();
@@ -448,15 +466,18 @@ export class RemoteBridge {
     onStatus: (text) => this.cfg.onStatus?.(text),
     onDisconnected: () => {
       this.remote = false;
-      // Any approval waiting on a now-gone controller fails closed.
-      this.rejectAllPending();
+      // Any approval waiting on a now-gone controller fails closed (held ones wait for
+      // the socket to come back).
+      if (!this.cfg.holdApprovals) this.rejectAllPending();
       this.holdOpenQuestions();
     },
   };
 
   // ── gate hooks (passed into the GateController) ─────────────────────────────
 
-  getRemote = (): boolean => this.remote;
+  // holdApprovals: always remote. There is no keyboard here, and an approval asked while
+  // nobody is attached waits for them rather than going to a local prompt that denies.
+  getRemote = (): boolean => this.remote || !!this.cfg.holdApprovals;
   getNoQuarter = (): boolean => this.noQuarter || noQuarterActive();
 
   /** True while the privacy filter is disabled for this session (`/privacy off`). */
@@ -466,6 +487,7 @@ export class RemoteBridge {
   // allow/deny. Fail closed if no controller, on abort, or on disconnect. (The gate
   // also wraps this in its own timeout, so a silent app can't wedge the turn.)
   remoteAsk = (req: PermissionRequest, signal?: AbortSignal): Promise<AskOutcome> => {
+    if (this.cfg.holdApprovals) return this.holdAsk(req, signal);
     if (!this.relay || !this.relay.isConnected()) return Promise.resolve("deny");
     const id = randomUUID();
     return new Promise<AskOutcome>((resolve) => {
@@ -483,6 +505,37 @@ export class RemoteBridge {
       this.relay!.requestApproval(id, req);
     });
   };
+
+  // remoteAsk for holdApprovals: ask now if someone is there, else hold until someone is.
+  private holdAsk(req: PermissionRequest, signal?: AbortSignal): Promise<AskOutcome> {
+    if (!this.relay) return Promise.resolve("deny");
+    const id = randomUUID();
+    const hold = this.cfg.holdApprovals!;
+    return new Promise<AskOutcome>((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const onAbort = () => settle("deny");
+      const settle = (d: AskOutcome) => {
+        if (!this.pending.has(id)) return;
+        this.pending.delete(id);
+        this.heldReqs.delete(id);
+        if (timer) clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        if (!this.pending.size) hold.onWaiting?.(false);
+        resolve(d);
+      };
+      this.pending.set(id, settle);
+      this.heldReqs.set(id, req);
+      if (signal) {
+        if (signal.aborted) return onAbort();
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      timer = setTimeout(() => settle("deny"), hold.holdMs ?? approvalHoldMs());
+      timer.unref?.();
+      hold.onWaiting?.(true);
+      if (this.relay!.isConnected() && this.relay!.hasController?.() !== false) this.relay!.requestApproval(id, req);
+      else requestAttentionPush();
+    });
+  }
 
   // Surface a one-line notice in the app's feed (command feedback).
   sendNotice(text: string): void {
@@ -617,6 +670,14 @@ export class RemoteBridge {
   // Is a controller actually reachable right now? (Relay socket open.)
   isConnected(): boolean {
     return !!this.relay?.isConnected();
+  }
+
+  // Someone has this session open in the app. A relay that can't tell counts as yes,
+  // the same reading settleTurn makes. sendFile checks it: with nobody attached the
+  // server drops the file's frames, and the agent would report a send that never landed.
+  hasController(): boolean {
+    if (!this.relay?.isConnected()) return false;
+    return this.relay.hasController ? this.relay.hasController() : true;
   }
 
   // Stream a file up to the connected app (the send_file_to_client tool).
@@ -841,8 +902,9 @@ export class RemoteBridge {
   }
 
   private rejectAllPending(): void {
-    for (const resolve of this.pending.values()) resolve("deny");
+    for (const resolve of [...this.pending.values()]) resolve("deny");
     this.pending.clear();
+    this.heldReqs.clear();
     // Selects and text prompts are deliberately NOT failed here — see holdOpenQuestions.
     // A save whose controller vanished mid-flight is NOT reported as failed-and-done:
     // the app may have encrypted and stored the artifact before its socket dropped, and

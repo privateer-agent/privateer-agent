@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { transcriptSnapshot } from "../src/remote/transcriptSnapshot.ts";
+import { transcriptSnapshot, pickSnapshotEntries, markAgentPrompts } from "../src/remote/transcriptSnapshot.ts";
+import type { SnapshotEntry } from "../src/remote/transcriptSnapshot.ts";
 
 // What a reattaching app is sent instead of a lone "connected" notice: the session's
 // branch, projected into the live feed's entry kinds so its stale copy can be replaced.
@@ -49,4 +50,61 @@ test("a compaction drops what came before it; blank and redacted text is skipped
 test("a failed model call leaves its error in the transcript", () => {
   const out = transcriptSnapshot([msg({ role: "assistant", content: [], stopReason: "error", errorMessage: "429 rate limited" })]);
   assert.deepEqual(out, [{ kind: "notice", text: "⚠ 429 rate limited" }]);
+});
+
+// A catch-up snapshot keeps the CONVERSATION, not just the newest entries: one working
+// turn's tool calls used to fill the 80-entry window, so a device opening the agent saw
+// the tail of an answer with no prompt, and its chat could never align on a prompt again.
+const size = (e: { kind: string; text?: string }) => JSON.stringify(e).length;
+const busyTurn = (n: number, q: string) => [
+  { kind: "you", text: q },
+  ...Array.from({ length: n }, (_, i) => ({ kind: i % 2 ? "tool" : "reasoning", text: `step ${i}` })),
+  { kind: "assistant", text: `done with ${q}` },
+];
+
+test("pickSnapshotEntries: tool-heavy turns don't push the prompts out", () => {
+  const all = [...busyTurn(120, "first"), ...busyTurn(120, "second")];
+  const out = pickSnapshotEntries(all, size, { budget: 160 * 1024 });
+  const talk = out.filter((e) => e.kind === "you" || e.kind === "assistant").map((e) => e.text);
+  assert.deepEqual(talk, ["first", "done with first", "second", "done with second"]);
+  assert.equal(out.filter((e) => e.kind !== "you" && e.kind !== "assistant").length, 80, "detail for the newest 80");
+  assert.equal(out[out.length - 1].text, "done with second", "oldest first, newest last");
+  // The kept detail is the newest: all of it belongs to the second turn.
+  const second = out.findIndex((e) => e.text === "second");
+  assert.ok(out.slice(0, second).every((e) => e.kind === "you" || e.kind === "assistant"));
+});
+
+test("pickSnapshotEntries: the budget drops the OLDEST conversation first, detail that doesn't fit is skipped", () => {
+  const all = [{ kind: "you", text: "old" }, { kind: "assistant", text: "x".repeat(500) },
+    { kind: "you", text: "new" }, { kind: "tool", text: "y".repeat(400) }, { kind: "assistant", text: "answer" }];
+  const out = pickSnapshotEntries(all, size, { budget: 120 });
+  assert.deepEqual(out.map((e) => e.text), ["new", "answer"]);
+});
+
+test("pickSnapshotEntries: a short transcript comes back whole and in order", () => {
+  const all = busyTurn(4, "q");
+  assert.deepEqual(pickSnapshotEntries(all, size, { budget: 160 * 1024 }), all);
+});
+
+test("markAgentPrompts: the task another agent gave is marked, the person's own prompts are not", () => {
+  const task = "Introduce yourself and list the working directory.";
+  const entries: SnapshotEntry[] = [
+    { kind: "you" as const, text: task },
+    { kind: "assistant" as const, text: "I'm a test agent." },
+    { kind: "you" as const, text: "thanks, now read README" },
+    { kind: "you" as const, text: "Check the tests too.\n\n[Files attached from the app: #1 a.txt (text/plain).]" },
+  ];
+  const out = markAgentPrompts(entries, [task, "Check the tests too."]);
+  assert.deepEqual(out.map((e) => e.from ?? null), ["agent", null, null, "agent"]);
+  // A new array; the input is left alone.
+  assert.equal(entries[0].from, undefined);
+});
+
+test("markAgentPrompts: each sent prompt marks one entry, the oldest it fits", () => {
+  const entries: SnapshotEntry[] = [
+    { kind: "you" as const, text: "go" },
+    { kind: "you" as const, text: "go" },
+  ];
+  assert.deepEqual(markAgentPrompts(entries, ["go"]).map((e) => e.from ?? null), ["agent", null]);
+  assert.deepEqual(markAgentPrompts(entries, []).map((e) => e.from ?? null), [null, null]);
 });

@@ -26,7 +26,8 @@ import { resolveDefaultModel } from "../providers/defaultModel.ts";
 import { RelayClient, type TaskSpec } from "../remote/relayClient.ts";
 import { createLiveTaskSession, type LiveTaskHandle } from "../remote/liveTaskSession.ts";
 import { expandSpawnCwd, harborDefaultCwd, listFolders } from "../remote/folderBrowse.ts";
-import { resolveAgent } from "../external/catalog.ts";
+import { resolveAgent, listAgentsForApp, allAgents } from "../external/catalog.ts";
+import { AgentFleet, PRIVATEER_HARNESS, type ChildRequest, type SpawnedChild, type FleetParent } from "../fleet/fleet.ts";
 import { makeRoutinesControl } from "../remote/routinesControl.ts";
 import { makeChannelsControl } from "../remote/channelsControl.ts";
 import { makeMcpControl, mergeSealedMcpSecrets } from "../remote/mcpControl.ts";
@@ -293,6 +294,23 @@ export class Harbor {
   // Live, app-drivable sessions spawned on demand (task_spawn). Each has its OWN relay
   // terminal (task-<uuid>); the harbor just keeps handles so it can reap them on shutdown.
   private readonly liveTasks = new Map<string, LiveTaskHandle>();
+  // Agents that agents start (fleet/fleet.ts): every live agent this harbor runs gets the
+  // "Privateer agents" tools through this, and so does a desktop window (`fleet register`
+  // over harbor.sock). What it starts is a live agent like any other, minus the
+  // task_spawned announcement (the app finds it in its list; it didn't ask for it).
+  private readonly fleet = new AgentFleet({
+    spawn: (req) => this.startFleetChild(req),
+    harnesses: async () => {
+      const { userShellEnv } = await import("../external/userShellEnv.ts");
+      const aliases = new Map(allAgents().map((d) => [d.kind, d.aliases]));
+      return listAgentsForApp(await userShellEnv()).map((a) => ({ id: a.kind, name: a.name, installed: a.installed, aliases: aliases.get(a.kind) }));
+    },
+    log,
+  });
+  private readonly fleetRegistrar = {
+    register: (p: FleetParent) => this.fleet.registerParent(p),
+    drop: (token: string) => this.fleet.dropParent(token),
+  };
   // The one account inference session every concurrent run shares — see accountLease.ts.
   private readonly account = createAccountLease({
     mint: async () => {
@@ -473,8 +491,13 @@ export class Harbor {
           const auth = authorizeControl(routineRelayId(), "dirs_list", { path }, sig, ts, { strict: controlRequiresFreshTs("dirs_list") });
           if (!auth.ok) { this.relay?.sendDirsResult(id, { ok: false, error: auth.message ?? "Refused." }); return; }
           this.markActivity();
-          const res = listFolders(path);
-          this.relay?.sendDirsResult(id, res.ok ? { ok: true, ...res.listing } : res);
+          // Async: a macOS consent prompt can hold the read for as long as nobody is at
+          // the Mac, and the harbor must keep answering (and the prompt watch keep
+          // telling the phone) meanwhile.
+          void listFolders(path).then(
+            (res) => this.relay?.sendDirsResult(id, res.ok ? { ok: true, ...res.listing } : res),
+            () => this.relay?.sendDirsResult(id, { ok: false, error: "Couldn't read that folder." }),
+          );
         },
         // Channel management from the app. `save` has its own signed verify (it also
         // carries sealed secrets — applyChannelSave); `remove` is account-signed here
@@ -482,6 +505,7 @@ export class Harbor {
         // re-pushes the list.
         onChannelsList: () => this.pushChannels(),
         onOutsideAgentsList: () => this.pushOutsideAgents(),
+        onHarnessSignInRequest: (kind) => this.fileHarnessSignIn(kind),
         onChannelsSave: (draft, sealedSecrets, sig, ts) => this.pushChannels(this.applyChannelSave(draft, sealedSecrets, sig, ts)),
         onChannelsRemove: (platform, sig, ts) => this.pushChannels(this.guardControl("channels_remove", { platform }, sig, ts, () => this.channels.remove(platform as any).message)),
         // MCP connector management from the app. `save` has its own signed verify (it
@@ -548,12 +572,26 @@ export class Harbor {
     void (async () => {
       try {
         const { userShellEnv } = await import("../external/userShellEnv.ts");
-        const { listAgentsForApp } = await import("../external/catalog.ts");
-        this.relay?.sendOutsideAgents(listAgentsForApp(await userShellEnv()));
+        const { listAgentsForAppWithSignIn } = await import("../external/catalog.ts");
+        this.relay?.sendOutsideAgents(await listAgentsForAppWithSignIn(await userShellEnv()));
       } catch (e) {
         log(`couldn't list outside agents: ${(e as Error).message}`);
       }
     })();
+  }
+
+  // The phone asked for an outside agent to be signed in on this computer
+  // (external/signIn.ts): file it for the desktop app, which asks the person there.
+  private fileHarnessSignIn(kind: string): void {
+    if (isHosted()) { this.relay?.sendHarnessSignInAck(kind, false, false); return; }
+    void (async () => {
+      const def = resolveAgent(kind);
+      if (!def) { this.relay?.sendHarnessSignInAck(kind, false, false); return; }
+      const { fileSignInRequest } = await import("../external/signIn.ts");
+      const r = fileSignInRequest(def);
+      log(`sign-in asked for ${def.name} from the app (${r.filed ? "filed" : "couldn't file"}; desktop app ${r.desktop ? "open" : "not open"})`);
+      this.relay?.sendHarnessSignInAck(def.kind, r.filed, r.desktop);
+    })().catch(() => this.relay?.sendHarnessSignInAck(kind, false, false));
   }
 
   // Push the current routines list to an attached controller (its routines
@@ -1194,34 +1232,7 @@ export class Harbor {
     if (spec.agent) return this.spawnExternal(spec);
     void (async () => {
       try {
-        const handle = await createLiveTaskSession(spec, {
-          defaultModel: loadHarborConfig().defaultModel,
-          private: spec.private === true,
-          parseSpec,
-          log,
-          account: this.account,
-          onClosed: (id) => this.liveTasks.delete(id),
-          // A live spawn's feed lives only in the attached app; when the session ends
-          // (closed, reaped, or timed out) its answer would otherwise be gone. Seal the
-          // closing one to the outbox like a submitted task's, so the app's inbox holds
-          // every agent result, not just the unattended ones. Same queue-on-failure path.
-          onResult: ({ title, status, content, termId }) => {
-            void (async () => {
-              const at = new Date().toISOString();
-              const body = redactText(content, collectSecrets(loadHarborConfig().providers));
-              // An empty-prompt spawn (a bare agent to drive) packs to no source at all
-              // — cloudOutbox drops it rather than shipping an empty object.
-              // The model it actually ran: a spawn that named none ran the harbor default.
-              const model = spec.model && spec.model.trim() ? spec.model : loadHarborConfig().defaultModel;
-              // termId: the app's Follow up reopens the chat that drove this session.
-              const source: OutboxSource = { prompt: spec.prompt, cwd: spec.cwd, model, termId };
-              if (!(await this.postOutbox(title, at, status, body, "task", [], source))) {
-                addPendingCloud({ routine: title, at, status, content: body, kind: "task", source });
-              }
-            })();
-          },
-        });
-        this.liveTasks.set(handle.termId, handle);
+        const handle = await this.createLiveTask(spec);
         this.relay?.sendTaskSpawned(handle.termId, handle.label);
         log(`live task spawned: ${handle.termId} (${handle.label})`);
       } catch (e) {
@@ -1238,6 +1249,41 @@ export class Harbor {
     return `Spawning a live session "${title}" — it'll open in your app in a moment.`;
   }
 
+  // One live Privateer agent: the app's spawn (it gets the agents tools) or one another
+  // agent started (`child`: no tools of its own, see fleet/fleet.ts).
+  private async createLiveTask(spec: TaskSpec, child?: { report: ChildRequest["report"] }): Promise<LiveTaskHandle> {
+    const handle = await createLiveTaskSession(spec, {
+      defaultModel: loadHarborConfig().defaultModel,
+      private: spec.private === true,
+      parseSpec,
+      log,
+      account: this.account,
+      ...(child ? { child } : { fleet: this.fleetRegistrar }),
+      onClosed: (id) => this.liveTasks.delete(id),
+      // A live spawn's feed lives only in the attached app; when the session ends
+      // (closed, reaped, or timed out) its answer would otherwise be gone. Seal the
+      // closing one to the outbox like a submitted task's, so the app's inbox holds
+      // every agent result, not just the unattended ones. Same queue-on-failure path.
+      onResult: ({ title, status, content, termId }) => {
+        void (async () => {
+          const at = new Date().toISOString();
+          const body = redactText(content, collectSecrets(loadHarborConfig().providers));
+          // An empty-prompt spawn (a bare agent to drive) packs to no source at all
+          // — cloudOutbox drops it rather than shipping an empty object.
+          // The model it actually ran: a spawn that named none ran the harbor default.
+          const model = spec.model && spec.model.trim() ? spec.model : loadHarborConfig().defaultModel;
+          // termId: the app's Follow up reopens the chat that drove this session.
+          const source: OutboxSource = { prompt: spec.prompt, cwd: spec.cwd, model, termId };
+          if (!(await this.postOutbox(title, at, status, body, "task", [], source))) {
+            addPendingCloud({ routine: title, at, status, content: body, kind: "task", source });
+          }
+        })();
+      },
+    });
+    this.liveTasks.set(handle.termId, handle);
+    return handle;
+  }
+
   // Start ANOTHER vendor's agent (a built-in, a preset ACP agent, or one the person added
   // on this computer: external/catalog.ts) on its own relay
   // terminal, the same session `privateer external <agent>` runs in a terminal
@@ -1250,52 +1296,87 @@ export class Harbor {
     const def = resolveAgent(spec.agent ?? "");
     void (async () => {
       try {
-        if (!def) throw new Error(`this computer's Privateer doesn't know an agent called "${spec.agent}". Update it, or pick another agent.`);
-        const kind = def.kind;
-        const cwd = expandSpawnCwd(spec.cwd, harborDefaultCwd());
-        const { userShellEnv } = await import("../external/userShellEnv.ts");
-        const { startExternalAgent } = await import("../external/host.ts");
-        const baseEnv = await userShellEnv();
-        const name = def.name;
-        const title = spec.title && spec.title.trim() ? spec.title.trim() : "";
-        const session = await startExternalAgent({
-          kind,
-          cwd,
-          label: title ? `${name}: ${title}`.slice(0, 60) : name,
-          baseEnv,
-          userAgentDir: baseEnv.PI_CODING_AGENT_DIR,
-          startedBy: "app",
-          private: spec.private === true,
-          initialPrompt: spec.prompt,
-          attachGraceMs: 180_000,
-          idleReapMs: 30 * 60_000,
-          log: (line) => log(`external ${kind}: ${line.replace(/\x1b\[[0-9;]*m/g, "")}`),
-          onClosed: (id) => this.liveTasks.delete(id),
-          onResult: ({ title: t, status, content, model, termId }) => {
-            void (async () => {
-              const at = new Date().toISOString();
-              const body = redactText(content, collectSecrets(loadHarborConfig().providers));
-              // Which agent answered, so the app's Inbox shows its mark (and the model
-              // it reported, when it said).
-              const source: OutboxSource = { prompt: spec.prompt, cwd: spec.cwd, agent: kind, termId, ...(model ? { model } : {}) };
-              if (!(await this.postOutbox(t, at, status, body, "task", [], source))) {
-                addPendingCloud({ routine: t, at, status, content: body, kind: "task", source });
-              }
-            })();
-          },
-        });
-        this.liveTasks.set(session.termId, { termId: session.termId, label: session.label, stop: () => session.stop() });
+        const session = await this.createExternal(spec);
         this.relay?.sendTaskSpawned(session.termId, session.label);
         log(`outside agent spawned: ${session.termId} (${session.label})`);
       } catch (e) {
         const reason = (e as Error).message;
         log(`Couldn't start an outside agent: ${reason}`);
-        this.relay?.sendTaskSpawnError(reason);
+        // Not signed in to its own vendor: the app offers to sign it in on this computer.
+        this.relay?.sendTaskSpawnError(reason, (e as { signIn?: string }).signIn);
         this.relay?.sendNotice(`Couldn't start the agent: ${reason}`);
       }
     })();
     const shown = def?.name ?? spec.agent;
     return `Starting ${shown} on this computer — it'll open in your app in a moment.`;
+  }
+
+  // One outside agent: the app's spawn (it gets the agents tools) or one another agent
+  // started (`child`: runs its task at once, isn't reaped for nobody opening it, and gets
+  // only send_file_to_app, see fleet/fleet.ts).
+  private async createExternal(spec: TaskSpec, child?: { report: ChildRequest["report"] }): Promise<{ termId: string; label: string; stop: () => Promise<void>; send: (text: string) => void }> {
+    const def = resolveAgent(spec.agent ?? "");
+    if (!def) throw new Error(`this computer's Privateer doesn't know an agent called "${spec.agent}". Update it, or pick another agent.`);
+    const kind = def.kind;
+    const cwd = expandSpawnCwd(spec.cwd, harborDefaultCwd());
+    const { userShellEnv } = await import("../external/userShellEnv.ts");
+    const { startExternalAgent } = await import("../external/host.ts");
+    const baseEnv = await userShellEnv();
+    const name = def.name;
+    const title = spec.title && spec.title.trim() ? spec.title.trim() : "";
+    const session = await startExternalAgent({
+      kind,
+      cwd,
+      label: title ? `${name}: ${title}`.slice(0, 60) : name,
+      baseEnv,
+      userAgentDir: baseEnv.PI_CODING_AGENT_DIR,
+      startedBy: "app",
+      private: spec.private === true,
+      initialPrompt: spec.prompt,
+      // A child gets the registrar too, for send_file_to_app alone (host.ts).
+      fleet: this.fleetRegistrar,
+      ...(child
+        ? { child, idleReapMs: 2 * 60 * 60_000 }
+        : { attachGraceMs: 180_000, idleReapMs: 30 * 60_000 }),
+      log: (line) => log(`external ${kind}: ${line.replace(/\x1b\[[0-9;]*m/g, "")}`),
+      onClosed: (id) => this.liveTasks.delete(id),
+      onResult: ({ title: t, status, content, model, termId }) => {
+        void (async () => {
+          const at = new Date().toISOString();
+          const body = redactText(content, collectSecrets(loadHarborConfig().providers));
+          // Which agent answered, so the app's Inbox shows its mark (and the model
+          // it reported, when it said).
+          const source: OutboxSource = { prompt: spec.prompt, cwd: spec.cwd, agent: kind, termId, ...(model ? { model } : {}) };
+          if (!(await this.postOutbox(t, at, status, body, "task", [], source))) {
+            addPendingCloud({ routine: t, at, status, content: body, kind: "task", source });
+          }
+        })();
+      },
+    });
+    const handle = { termId: session.termId, label: session.label, stop: () => session.stop(), send: (text: string) => session.send(text) };
+    this.liveTasks.set(session.termId, handle);
+    return handle;
+  }
+
+  // An agent another agent asked for (fleet/fleet.ts). Private when the asking agent is.
+  private async startFleetChild(req: ChildRequest): Promise<SpawnedChild> {
+    const spec: TaskSpec = {
+      prompt: req.task,
+      cwd: req.cwd,
+      ...(req.title ? { title: req.title } : {}),
+      ...(req.model ? { model: req.model } : {}),
+      ...(req.private ? { private: true } : {}),
+      ...(req.harness !== PRIVATEER_HARNESS ? { agent: req.harness } : {}),
+    };
+    const child = { report: req.report };
+    const handle = spec.agent ? await this.createExternal(spec, child) : await this.createLiveTask(spec, child);
+    log(`agent started by ${req.parentName}: ${handle.termId} (${handle.label})`);
+    return {
+      termId: handle.termId,
+      label: handle.label,
+      send: (text) => handle.send?.(text),
+      stop: () => handle.stop(),
+    };
   }
 
   // Run a saved workflow graph to completion (workflows_run / the injected runNow). The
@@ -1550,6 +1631,18 @@ export class Harbor {
         upsertRoutine({ ...r, enabled, nextRun: nr });
         if (enabled) this.syncRelay();
         return { ok: true, message: `${enabled ? "resumed" : "paused"} "${r.name}"`, routines: loadRoutines() };
+      }
+      case "fleet": {
+        // An agent that isn't one of ours (a desktop window) asking for the tools.
+        if (req.op === "register") {
+          const a = (req.args ?? {}) as { name?: unknown; cwd?: unknown; private?: unknown };
+          const cwd = typeof a.cwd === "string" && a.cwd ? a.cwd : harborDefaultCwd();
+          const name = typeof a.name === "string" && a.name ? a.name.slice(0, 40) : "Privateer";
+          const token = this.fleet.registerParent({ termId: "local", name, cwd, private: a.private !== false });
+          return { ok: true, data: { token } };
+        }
+        const res = await this.fleet.handle(typeof req.token === "string" ? req.token : "", req.op, req.args);
+        return { ok: res.ok, text: res.text, data: res.data };
       }
       case "run-now": {
         const r = findRoutine(loadRoutines(), req.idOrName);

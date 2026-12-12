@@ -66,6 +66,10 @@ export class HeadlessAppApprover {
       onPrompt: () => bridge.sendNotice("This terminal is a headless run waiting for approvals only — it can't take a prompt."),
       onCommand: () => bridge.sendNotice("This terminal is a headless run waiting for approvals only — it can't run commands."),
       onControllerDetached: () => this.departures++,
+      // The app ended this terminal from one of its agent lists: cut the relay so the
+      // NEXT question fails closed at once instead of re-attaching and pinging the app
+      // the user just closed. A pending ask settles as a deny (bridge dispose).
+      onTerminate: () => this.close(),
     });
     this.bridge = bridge;
     this.relay = this.opts.makeRelay(bridge.callbacks);

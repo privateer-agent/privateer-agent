@@ -29,6 +29,7 @@
 // sent when the turn ends, and the app sees one turn for the lot.
 
 import { spawn, type ChildProcess } from "node:child_process";
+import { acpMcpServer, type FleetAccess } from "../fleet/expose.ts";
 import { emptyUsage, type EngineEvent, type UsageTotals } from "../engine/events.ts";
 import type { AgentCommand, AgentControls, AgentModelChoice, DriverHooks, ExternalDriver, ExternalKind, ExternalUi, SwitchableDriver } from "./types.ts";
 import { stopProcessTree, treeSpawnOptions } from "./processTree.ts";
@@ -67,6 +68,8 @@ export interface AcpDriverOptions {
   env?: Record<string, string>;
   /** How to install it, named when the command isn't found. */
   install?: string;
+  /** The "Privateer agents" tools, as an MCP server the agent starts (fleet/expose.ts). */
+  fleet?: FleetAccess;
 }
 
 export function acpChildEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -262,6 +265,7 @@ export class AcpDriver implements ExternalDriver, SwitchableDriver {
   private exited = false;
   private sessionId?: string;
   private _model?: string;
+  private _agentVersion?: string;
   private _commands: AgentCommand[] = [];
   private switches: AcpSwitches = { models: [] };
   // The raw blocks they came from, so an update to one keeps the other.
@@ -280,6 +284,8 @@ export class AcpDriver implements ExternalDriver, SwitchableDriver {
 
   get kind(): ExternalKind { return this.opts.kind; }
   get model(): string | undefined { return this._model; }
+  /** The agent's own version, from initialize's agentInfo (unset when it sent none). */
+  get agentVersion(): string | undefined { return this._agentVersion; }
   get running(): boolean { return this._running; }
   get commands(): AgentCommand[] { return this._commands; }
 
@@ -361,15 +367,21 @@ export class AcpDriver implements ExternalDriver, SwitchableDriver {
     }, START_TIMEOUT_MS);
     if (init.error) throw new Error(`${this.opts.name} refused to start: ${rpcErrorText(init.error)}${this.stderrHint()}`);
     const info = init.result?.agentInfo;
-    if (typeof info?.version === "string" && info.version) this._model = `${this.opts.name} ${info.version}`;
+    if (typeof info?.version === "string" && info.version) {
+      this._agentVersion = info.version;
+      this._model = `${this.opts.name} ${info.version}`;
+    }
 
-    const sess = await this.call("session/new", { cwd: this.opts.cwd, mcpServers: [] }, START_TIMEOUT_MS);
+    const mcpServers = this.opts.fleet ? [acpMcpServer(this.opts.fleet)] : [];
+    const sess = await this.call("session/new", { cwd: this.opts.cwd, mcpServers }, START_TIMEOUT_MS);
     if (sess.error) {
       const why = rpcErrorText(sess.error);
       // Signing in may open a browser or ask questions: that belongs in a terminal on
       // this computer, not on a phone.
-      const signIn = /auth|sign.?in|log.?in|credential/i.test(why) ? ` Run \`${bin}\` once in a terminal on this computer to sign in, then try again.` : "";
-      throw new Error(`${this.opts.name} couldn't open a session: ${why}.${signIn}${this.stderrHint()}`);
+      const needsSignIn = /auth|sign.?in|log.?in|credential/i.test(why);
+      const signIn = needsSignIn ? ` Run \`${bin}\` once in a terminal on this computer to sign in, then try again.` : "";
+      // Marked, so the app can offer to sign it in there (host.ts → task_spawn_error).
+      throw Object.assign(new Error(`${this.opts.name} couldn't open a session: ${why}.${signIn}${this.stderrHint()}`), { signIn: needsSignIn });
     }
     if (typeof sess.result?.sessionId !== "string") throw new Error(`${this.opts.name} opened no session.`);
     this.sessionId = sess.result.sessionId;

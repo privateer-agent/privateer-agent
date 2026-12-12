@@ -27,7 +27,7 @@ import { privacyDisabled } from "../config/privacyDisabled.ts";
 import { authorizeControl } from "./controlAuth.ts";
 import { appSignsFrames, loadAccountSignKey, loadAccountSignPqKey, markAppSignsFrames, pinAccountSignPqKey } from "../crypto/accountTrust.ts";
 import { accountPqPinMessage, verifyMlDsa } from "../crypto/accountVerify.ts";
-import type { SnapshotTool } from "./transcriptSnapshot.ts";
+import { pickSnapshotEntries, type SnapshotTool } from "./transcriptSnapshot.ts";
 import { CARGO_CHUNK_CHARS, type CargoSaveRequest, type CargoSaveResult } from "./cargoSave.ts";
 import {
   LIBRARY_CHUNK_CHARS,
@@ -39,6 +39,7 @@ import {
 import { parseChartResult, type ChartOpRequest, type ChartOpResult } from "./chartOps.ts";
 import { openStoredFilesFrame, type StoredFilesRequest, type StoredFilesResult } from "./storedFiles.ts";
 import { openJsonFromApp, STORED_FILES_SEAL_INFO } from "../crypto/terminalUnseal.ts";
+import { hostPromptWatch, type HostPromptState } from "./hostPrompt.ts";
 
 // Display label for THIS running terminal. Deliberately NON-PII: we do NOT send
 // username@hostname or the working-directory name to the server/controller (the
@@ -98,6 +99,9 @@ function redactSecrets(s: string): string {
 
 // Redact then clip: redaction runs on full text so a secret near the cut isn't
 // missed, then we bound the wire size.
+/** Longest prompt echoed back to the apps (prompt_seen); well under the 256 KB frame cap. */
+const PROMPT_SEEN_MAX = 32 * 1024;
+
 function safe(s: string, max: number): string {
   return clip(redactSecrets(s), max);
 }
@@ -263,6 +267,11 @@ export interface RelayCallbacks {
   // answered with sendOutsideAgents. Also pushed unasked on controller attach. Read-only
   // and names only, like channels_list. Harbor-owned.
   onOutsideAgentsList?: () => void;
+  // The app asked this computer to have someone sign an outside agent in to its own
+  // vendor (external/signIn.ts): the harbor files a request the desktop app shows.
+  // Unsigned on purpose: it runs nothing; a person at the computer presses Sign in.
+  // Answered with sendHarnessSignInAck. Harbor-owned.
+  onHarnessSignInRequest?: (kind: string) => void;
   // The app opened the channels manager — reply with the current channel config
   // (a sendChannels frame). Owned by the harbor, so these only fire on its relay.
   onChannelsList?: () => void;
@@ -444,7 +453,7 @@ function projectEvent(ev: EngineEvent): Record<string, unknown> {
     case "retrying":
       return { type: "retrying", attempt: ev.attempt, max: ev.max, reason: clip(ev.reason, 500) };
     case "error":
-      return { type: "error", error: clip(ev.error, 2000), hint: ev.hint };
+      return { type: "error", error: clip(ev.error, 2000), hint: ev.hint, ...(ev.signIn ? { signIn: clip(ev.signIn, 24) } : {}) };
     case "compacted":
       return { type: "compacted", before: ev.before, after: ev.after };
     case "aborted":
@@ -477,6 +486,9 @@ export class RelayClient {
   // no controller is attached, so without this an unwatched turn writes its answer
   // into a socket nobody is reading. See hasController() and the `handle` note.
   private controllerHere = false;
+  // Unsubscribes from the host prompt watch (hostPrompt.ts); set only while a phone is
+  // attached, so the Mac's window list is watched only while someone could be told.
+  private hostPromptOff: (() => void) | null = null;
   // Current backoff delay for the next unqualified scheduleReconnect(); reset on 'open'.
   private reconnectDelay = RECONNECT_MS;
   // Last refusal reason reported, so a 4xx is logged once instead of on every retry.
@@ -588,6 +600,8 @@ export class RelayClient {
     this.incoming.clear();
     try { this.ws?.close(); } catch (_) { /* ignore */ }
     this.ws = null;
+    this.controllerHere = false;
+    this.syncHostPromptWatch();
   }
 
   private async connect(): Promise<void> {
@@ -654,6 +668,7 @@ export class RelayClient {
         // A dead socket means no controller is reachable, whatever the last
         // attach/detach frame said. Re-learned on the next attach or inbound frame.
         this.controllerHere = false;
+        this.syncHostPromptWatch();
         this.cb.onDisconnected?.();
         // A socket that never opened failed for a reason worth reporting; one that
         // opened and dropped is an ordinary blip the reconnect handles.
@@ -824,6 +839,8 @@ export class RelayClient {
       action?: unknown;
       pqPub?: unknown;
       pop?: unknown;
+      // harness_sign_in_request: the outside agent's id (validated in the case).
+      kind?: unknown;
     };
     try {
       frame = JSON.parse(data.toString());
@@ -837,6 +854,7 @@ export class RelayClient {
     // `controller_attached` is missed by a terminal whose own socket reconnected
     // mid-session. Cleared by `controller_detached` and by a dead socket.
     if (frame.type !== "controller_detached") this.controllerHere = true;
+    this.syncHostPromptWatch();
     switch (frame.type) {
       case "prompt":
         // Forward even an empty/whitespace prompt: a file-only send carries no text,
@@ -844,9 +862,18 @@ export class RelayClient {
         // no-ops a blank prompt that has no attachments, so this stays safe.
         // A prompt runs a turn, and a turn reads this machine's files: once the app is
         // known to sign (appSignsFrames), an unsigned or forged one is refused.
+        // Strict, like `command`: a prompt runs a turn, so a relay replaying the last
+        // signed one (same ts as the watermark) must not run it again. The app makes
+        // its signed ts strictly increasing, so two real sends never share one.
         if (typeof frame.text !== "string") break;
-        if (this.inboundFrame("prompt", { text: frame.text }, frame) === "refused") break;
+        if (this.inboundFrame("prompt", { text: frame.text }, frame, { strict: true }) === "refused") break;
         this.cb.onPrompt(frame.text);
+        // Tell every attached app what was asked, the moment it is taken: a device
+        // watching while another drives saw the answer stream in with no question
+        // above it until the turn ended and the transcript caught it up. The sender
+        // ignores its own (it shows the prompt already). The newest end is kept when
+        // clipped: that is where the person's own words are (after any recap).
+        this.rawSend({ type: "prompt_seen", text: frame.text.length > PROMPT_SEEN_MAX ? frame.text.slice(-PROMPT_SEEN_MAX) : frame.text });
         break;
       case "interrupt":
         this.cb.onInterrupt();
@@ -976,6 +1003,8 @@ export class RelayClient {
       }
       case "controller_attached":
         this.cb.onControllerAttached();
+        // A phone that just arrived hasn't heard about a prompt already on screen.
+        this.resendHostPrompt();
         break;
       // The app's socket went away (closed the app, lost the network, backgrounded
       // long enough for the server's heartbeat to reap it). The relay stays up — the
@@ -985,6 +1014,7 @@ export class RelayClient {
       // masquerade as "nobody is watching".
       case "controller_detached":
         this.controllerHere = false;
+        this.syncHostPromptWatch();
         this.cb.onControllerDetached?.();
         break;
       case "command": {
@@ -1139,6 +1169,9 @@ export class RelayClient {
         break;
       case "outside_agents_list":
         this.cb.onOutsideAgentsList?.();
+        break;
+      case "harness_sign_in_request":
+        if (typeof frame.kind === "string" && /^[a-z0-9][a-z0-9-]{0,23}$/.test(frame.kind)) this.cb.onHarnessSignInRequest?.(frame.kind);
         break;
       case "channels_save":
         if (frame.draft && typeof frame.draft === "object") {
@@ -1340,8 +1373,10 @@ export class RelayClient {
   // Tell the app a live task spawn FAILED (reply to task_spawn), with a short reason, so the
   // spawn screen can stop waiting and show it — a live spawn otherwise has no failure signal
   // and the app would spin until its own timeout. Fire-and-forget over the management relay.
-  sendTaskSpawnError(reason: string): void {
-    this.rawSend({ type: "task_spawn_error", reason: safe(reason, 300) });
+  // `signIn`: the outside agent's kind when it couldn't start because it isn't signed
+  // in to its own vendor (external/signIn.ts); the app offers to sign it in there.
+  sendTaskSpawnError(reason: string, signIn?: string): void {
+    this.rawSend({ type: "task_spawn_error", reason: safe(reason, 300), ...(signIn ? { signIn: signIn.slice(0, 24) } : {}) });
   }
 
   sendEvent(ev: EngineEvent): void {
@@ -1352,9 +1387,10 @@ export class RelayClient {
   }
 
   // Catch-up history sent to a controller on attach. Structured (not markdown) so
-  // the app renders it with the same styling as the live feed. Bounded: last 80
-  // entries, each clipped, and the whole frame kept well under the relay's 256 KB
-  // frame cap by dropping the OLDEST entries first.
+  // the app renders it with the same styling as the live feed. Bounded: each entry
+  // clipped, the conversation kept as far back as fits and the detail (tools,
+  // reasoning) for the newest 80 entries, the whole frame well under the relay's
+  // 256 KB frame cap (pickSnapshotEntries).
   //
   // `full` marks the entries as the terminal's whole current transcript (see
   // transcriptSnapshot.ts), so the app may REPLACE what it holds rather than only
@@ -1363,14 +1399,12 @@ export class RelayClient {
   // over. Both absent = the old notice-only snapshot, which the app keeps treating as
   // such.
   sendSnapshot(
-    entries: { kind: string; text: string; tool?: SnapshotTool }[],
+    entries: { kind: string; text: string; tool?: SnapshotTool; from?: "agent" }[],
     meta?: { full?: boolean; running?: boolean },
   ): void {
-    const out: Record<string, unknown>[] = [];
-    let budget = 160 * 1024;
-    for (const e of entries.slice(-80).reverse()) {
+    const shaped = entries.map((e): Record<string, unknown> => {
       const t = e.tool;
-      const entry: Record<string, unknown> = t
+      return t
         ? {
             kind: e.kind,
             text: "",
@@ -1383,12 +1417,16 @@ export class RelayClient {
               ...(t.running ? { running: true } : {}),
             },
           }
-        : { kind: e.kind, text: safe(String(e.text ?? ""), e.kind === "reasoning" ? 1500 : 4000) };
-      budget -= JSON.stringify(entry).length;
-      if (budget < 0) break;
-      out.push(entry);
-    }
-    out.reverse();
+        : {
+            kind: e.kind,
+            text: safe(String(e.text ?? ""), e.kind === "reasoning" ? 1500 : 4000),
+            // Another agent's prompt to this one; the app keeps it out of its chat.
+            ...(e.kind === "you" && e.from === "agent" ? { from: "agent" } : {}),
+          };
+    });
+    // The conversation as far back as fits, the detail for the newest 80 (see
+    // pickSnapshotEntries: a working turn's tools used to push the prompts out).
+    const out = pickSnapshotEntries(shaped as Array<Record<string, unknown> & { kind: string }>, (x) => JSON.stringify(x).length, { budget: 160 * 1024 });
     this.rawSend({ type: "snapshot", entries: out, ...(meta?.full ? { full: true, running: meta.running === true } : {}) });
   }
 
@@ -1533,6 +1571,35 @@ export class RelayClient {
     this.cb.onStatus?.(text);
   }
 
+  // ── host prompt ─────────────────────────────────────────────────────────────
+  // Watch this Mac for a system prompt (a TCC consent, a keychain or password sheet…)
+  // while a phone is attached, and tell it when one comes up and goes away: whatever
+  // the phone asked for may be blocked on it, and only someone at the Mac can answer.
+  // See hostPrompt.ts for what is watched and why it can't say whose prompt it is.
+  private syncHostPromptWatch(): void {
+    const want = this.controllerHere && !this.closed;
+    if (want && !this.hostPromptOff) {
+      const watch = hostPromptWatch();
+      if (watch) this.hostPromptOff = watch.subscribe((s) => this.sendHostPrompt(s));
+    } else if (!want && this.hostPromptOff) {
+      const off = this.hostPromptOff;
+      this.hostPromptOff = null;
+      off();
+    }
+  }
+
+  private resendHostPrompt(): void {
+    if (!this.hostPromptOff) return;
+    const s = hostPromptWatch()?.current() ?? null;
+    if (s) this.sendHostPrompt(s);
+  }
+
+  // `kind` is a category, never the prompt's text: the watcher can't read window
+  // titles without Screen Recording, and the relay needn't learn more than "waiting".
+  sendHostPrompt(state: HostPromptState): void {
+    this.rawSend(state ? { type: "host_prompt", active: true, kind: state } : { type: "host_prompt", active: false });
+  }
+
   // A one-line notice for the app's feed (e.g. "model → …", "unknown command").
   // The generic command-feedback channel back to the driver.
   sendNotice(text: string): void {
@@ -1575,7 +1642,7 @@ export class RelayClient {
   // The outside agents this machine can start: id, name, where it comes from (built-in,
   // preset, the person's own), whether it is installed, and how to install it. Never a
   // command line or an environment.
-  sendOutsideAgents(agents: { kind: string; name: string; source: string; installed: boolean; install?: string }[]): void {
+  sendOutsideAgents(agents: { kind: string; name: string; source: string; installed: boolean; install?: string; signIn?: "needed"; signInHint?: string }[]): void {
     // Cut, not clip(): these are labels, and clip's "… (n more chars)" tail would be shown.
     const short = (s: string, max: number) => redactSecrets(s).slice(0, max);
     this.rawSend({
@@ -1586,14 +1653,25 @@ export class RelayClient {
         source: short(a.source, 12),
         installed: a.installed === true,
         ...(a.install ? { install: short(a.install, 200) } : null),
+        // Sure it isn't signed in to its vendor (external/signIn.ts), and the vendor's
+        // own sign-in command to show; the app never runs it.
+        ...(a.installed && a.signIn === "needed" ? { signIn: "needed" } : null),
+        ...(a.signInHint ? { signInHint: short(a.signInHint, 60) } : null),
       })),
     });
+  }
+
+  // Answer a harness_sign_in_request: whether the request was filed, and whether the
+  // Privateer desktop app on this computer is running to show it (if not, it shows it
+  // the next time it opens).
+  sendHarnessSignInAck(kind: string, filed: boolean, desktop: boolean): void {
+    this.rawSend({ type: "harness_sign_in_ack", kind: kind.slice(0, 24), filed: filed === true, desktop: desktop === true });
   }
 
   // Answer the app's folder picker (a dirs_list frame): the folders inside one folder,
   // `~`-form paths and names only (folderBrowse.listFolders decides what is listed),
   // or why it couldn't be listed. Keyed by the request's id.
-  sendDirsResult(id: string, result: { ok: true; path: string; parent: string | null; folders: string[]; truncated: boolean } | { ok: false; error: string }): void {
+  sendDirsResult(id: string, result: { ok: true; path: string; parent: string | null; folders: string[]; truncated: boolean } | { ok: false; error: string; code?: string }): void {
     if (result.ok) {
       this.rawSend({
         type: "dirs_result",
@@ -1604,7 +1682,8 @@ export class RelayClient {
         truncated: !!result.truncated,
       });
     } else {
-      this.rawSend({ type: "dirs_result", id, error: safe(result.error, 300) });
+      // `code` lets the app say it in its own words (folderBrowse FolderListCode).
+      this.rawSend({ type: "dirs_result", id, error: safe(result.error, 300), ...(result.code === "mac-denied" ? { code: result.code } : {}) });
     }
   }
 

@@ -39,11 +39,12 @@ export class ExternalTranscript {
   // The entry streamed text/reasoning is appended to, while it is the latest one.
   private open: SnapshotEntry | null = null;
 
-  /** A prompt the person sent (their own words, without the attachment note). */
-  addPrompt(text: string): void {
+  /** A prompt the person sent (their own words, without the attachment note), or
+   *  `from: "agent"` the one another agent sent (transcriptSnapshot markAgentPrompts). */
+  addPrompt(text: string, from?: "agent"): void {
     const t = text.trim();
     if (!t) return;
-    this.push({ kind: "you", text: clip(t, MAX_TEXT) });
+    this.push({ kind: "you", text: clip(t, MAX_TEXT), ...(from ? { from } : {}) });
   }
 
   /** Something the session said that isn't the agent's own output. */

@@ -132,12 +132,65 @@ nobody can drop or swap it in transit (`tests/taskSpawn.test.ts`). The harbor st
   switches to an outside agent does not send it the chat so far: that would hand the
   conversation to another vendor's model unasked.
 
+## Not signed in to its own vendor
+
+An agent can be installed and still unable to work: Gemini CLI never signed in with Google,
+Codex with no ChatGPT login, OpenClaw never onboarded. Signing in opens a browser or asks
+questions in a terminal, so it is never done from a phone. `src/external/signIn.ts` does
+three things about it:
+
+- **Checks.** When the harbor lists its agents (`listAgentsForAppWithSignIn`), each installed
+  one is checked against what its CLI leaves when signed in: an API-key variable in the login
+  shell, a credentials file that exists (never read), a config setting, or for Claude Code its
+  own `claude auth status --json`. The answer is `ok`, `needed` or `unknown`, and only
+  `needed` reaches the app (`signIn: "needed"`, with `signInHint`, the vendor's sign-in command
+  as typed). Anything a check can't see (keychain storage, OpenCode's free models, Copilot,
+  Cursor, Kiro, Cline, a custom harness) is `unknown` and shows as ready: a wrong "needs
+  sign-in" is the worse mistake.
+- **Marks failures.** A start that fails on the login (an ACP agent refusing `session/new`)
+  sends `task_spawn_error` with `signIn: <kind>`; a turn that fails on it ("Not logged in ·
+  Please run /login", an expired token: `looksLikeSignInError`) carries `signIn` on its
+  `error` event, with a hint. The app turns either into its sign-in dialog instead of only
+  Retry.
+- **Signs in.** `privateer external login <agent>` runs the vendor's own sign-in in the
+  terminal (`claude auth login`, `gemini`, `codex login`, `opencode auth login`, `goose
+  configure`, `openclaw onboard`, …), then checks it took. The desktop app's **Sign in**
+  button opens a terminal running the same command (`treeview/desktop/src/main/harnessSignIn.mjs`,
+  which decides the command from the agent's id; the page only sends the id).
+
+From a phone, the dialog offers **Remind me on <machine>**: the app sends
+`harness_sign_in_request {kind}` (unsigned: it runs nothing), the harbor files
+`~/.privateer/external/sign-in/<kind>.json` (once a minute per agent) and answers
+`harness_sign_in_ack {filed, desktop}`, `desktop` meaning the Privateer desktop app there is
+polling (it touches `sign-in/.desktop` every 3s). That app asks "Sign in to <agent>?" with
+Sign in and Not now, also for requests filed while it was closed.
+
 ## Attachments
 
 Files sent from the app are written to a private folder (`mkdtemp`, mode 0700) made for the
 session and removed when it ends. The folder is added to the gate's allowed roots, so a read
 there doesn't ask, and the prompt gets a line naming each file's path. Gemini CLI's file tools
 only read inside its workspace, so it is started with `--include-directories <folder>`.
+
+Files go the other way too. An agent started from the app (or by another agent) gets
+`send_file_to_app` beside the "Privateer agents" tools (`src/fleet/`: the MCP server for
+Claude Code and ACP agents, the extension for outside Pi). A call goes over harbor.sock to the
+fleet, which hands the path to that agent's own bridge (`sendFileFromDisk`, the same code as
+Privateer's `send_file_to_client`), so the file lands in the chat of whoever has that agent
+open: images inline, anything else as a chip, 10 MB at most. With nobody attached it refuses
+instead of sending into nothing. The gate words it as a write ("Send notes.pdf to the
+Privateer app"), flagged when the file is outside the folder or is a credential. The MCP
+server's instructions also tell the agent it is talking to the person through the app. Without
+that line, Claude Code told the person it was "in a plain terminal" and couldn't reach the app.
+Not covered: agents started with `privateer external …` in a terminal (no harbor, so no fleet
+socket), and Gemini CLI 0.26, whose ACP mode never sees MCP tools. Gemini CLI 0.73 sees them,
+but only in a folder the person has trusted in Gemini: folder trust is on by default, and an
+untrusted folder starts no MCP servers, so the tools are silently missing there.
+Privateer doesn't trust folders for the person (that would also trust a repo's own `.gemini`
+settings, MCP servers and hooks). Instead `src/external/geminiTrust.ts` reads Gemini's own
+trust files at start, and the app gets a note on attach: "Update Gemini CLI to 0.73 or later"
+when it reports no version or an older one, or "doesn't trust this folder … run
+/permissions trust" when the folder isn't trusted.
 
 ## The desktop tray
 
@@ -292,6 +345,9 @@ None of these call a paid model. Each agent is a fake that speaks its protocol:
 | `tests/externalCatalog.test.ts` | the catalog: presets, aliases, custom-agent checks, the 0600 file, a broken file, and that the app's list carries no command line or env |
 | `tests/relayContext.test.ts` | the `outside_agents` frame's shape and bounds, and `outside_agents_list` |
 | `tests/externalHost.test.ts` | the login-shell environment, attachments, the OpenClaw config merge and lock-down check, presence records and the stop file |
+| `tests/externalSignIn.test.ts` | the sign-in checks per agent (needed only when sure), Claude Code's status answer, the app's list, sign-in commands, the error matcher, sign-in requests |
+| `treeview/desktop/scripts/check-harness-sign-in.mjs` | the terminal script: quoting, exit status, self-removal, per platform; malformed ids refused |
+| `treeview/client/e2e/cross-surface/web-harness-sign-in.mjs` | end to end, web client and an isolated desktop app: the row, the dialog, Remind me, the desktop's question, Start anyway failing into the dialog |
 | `tests/taskSpawn.test.ts` | a spawn carrying `agent` is signed, and the agent can't be dropped or swapped |
 | `treeview/desktop/scripts/check-tray-menu.mjs` | the tray's outside-agent block, the dot, Stop, and reading presence records |
 | `treeview/client/e2e/specs/external-agents.spec.ts` | the app: logos (a preset's, and a custom agent's glyph) and the outside-agent line in the hub, the chat and the session screen |

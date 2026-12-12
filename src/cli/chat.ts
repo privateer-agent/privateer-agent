@@ -166,6 +166,12 @@ async function main() {
       priv.handleServerRevoke();
       console.log(`\n${YELLOW}⟿ Signed out — this terminal's Privateer session was revoked from the app. Run /login to sign back in.${RESET}`);
     },
+    // The app ended remote access from the phone (the "End remote access" on this
+    // terminal's row, every agent list): exactly /remote-access off — drop the relay
+    // so it leaves the app's list; the session keeps running in this terminal. Before
+    // this the frame was dropped, so a close from the app did nothing and the row
+    // came right back on the next poll.
+    onTerminate: () => { void remoteAccess(false); },
     // A slash command typed in the app composer (e.g. /model) — echo it (like the
     // prompt echo), then run it through the same dispatcher the local REPL uses.
     // Anything the dispatcher doesn't recognize falls through to the turn loop, so

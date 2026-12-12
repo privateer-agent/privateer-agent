@@ -50,6 +50,11 @@ export interface GateController {
   // treat a read of a credential store as protected even inside cwd. See
   // ModeGate.hardConfine and ScopeOptions.guardSecretReads.
   hardConfine?: boolean;
+  // Treat a read of a credential store (~/.ssh, ~/.aws, our own key files…) as
+  // protected even inside cwd, so it is ASKED rather than passed silently, without
+  // hardConfine's deny-everything-outside. Outside agents set it (external/gate.ts):
+  // their folder can be the home folder, where ~/.ssh is "inside".
+  guardSecretReads?: boolean;
   getRemote?(): boolean;
   // The controller raised the flag: total bypass for remote turns — see
   // ModeGate.getNoQuarter.
@@ -161,7 +166,7 @@ export async function decideToolCall(
     cwd: ctrl.cwd,
     confineToCwd: ctrl.confineToCwd,
     allowedOutsideRoots: ctrl.allowedOutsideRoots,
-    guardSecretReads: ctrl.hardConfine,
+    guardSecretReads: ctrl.hardConfine || ctrl.guardSecretReads,
   });
   if (!req) return undefined; // no gate needed — read-only/in-scope/meta
 

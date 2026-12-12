@@ -10,6 +10,7 @@ function usage(): string {
   return [
     "Usage: privateer external <agent> [options] [-- <agent args>]",
     "       privateer external list",
+    "       privateer external login <agent>",
     "       privateer external add <id> [--name <name>] [--env KEY=VALUE]... -- <command> [args...]",
     "       privateer external remove <id>",
     "",
@@ -123,6 +124,61 @@ function add(argv: string[]): number {
   return 0;
 }
 
+// `privateer external login <agent>`: run the agent's own sign-in here, in this
+// terminal, then check it took. What the desktop app's Sign in button opens a terminal
+// for, and what the app's messages point at (external/signIn.ts).
+async function login(typed: string | undefined, userEnv: NodeJS.ProcessEnv, userAgentDir?: string): Promise<number> {
+  if (!typed) { process.stderr.write("Usage: privateer external login <agent>\n"); return 2; }
+  const def = resolveAgent(typed);
+  if (!def) {
+    process.stderr.write(`Unknown agent: ${typed}. See \`privateer external list\`.\n`);
+    return 2;
+  }
+  const installed = def.driver === "pi" || findOnPath(def.command, userEnv) !== null;
+  if (!installed) {
+    process.stderr.write(`${def.name} isn't installed on this computer.${def.install ? ` Install it: ${def.install}` : ""}\n`);
+    return 1;
+  }
+  const { signInCommand, signInState } = await import("../external/signIn.ts");
+  const { childEnv } = await import("../external/piRpc.ts");
+  // The user's own environment, without Privateer's variables (and Pi pinned to the
+  // user's own settings folder, never Privateer's).
+  const env = childEnv(userEnv, userAgentDir);
+  const cmd = await signInCommand(def, env);
+  if (!cmd) {
+    process.stderr.write(def.kind === "codex"
+      ? "Codex signs in through the Codex CLI, which isn't on this PATH. Install it (npm install -g @openai/codex), then run `codex login`.\n"
+      : `Privateer doesn't know ${def.name}'s sign-in step. Run it once in a terminal and follow its own sign-in.\n`);
+    return 1;
+  }
+  const before = await signInState(def, env);
+  if (before === "ok") process.stdout.write(`${def.name} already looks signed in. Running its sign-in anyway.\n`);
+  process.stdout.write(`Signing in to ${def.name}: running \`${cmd.shown}\`. Follow its steps.\n`);
+  if (cmd.interactive) process.stdout.write(`It opens ${def.name} itself: once you're signed in, quit it (/quit, or Ctrl+C twice) to come back here.\n`);
+  process.stdout.write("\n");
+  const { spawn } = await import("node:child_process");
+  const code = await new Promise<number>((resolve) => {
+    const child = spawn(cmd.argv[0], cmd.argv.slice(1), { stdio: "inherit", env });
+    child.once("error", (e) => { process.stderr.write(`Couldn't run ${cmd.shown}: ${e.message}\n`); resolve(1); });
+    child.once("exit", (c) => resolve(c ?? 1));
+  });
+  const after = await signInState(def, env);
+  const { clearSignInRequest } = await import("../external/signIn.ts");
+  process.stdout.write("\n");
+  if (after === "ok") {
+    clearSignInRequest(def.kind);
+    process.stdout.write(`${def.name} is signed in. Start it from the Privateer app again.\n`);
+    return 0;
+  }
+  if (after === "needed") {
+    process.stdout.write(`${def.name} still isn't signed in. Run \`privateer external login ${def.kind}\` to try again.\n`);
+    return 1;
+  }
+  if (code === 0) clearSignInRequest(def.kind);
+  process.stdout.write(code === 0 ? `Done. Start ${def.name} from the Privateer app again.\n` : `${cmd.shown} ended with an error (exit ${code}).\n`);
+  return code === 0 ? 0 : 1;
+}
+
 export async function runExternalCli(argv: string[], env: { userAgentDir?: string; userEnv?: NodeJS.ProcessEnv } = {}): Promise<number> {
   const typed = argv[0];
   if (!typed || typed === "help" || typed === "--help" || typed === "-h") {
@@ -132,6 +188,7 @@ export async function runExternalCli(argv: string[], env: { userAgentDir?: strin
   const userEnv = env.userEnv ?? process.env;
   if (typed === "list" || typed === "ls") return list(userEnv);
   if (typed === "add") return add(argv.slice(1));
+  if (typed === "login" || typed === "signin" || typed === "sign-in") return login(argv[1], userEnv, env.userAgentDir);
   if (typed === "remove" || typed === "rm") {
     const id = argv[1];
     if (!id) { process.stderr.write("Usage: privateer external remove <id>\n"); return 2; }

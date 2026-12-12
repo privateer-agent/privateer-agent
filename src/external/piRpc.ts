@@ -26,6 +26,7 @@
 // material the foreign agent has no business holding).
 
 import { spawn, type ChildProcess } from "node:child_process";
+import { fleetEnv, PI_AGENTS_EXTENSION, type FleetAccess } from "../fleet/expose.ts";
 import { existsSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -56,6 +57,8 @@ export interface PiRpcOptions {
   spawnImpl?: typeof spawn;
   /** Test seam: the environment the child inherits from. */
   baseEnv?: NodeJS.ProcessEnv;
+  /** The "Privateer agents" tools, through a second extension (fleet/piAgentsExtension.ts). */
+  fleet?: FleetAccess;
 }
 
 /** `name` on PATH, or null. */
@@ -270,11 +273,12 @@ export class PiRpcDriver implements ExternalDriver, SwitchableDriver {
   }
 
   async start(): Promise<void> {
-    const env = childEnv(this.opts.baseEnv ?? process.env, this.opts.userAgentDir);
+    const env = { ...childEnv(this.opts.baseEnv ?? process.env, this.opts.userAgentDir), ...(this.opts.fleet ? fleetEnv(this.opts.fleet) : {}) };
     const resolved = this.opts.spawnImpl ? { command: this.opts.bin ?? "pi", prefix: [], bundled: false } : resolvePiCommand(this.opts.bin, env);
     this.bundled = resolved.bundled;
     const bin = resolved.command;
-    const args = [...resolved.prefix, "--mode", "rpc", "-e", PI_GATE_EXTENSION, ...(this.opts.args ?? [])];
+    const fleetExt = this.opts.fleet ? ["-e", PI_AGENTS_EXTENSION] : [];
+    const args = [...resolved.prefix, "--mode", "rpc", "-e", PI_GATE_EXTENSION, ...fleetExt, ...(this.opts.args ?? [])];
     const child = (this.opts.spawnImpl ?? spawn)(bin, args, {
       cwd: this.opts.cwd,
       env,

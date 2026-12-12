@@ -399,6 +399,7 @@ or **your own**: any agent that speaks the Agent Client Protocol.
 ```sh
 privateer external claude     # or: codex, cursor, copilot, opencode, gemini, …
 privateer external list       # which are installed on this computer
+privateer external login gemini   # sign an agent in to its own vendor, here
 privateer external add amp --name Amp -- amp-acp   # add your own harness
 privateer external openclaw --setup   # once: an OpenClaw agent that asks before every shell command
 ```

@@ -1,5 +1,7 @@
 import { resolve, isAbsolute, relative, dirname, join, basename } from "node:path";
 import { realpathSync } from "node:fs";
+import { describeStart, parseStartItems, PRIVATEER_HARNESS } from "../fleet/fleet.ts";
+import { resolveAgent } from "../external/catalog.ts";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { isProtectedPath, isCredentialStorePath } from "./protected.ts";
@@ -247,6 +249,17 @@ const RESUME_TITLES: Record<string, string> = {
 // every connected server — network reads from connectors the user configured.
 const MCP_RESOURCE_TOOLS = new Set(["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"]);
 
+const FLEET_MCP_SERVER = "privateer_agents";
+
+// A harness id as the person reads it in a start approval. The catalog isn't read here
+// (classify stays free of disk reads): ids are plain words, "claude-code" → "Claude Code".
+function fleetHarnessName(id: string): string {
+  if (id === PRIVATEER_HARNESS) return "Privateer";
+  const known = resolveAgent(id) ?? resolveAgent(id.replace(/\s+/g, "-"));
+  if (known) return known.name;
+  return id.split("-").map((w) => (w ? w[0].toUpperCase() + w.slice(1) : w)).join(" ");
+}
+
 export function classifyToolCall(
   toolName: string,
   input: unknown,
@@ -275,6 +288,39 @@ export function classifyToolCall(
       kind: "fetch",
       title: name === "read_mcp_resource" ? `Read a resource from ${str(obj.server) || "a connector"}` : "List connector resources",
       detail: str(obj.uri) || str(obj.server) || "all connectors",
+    };
+  }
+
+  // The "Privateer agents" tools (fleet/agentsTools.mjs): bare in Privateer's and Pi's
+  // sessions, mcp__privateer_agents__* in Claude Code's. Starting agents is put to the
+  // person, naming each one; the rest only touch agents this one started, which ask
+  // for their own actions, so they pass.
+  const fleetTool = name.startsWith(`mcp__${FLEET_MCP_SERVER}__`) ? name.slice(`mcp__${FLEET_MCP_SERVER}__`.length) : name;
+  if (fleetTool === "start_agents") {
+    const items = Array.isArray(obj.agents) ? (obj.agents as unknown[]) : [];
+    const parsed = parseStartItems(obj);
+    const ask = parsed.ok ? describeStart(parsed.items, fleetHarnessName) : { title: `Start ${items.length || "some"} agents`, detail: safeJson(obj) };
+    return { tool: toolName, kind: "bash", title: ask.title, detail: ask.detail };
+  }
+  if (fleetTool === "list_agents" || fleetTool === "message_agent" || fleetTool === "stop_agents") return null;
+  // An outside agent handing the person a file in the app. Worded like save_cargo, for
+  // its reasons: the file leaves this computer, but for the person's own app, so it's a
+  // write-kind ask, with `outside` and `protected` forcing it for a file beyond the
+  // folder or a credential, the way a read of one would.
+  if (fleetTool === "send_file_to_app") {
+    const src = str(obj.path);
+    if (!src) return unknownTarget(toolName, "write");
+    const abs = resolveInCwd(scope.cwd, src);
+    const outside = isOutsideScope(scope, abs);
+    const protectedSrc = isProtectedPath(abs) || isCredentialStorePath(abs);
+    return {
+      tool: toolName,
+      kind: "write",
+      title: protectedSrc ? `Send a protected file (${basename(abs)}) to the Privateer app` : `Send ${basename(abs)} to the Privateer app`,
+      detail: outside || protectedSrc ? abs : src,
+      protected: protectedSrc,
+      outside,
+      path: abs,
     };
   }
 

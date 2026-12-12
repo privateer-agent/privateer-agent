@@ -117,6 +117,12 @@ export interface MoatOptions {
    * process. Unset → the shared agent/mcp.json plus a trusted project's, as the CLI.
    */
   mcpConfigPath?: string;
+  /**
+   * The "Privateer agents" tools (fleet/tools.ts): a live agent the harbor started passes
+   * the token it was given. A desktop window gets them without asking (it registers with
+   * the harbor on first use, private to this machine); other kinds don't have them.
+   */
+  agents?: import("../fleet/tools.ts").AgentsAccess;
 }
 
 /**
@@ -331,6 +337,12 @@ export async function buildMoat(opts: MoatOptions): Promise<ExtensionFactory[]> 
   if (caps.spawnSkills) {
     const { default: privateerSpawnSkills } = await import("../../extensions/privateer-spawn-skills.ts");
     factories.push(privateerSpawnSkills);
+  }
+
+  const agents = opts.agents ?? (opts.kind === "desktop" ? { register: { name: "Privateer", cwd: () => opts.gate.cwd, private: true } } : undefined);
+  if (agents) {
+    const { makeAgentsTools } = await import("../fleet/tools.ts");
+    factories.push(makeAgentsTools(agents));
   }
 
   if (opts.relayFiles) {

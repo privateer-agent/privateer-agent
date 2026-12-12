@@ -24,6 +24,8 @@ export interface SnapshotEntry {
   kind: "you" | "assistant" | "reasoning" | "tool" | "notice";
   text: string;
   tool?: SnapshotTool;
+  // On a `you` entry: another agent said it, not a person (see markAgentPrompts).
+  from?: "agent";
 }
 
 function asText(v: unknown): string {
@@ -101,4 +103,67 @@ export function transcriptSnapshot(entries: readonly any[]): SnapshotEntry[] {
     }
   }
   return out;
+}
+
+/**
+ * Mark the prompts another agent gave this one (fleet/fleet.ts: the task it was started
+ * with, and every `message_agent` after), so the app can tell them from what a person
+ * typed. They are the agent's work order, a system operation as far as the person is
+ * concerned, and the app keeps them out of its chat (2026-12-12: a phone opening a
+ * spawned agent showed the parent's whole instruction as the user's own message).
+ * Matched by text: each prompt sent marks at most one entry, the oldest it fits; an
+ * entry fits when it is the prompt or starts with it (a turn's prompt can carry an
+ * attachment note after it). Returns a new array; entries are not changed in place.
+ */
+export function markAgentPrompts(entries: readonly SnapshotEntry[], sent: readonly string[]): SnapshotEntry[] {
+  const left = sent.map((t) => t.trim()).filter(Boolean);
+  if (!left.length) return entries.slice();
+  return entries.map((e) => {
+    if (e.kind !== "you" || e.from) return e;
+    const text = e.text.trim();
+    const i = left.findIndex((t) => text === t || text.startsWith(t));
+    if (i < 0) return e;
+    left.splice(i, 1);
+    return { ...e, from: "agent" as const };
+  });
+}
+
+/**
+ * Which transcript entries a catch-up snapshot carries, oldest first.
+ *
+ * It used to be the last 80 entries of ANY kind. Every tool call and every
+ * reasoning block is an entry, so one working turn filled the window and pushed out
+ * the conversation itself: a device opening the agent got the tail of an answer with
+ * no prompt before it, and a chat aligning on its last prompt (the app's
+ * turnsMissedByChat) never found it again, so later turns were never added.
+ *
+ * Now the conversation (`you` and `assistant`) is kept as far back as the budget
+ * reaches, and the detail (tools, reasoning, notices) only for the newest
+ * `detailEntries` of it. Newest first against the byte budget: detail that doesn't
+ * fit is skipped, conversation that doesn't fit ends the walk (older turns go first).
+ */
+export function pickSnapshotEntries<T extends { kind: string }>(
+  entries: readonly T[],
+  sizeOf: (e: T) => number,
+  opts: { budget: number; detailEntries?: number; totalEntries?: number },
+): T[] {
+  const detailMax = opts.detailEntries ?? 80;
+  const totalMax = opts.totalEntries ?? 400;
+  let budget = opts.budget;
+  let detail = 0;
+  const out: T[] = [];
+  for (let i = entries.length - 1; i >= 0 && out.length < totalMax; i--) {
+    const e = entries[i];
+    const talk = e.kind === "you" || e.kind === "assistant";
+    if (!talk && detail >= detailMax) continue;
+    const size = sizeOf(e);
+    if (size > budget) {
+      if (talk) break;
+      continue;
+    }
+    budget -= size;
+    if (!talk) detail++;
+    out.push(e);
+  }
+  return out.reverse();
 }

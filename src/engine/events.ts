@@ -38,7 +38,9 @@ export type EngineEvent =
   | { type: "retrying"; attempt: number; max: number; delayMs: number; reason: string }
   // `error` is the short user-facing message; `hint` is an optional actionable
   // next step rendered dim beneath it. Both are already secret-redacted.
-  | { type: "error"; error: string; hint?: string; retryable?: boolean }
+  // `signIn`: an outside agent's kind when the failure is its own vendor login
+  // (external/signIn.ts), so the app can offer to sign it in on that computer.
+  | { type: "error"; error: string; hint?: string; retryable?: boolean; signIn?: string }
   // The turn is still running and has produced nothing for `sinceMs`. Emitted by a
   // HOST that supervises turns (today: the desktop's turnSupervisor), never by the
   // engine — the engine has no clock and no view of the turn as a whole.

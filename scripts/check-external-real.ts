@@ -10,6 +10,10 @@
 //   1. chat      "Reply to PV_PING"                     → a finish whose text says PV_ECHO
 //   2. denied    "PV_WRITE <work>/denied.txt"          → approver asked, says NO → no file
 //   3. allowed   "PV_WRITE <work>/allowed.txt"         → approver asked, says yes → file
+//   4. agents    "PV_AGENTS 3"                         → the "Privateer agents" start tool
+//                (src/fleet) reaches a stand-in harbor socket with 3 agents and this token
+//   5. sendfile  "PV_SENDFILE pv-note.txt"             → send_file_to_app reaches the same socket
+//                with the path made absolute in the agent's folder
 // plus: the fake server's log shows this agent's requests (proof the turn went there).
 //
 //   node --import tsx scripts/check-external-real.ts --fake http://127.0.0.1:11998 \
@@ -17,6 +21,8 @@
 import { mkdirSync, mkdtempSync, writeFileSync, existsSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { createServer } from "node:net";
+import type { FleetAccess } from "../src/fleet/expose.ts";
 import type { ExternalDriver, ExternalUi, DriverHooks } from "../src/external/types.ts";
 import type { EngineEvent } from "../src/engine/events.ts";
 
@@ -90,9 +96,35 @@ function fakeHits(since: number): number {
     .filter((e) => e && Date.parse(e.at) >= since && e.protocol !== "unknown" && e.path !== "/v1/models" && e.path !== "/api/tags").length;
 }
 
-async function exercise(agent: string, make: (ui: Recorder, hooks: Turns, sb: ReturnType<typeof sandbox>) => Promise<ExternalDriver>) {
+/** A stand-in harbor socket: records fleet requests and answers a start like the harbor would. */
+async function fakeHarbor(dir: string) {
+  const socket = join(dir, "h.sock");
+  const seen: any[] = [];
+  const server = createServer((s) => {
+    let buf = "";
+    s.on("data", (c) => {
+      buf += c.toString();
+      const nl = buf.indexOf("\n");
+      if (nl < 0) return;
+      const req = JSON.parse(buf.slice(0, nl));
+      seen.push(req);
+      const n = Array.isArray(req.args?.agents) ? req.args.agents.length : 0;
+      const res = req.op === "harnesses" ? { ok: true, data: [] }
+        : req.op === "start" ? { ok: true, text: `Started ${n} agents.` }
+        : req.op === "send_file" ? { ok: true, text: `Sent ${String(req.args?.path ?? "").split("/").pop()} to the Privateer app.` }
+        : { ok: true, text: "none" };
+      s.end(JSON.stringify(res) + "\n");
+    });
+  });
+  await new Promise<void>((r) => server.listen(socket, r));
+  return { socket, seen, close: () => server.close() };
+}
+
+async function exercise(agent: string, make: (ui: Recorder, hooks: Turns, sb: ReturnType<typeof sandbox>, fleet: FleetAccess) => Promise<ExternalDriver>) {
   if (ONLY.length && !ONLY.includes(agent)) return;
   const sb = sandbox(agent);
+  const harbor = await fakeHarbor(sb.root);
+  const fleet: FleetAccess = { socket: harbor.socket, token: `tok-${agent}` };
   const ui = new Recorder();
   const hooks = new Turns();
   const since = Date.now();
@@ -103,12 +135,13 @@ async function exercise(agent: string, make: (ui: Recorder, hooks: Turns, sb: Re
   };
   let t0 = Date.now();
   try {
-    driver = await make(ui, hooks, sb);
+    driver = await make(ui, hooks, sb, fleet);
     await driver.start();
     record("start", true, `model=${driver.model ?? "?"}`, t0);
   } catch (e) {
     record("start", false, String((e as Error).message ?? e).slice(0, 300) + (hooks.exited ? ` | stderr: ${hooks.exited.stderrTail.slice(-300)}` : ""), t0);
     try { await driver?.stop(); } catch { /* gone */ }
+    harbor.close();
     return;
   }
 
@@ -132,7 +165,24 @@ async function exercise(agent: string, make: (ui: Recorder, hooks: Turns, sb: Re
     `${allowed.timedOut ? "TIMED OUT " : ""}end=${allowed.end?.type} asked=${ui.asked.length} file=${existsSync(allowPath)} tools=${allowed.tools.join(",")} text=${JSON.stringify(allowed.text.slice(0, 60))}`, t0);
 
   t0 = Date.now();
+  ui.allow = true; ui.asked = [];
+  const ag = await hooks.run(driver, "PV_AGENTS 3");
+  const start = harbor.seen.find((r) => r.op === "start");
+  record("agents", !!start && start.token === fleet.token && start.args?.agents?.length === 3 && ag.end?.type === "finish" && /Started 3 agents/.test(ag.text),
+    `${ag.timedOut ? "TIMED OUT " : ""}end=${ag.end?.type} harbor=${harbor.seen.map((r) => r.op).join(",") || "none"} asked=${ui.asked.length}${ui.asked[0] ? ` (${ui.asked[0].slice(0, 60)})` : ""} tools=${ag.tools.join(",")} text=${JSON.stringify(ag.text.slice(0, 80))}`, t0);
+
+  // A relative path, so the check also covers it being made absolute in the agent's folder.
+  t0 = Date.now();
+  ui.allow = true; ui.asked = [];
+  writeFileSync(join(sb.work, "pv-note.txt"), "hello from the agent\n");
+  const sf = await hooks.run(driver, "PV_SENDFILE pv-note.txt");
+  const send = harbor.seen.find((r) => r.op === "send_file");
+  record("sendfile", !!send && send.token === fleet.token && send.args?.path === join(realpathSync(sb.work), "pv-note.txt") && sf.end?.type === "finish" && /Sent pv-note\.txt/.test(sf.text),
+    `${sf.timedOut ? "TIMED OUT " : ""}end=${sf.end?.type} harbor=${harbor.seen.map((r) => r.op).join(",") || "none"} path=${send?.args?.path ?? "-"} asked=${ui.asked.length}${ui.asked[0] ? ` (${ui.asked[0].slice(0, 60)})` : ""} tools=${sf.tools.join(",")} text=${JSON.stringify(sf.text.slice(0, 80))}`, t0);
+
+  t0 = Date.now();
   await driver.stop();
+  harbor.close();
   const hits = fakeHits(since);
   record("routed", hits > 0, `${hits} model calls reached the fake server`, t0);
 }
@@ -141,33 +191,36 @@ const { PiRpcDriver } = await import("../src/external/piRpc.ts");
 const { ClaudeCodeDriver } = await import("../src/external/claudeCode.ts");
 const { AcpDriver } = await import("../src/external/acpClient.ts");
 
-await exercise("pi", async (ui, hooks, sb) => {
+await exercise("pi", async (ui, hooks, sb, fleet) => {
   const agentDir = join(sb.home, ".pi", "agent");
   mkdirSync(agentDir, { recursive: true });
   writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: { fake: { name: "Fake (no cost)", baseUrl: `${FAKE}/v1`, api: "openai-completions", apiKey: "fake-no-cost", authHeader: true,
     models: [{ id: "pv-fake", name: "pv-fake", contextWindow: 128000, maxTokens: 4096, input: ["text"] }] } } }));
-  return new PiRpcDriver({ cwd: sb.work, userAgentDir: agentDir, args: ["--provider", "fake", "--model", "pv-fake"], baseEnv: sb.env }, ui, hooks);
+  return new PiRpcDriver({ cwd: sb.work, userAgentDir: agentDir, args: ["--provider", "fake", "--model", "pv-fake"], baseEnv: sb.env, fleet }, ui, hooks);
 });
 
-await exercise("claude-code", async (ui, hooks, sb) => {
+await exercise("claude-code", async (ui, hooks, sb, fleet) => {
   const cfg = join(sb.home, ".claude");
   mkdirSync(cfg, { recursive: true });
   writeFileSync(join(sb.home, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true }));
   const env = { ...sb.env, CLAUDE_CONFIG_DIR: cfg, ANTHROPIC_BASE_URL: FAKE, ANTHROPIC_API_KEY: "sk-ant-fake-no-cost",
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_TELEMETRY: "1", DISABLE_AUTOUPDATER: "1", DISABLE_ERROR_REPORTING: "1" };
-  return new ClaudeCodeDriver({ cwd: sb.work, baseEnv: env }, ui, hooks);
+  return new ClaudeCodeDriver({ cwd: sb.work, baseEnv: env, fleet }, ui, hooks);
 });
 
-await exercise("gemini", async (ui, hooks, sb) => {
+await exercise("gemini", async (ui, hooks, sb, fleet) => {
   const gh = join(sb.home, "gemini-home");
   mkdirSync(join(gh, ".gemini"), { recursive: true });
   writeFileSync(join(gh, ".gemini", "settings.json"), JSON.stringify({ security: { auth: { selectedType: "gemini-api-key" } }, general: { disableAutoUpdate: true }, privacy: { usageStatisticsEnabled: false }, telemetry: { enabled: false } }));
+  // Gemini 0.73+ starts MCP servers (our tools) only in a folder the person trusted, the
+  // way a real user would have after Gemini's first-run trust prompt. Older ones ignore it.
+  writeFileSync(join(gh, ".gemini", "trustedFolders.json"), JSON.stringify({ [sb.work]: "TRUST_FOLDER" }));
   const attach = join(sb.root, "attach"); mkdirSync(attach, { recursive: true });
   const env = { ...sb.env, GEMINI_CLI_HOME: gh, GEMINI_API_KEY: "fake-no-cost", GOOGLE_GEMINI_BASE_URL: FAKE };
-  return new AcpDriver({ kind: "gemini", name: "Gemini CLI", command: "gemini", baseArgs: ["--experimental-acp", "--approval-mode", "default", "--include-directories", attach], cwd: sb.work, baseEnv: env }, ui, hooks);
+  return new AcpDriver({ kind: "gemini", name: "Gemini CLI", command: "gemini", baseArgs: ["--experimental-acp", "--approval-mode", "default", "--include-directories", attach], cwd: sb.work, baseEnv: env, fleet }, ui, hooks);
 });
 
-await exercise("opencode", async (ui, hooks, sb) => {
+await exercise("opencode", async (ui, hooks, sb, fleet) => {
   const conf = join(sb.root, "opencode.json");
   writeFileSync(conf, JSON.stringify({
     $schema: "https://opencode.ai/config.json",
@@ -176,7 +229,7 @@ await exercise("opencode", async (ui, hooks, sb) => {
     provider: { fake: { npm: "@ai-sdk/openai-compatible", name: "Fake (no cost)", options: { baseURL: `${FAKE}/v1`, apiKey: "fake-no-cost" }, models: { "pv-fake": { name: "pv-fake" } } } },
   }));
   const env = { ...sb.env, OPENCODE_CONFIG: conf, OPENCODE_DISABLE_AUTOUPDATE: "1", OPENCODE_DISABLE_SHARE: "1" };
-  return new AcpDriver({ kind: "opencode", name: "OpenCode", command: "opencode", baseArgs: ["acp"], cwd: sb.work, baseEnv: env }, ui, hooks);
+  return new AcpDriver({ kind: "opencode", name: "OpenCode", command: "opencode", baseArgs: ["acp"], cwd: sb.work, baseEnv: env, fleet }, ui, hooks);
 });
 
 if (OUT) writeFileSync(OUT, JSON.stringify(cells, null, 2));

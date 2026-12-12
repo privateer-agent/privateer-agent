@@ -30,7 +30,40 @@ function text(t: string) {
 
 export interface SendFileBridge {
   isConnected(): boolean;
+  /** Someone has this session open in the app. Optional: without it, connected counts. */
+  hasController?(): boolean;
   sendFile(file: { name: string; mediaType: string; base64: string; size: number }): Promise<{ ok: boolean; reason?: string }>;
+}
+
+/**
+ * Read one file off disk and stream it to the app over `bridge`. The tool below and the
+ * outside agents' copy of it (fleet `send_file`, external/host.ts) both come here, so
+ * the checks and the words the model reads are the same everywhere.
+ */
+export async function sendFileFromDisk(
+  bridge: SendFileBridge,
+  abs: string,
+  shown = abs,
+): Promise<{ ok: boolean; text: string }> {
+  if (!bridge.isConnected()) {
+    return { ok: false, text: "Cannot send: this session isn't connected to the Privateer app right now. Ask the person to open it in the app, then try again." };
+  }
+  if (bridge.hasController && !bridge.hasController()) {
+    return { ok: false, text: "Cannot send: nobody has this session open in the Privateer app right now, so the file would be lost. Say where the file is instead, or try again once the person opens this agent in the app." };
+  }
+  if (!existsSync(abs)) return { ok: false, text: `File not found: ${shown}` };
+  const stat = statSync(abs);
+  if (stat.isDirectory()) return { ok: false, text: `${shown} is a directory — send a single file.` };
+  if (stat.size === 0) return { ok: false, text: `${shown} is empty — nothing to send.` };
+  if (stat.size > MAX_SEND_BYTES) {
+    return { ok: false, text: `${shown} is ${(stat.size / 1048576).toFixed(1)} MB; the relay caps at ${MAX_SEND_BYTES / 1048576} MB per file.` };
+  }
+  const bytes = readFileSync(abs);
+  const mediaType = mediaTypeForPath(abs);
+  const res = await bridge.sendFile({ name: basename(abs), mediaType, base64: bytes.toString("base64"), size: bytes.length });
+  return res.ok
+    ? { ok: true, text: `Sent ${basename(abs)} (${bytes.length} bytes, ${mediaType}) to the Privateer app.` }
+    : { ok: false, text: `Couldn't send ${basename(abs)}: ${res.reason ?? "unknown error"}. Is the app currently connected?` };
 }
 
 export function makeSendFileTool(bridge: SendFileBridge) {
@@ -60,19 +93,7 @@ export function makeSendFileTool(bridge: SendFileBridge) {
       }
       const cwd = ctx?.cwd ?? process.cwd();
       const abs = isAbsolute(params.path) ? params.path : resolve(cwd, params.path);
-      if (!existsSync(abs)) return text(`File not found: ${params.path}`);
-      const stat = statSync(abs);
-      if (stat.isDirectory()) return text(`${params.path} is a directory — send a single file.`);
-      if (stat.size === 0) return text(`${params.path} is empty — nothing to send.`);
-      if (stat.size > MAX_SEND_BYTES) {
-        return text(`${params.path} is ${(stat.size / 1048576).toFixed(1)} MB; the relay caps at ${MAX_SEND_BYTES / 1048576} MB per file.`);
-      }
-      const bytes = readFileSync(abs);
-      const mediaType = mediaTypeForPath(abs);
-      const res = await bridge.sendFile({ name: basename(abs), mediaType, base64: bytes.toString("base64"), size: bytes.length });
-      return res.ok
-        ? text(`Sent ${basename(abs)} (${bytes.length} bytes, ${mediaType}) to the connected app.`)
-        : text(`Couldn't send ${basename(abs)}: ${res.reason ?? "unknown error"}. Is the app currently connected?`);
+      return text((await sendFileFromDisk(bridge, abs, params.path)).text);
     },
   };
 }

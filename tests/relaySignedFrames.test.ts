@@ -48,7 +48,7 @@ test.after(() => { try { rmSync(HOME, { recursive: true, force: true }); } catch
 test.beforeEach(() => { trust.pinAccountSignKey(pub(MK)); setPrivacyDisabled(false); });
 
 function harness() {
-  const got = { prompts: [] as string[], commands: [] as [string, boolean][], selects: [] as [string, string | null, boolean][], privacy: [] as boolean[] };
+  const got = { prompts: [] as string[], commands: [] as [string, boolean][], selects: [] as [string, string | null, boolean][], privacy: [] as boolean[], terminated: 0 };
   const termId = `t-${Math.random().toString(36).slice(2, 10)}`;
   const relay: any = new RelayClient({
     onPrompt: (t: string) => got.prompts.push(t),
@@ -56,6 +56,7 @@ function harness() {
     onApprovalResponse: () => {},
     onControllerAttached: () => {},
     onAttachment: () => {},
+    onTerminate: () => { got.terminated++; },
     onCommand: (t: string, s: boolean) => got.commands.push([t, s]),
     onSelectResponse: (id: string, v: string | null, s: boolean) => got.selects.push([id, v, s]),
     onPrivacy: (off: boolean) => { got.privacy.push(off); setPrivacyDisabled(off); },
@@ -104,6 +105,17 @@ test("unsigned prompts work until the app is known to sign, then are refused", (
   assert.deepEqual(h.got.prompts, ["old app", "new app"]);
 });
 
+test("a replayed signed prompt runs once (strict)", () => {
+  const h = harness();
+  const frame = h.signed("prompt", "prompt", { text: "deploy and push" });
+  h.feed(frame);
+  h.feed(frame);
+  h.feed(frame);
+  assert.deepEqual(h.got.prompts, ["deploy and push"]);
+  h.feed(h.signed("prompt", "prompt", { text: "next" }));
+  assert.deepEqual(h.got.prompts, ["deploy and push", "next"]);
+});
+
 test("a prompt signed for different text, or by another account, is refused", () => {
   const h = harness();
   const good = h.signed("prompt", "prompt", { text: "summarize README" });
@@ -143,4 +155,33 @@ test("a re-link starts over: the ratchet is cleared with the pin", () => {
   assert.equal(trust.appSignsFrames(), true);
   trust.pinAccountSignKey(pub(MK));
   assert.equal(trust.appSignsFrames(), false);
+});
+
+// A prompt taken is echoed to every attached app (prompt_seen), so a device watching
+// while another drives shows the question as it is asked, not after the answer. A
+// refused prompt is not echoed: nothing was asked.
+test("an accepted prompt is echoed as prompt_seen; a refused one is not", () => {
+  const h = harness();
+  h.feed(h.signed("prompt", "prompt", { text: "what changed?" }));
+  assert.deepEqual(h.sent.filter((f) => f.type === "prompt_seen").map((f) => f.text), ["what changed?"]);
+  h.feed({ type: "prompt", text: "forged by the relay" });
+  assert.equal(h.sent.filter((f) => f.type === "prompt_seen").length, 1);
+  const long = "r".repeat(40 * 1024) + " the question";
+  h.feed(h.signed("prompt", "prompt", { text: long }));
+  const echoed = h.sent.filter((f) => f.type === "prompt_seen").pop()!.text as string;
+  assert.ok(echoed.length <= 32 * 1024 && echoed.endsWith(" the question"), "clipped from the front, the words kept");
+});
+
+// The app's "End remote access" (any agent list): a server-originated frame the relay
+// pushes down on REST, unsigned by design — it only ever cuts a link to a terminal the
+// server already verified belongs to this account, so there is nothing to sign.
+// Every terminal kind handles it (stop a spawn/outside agent, drop the relay on a
+// CLI/harbor); this is the dispatch that makes any of that possible.
+test("terminate reaches the handler unsigned", () => {
+  const h = harness();
+  assert.equal(h.got.terminated, 0);
+  h.feed({ type: "terminate" });
+  assert.equal(h.got.terminated, 1, "the frame fires onTerminate");
+  h.feed({ type: "terminate" });
+  assert.equal(h.got.terminated, 2, "nothing between deliveries is rate-latched");
 });

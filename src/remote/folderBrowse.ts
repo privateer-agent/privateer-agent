@@ -13,7 +13,8 @@
 //     not a place to put an agent to work, and its name alone says too much.
 // The request itself is account-signed (the harbor's guardControl), so the relay
 // can't enumerate a linked machine's folders on its own initiative.
-import { readdirSync, realpathSync, statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
+import { readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep, parse } from "node:path";
 
@@ -31,7 +32,18 @@ export interface FolderListing {
   truncated: boolean;
 }
 
-export type FolderListResult = { ok: true; listing: FolderListing } | { ok: false; error: string };
+/**
+ * Why a listing failed, for the app to word in its own language. `mac-denied`: macOS
+ * refused the folder (Files & Folders privacy for Documents/Desktop/Downloads, a
+ * removable or network volume, iCloud Drive) and only the Mac's user can change that.
+ */
+export type FolderListCode = "mac-denied";
+
+export type FolderListResult = { ok: true; listing: FolderListing } | { ok: false; error: string; code?: FolderListCode };
+
+/** The English reason a harbor sends with `mac-denied` (older apps show it as is). */
+export const MAC_DENIED_MESSAGE =
+  "Your Mac didn't let Privateer open this folder. On the Mac, allow Privateer in System Settings > Privacy & Security > Files & Folders.";
 
 function homeDir(home?: string): string {
   const h = home ?? homedir();
@@ -103,26 +115,36 @@ export function expandSpawnCwd(cwd: string | undefined, fallback: string, home?:
   return abs;
 }
 
-/** List the folders inside `input` (see the header for what is and isn't shown). */
-export function listFolders(input: string, home?: string): FolderListResult {
+/**
+ * List the folders inside `input` (see the header for what is and isn't shown).
+ *
+ * Asynchronous on purpose: on macOS the first read of Documents, Desktop, Downloads or
+ * a volume raises a consent prompt and the read WAITS on it. A synchronous read froze
+ * the whole harbor for as long as the prompt sat there, so it couldn't even tell the
+ * phone (hostPrompt.ts) that the Mac was asking. Off the event loop it can.
+ */
+export async function listFolders(input: string, home?: string): Promise<FolderListResult> {
   const root = homeDir(home);
   const dir = resolveHomeFolder(input || "~", home);
   if (!dir) return { ok: false, error: "That folder isn't available. Pick one inside your home folder." };
   let names: string[] = [];
   try {
-    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+    for (const ent of await readdir(dir, { withFileTypes: true })) {
       if (ent.name.startsWith(".")) continue;
       let isDir = ent.isDirectory();
       if (!isDir && ent.isSymbolicLink()) {
         // A linked folder is listed only when it leads somewhere still under home.
         try {
-          const real = realpathSync(join(dir, ent.name));
-          isDir = isInside(root, real) && statSync(real).isDirectory();
+          const real = await realpath(join(dir, ent.name));
+          isDir = isInside(root, real) && (await stat(real)).isDirectory();
         } catch { isDir = false; }
       }
       if (isDir) names.push(ent.name);
     }
-  } catch {
+  } catch (e: any) {
+    // EPERM is the macOS privacy refusal (a TCC "Don't Allow", now or earlier); plain
+    // file permissions give EACCES, which the Mac's privacy settings can't fix.
+    if (e?.code === "EPERM" && process.platform === "darwin") return { ok: false, error: MAC_DENIED_MESSAGE, code: "mac-denied" };
     return { ok: false, error: "Couldn't read that folder." };
   }
   names.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));

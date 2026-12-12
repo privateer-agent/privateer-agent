@@ -97,6 +97,17 @@ test("forwardEvent sends up through the relay", () => {
   assert.equal(relay.events.length, 1);
 });
 
+test("onTerminate forwards to the config handler (a host without one drops it)", () => {
+  let ended = 0;
+  const bridge = new RemoteBridge({ onPrompt: () => {}, onTerminate: () => { ended++; } });
+  bridge.attachRelay(makeFakeRelay());
+  bridge.callbacks.onTerminate();
+  assert.equal(ended, 1);
+  const bare = new RemoteBridge({ onPrompt: () => {} });
+  bare.attachRelay(makeFakeRelay());
+  bare.callbacks.onTerminate(); // must not throw
+});
+
 test("no_quarter toggles state and echoes the ack", () => {
   setNoQuarter(false);
   const bridge = new RemoteBridge({ onPrompt: () => {} });
@@ -718,4 +729,70 @@ test("an owner's onQuestionUnwatched replaces the default push", async () => {
   assert.equal(told, 1);
   assert.equal(attentionPushes, 0);
   bridge.dispose();
+});
+
+// ── holdApprovals: an agent another agent started (fleet/fleet.ts) ──────────────
+
+test("holdApprovals: asked with nobody attached, the approval waits and goes out on attach", async () => {
+  attentionPushes = 0;
+  const waiting: boolean[] = [];
+  const bridge = new RemoteBridge({ onPrompt: () => {}, holdApprovals: { holdMs: 5_000, onWaiting: (w) => waiting.push(w) } });
+  const relay = makeFakeRelay();
+  relay.setController(false);
+  bridge.attachRelay(relay);
+  assert.equal(bridge.getRemote(), true, "always remote: no keyboard to fall back to");
+  let outcome: string | undefined;
+  void bridge.remoteAsk({ tool: "bash", kind: "bash", title: "Run npm test", detail: "npm test" }).then((d) => (outcome = d));
+  await tick();
+  assert.equal(outcome, undefined, "held, not denied");
+  assert.equal(relay.approvals.length, 0, "nobody to send it to yet");
+  assert.equal(attentionPushes, 1);
+  assert.deepEqual(waiting, [true]);
+  relay.setController(true);
+  bridge.callbacks.onControllerAttached();
+  assert.equal(relay.approvals.length, 1, "sent once someone opens it");
+  bridge.callbacks.onApprovalResponse(relay.approvals[0].id, "allow");
+  await tick();
+  assert.equal(outcome, "allow");
+  assert.deepEqual(waiting, [true, false]);
+});
+
+test("holdApprovals: the controller leaving doesn't deny an open approval; it is re-sent", async () => {
+  const bridge = new RemoteBridge({ onPrompt: () => {}, holdApprovals: { holdMs: 5_000 } });
+  const relay = makeFakeRelay();
+  bridge.attachRelay(relay);
+  let outcome: string | undefined;
+  void bridge.remoteAsk({ tool: "write", kind: "write", title: "Write a.txt", detail: "a.txt" }).then((d) => (outcome = d));
+  await tick();
+  assert.equal(relay.approvals.length, 1);
+  relay.setController(false);
+  bridge.callbacks.onControllerDetached();
+  await tick();
+  assert.equal(outcome, undefined);
+  relay.setController(true);
+  bridge.callbacks.onControllerAttached();
+  assert.equal(relay.approvals.length, 2);
+  assert.equal(relay.approvals[1].id, relay.approvals[0].id, "same id, so an answer to either lands");
+  bridge.callbacks.onApprovalResponse(relay.approvals[1].id, "deny");
+  await tick();
+  assert.equal(outcome, "deny");
+});
+
+test("holdApprovals: a hold nobody answers is denied", async () => {
+  const bridge = new RemoteBridge({ onPrompt: () => {}, holdApprovals: { holdMs: 30 } });
+  const relay = makeFakeRelay();
+  relay.setController(false);
+  bridge.attachRelay(relay);
+  const outcome = await bridge.remoteAsk({ tool: "bash", kind: "bash", title: "Run x", detail: "x" });
+  assert.equal(outcome, "deny");
+});
+
+test("without holdApprovals a detach still denies at once", async () => {
+  const bridge = new RemoteBridge({ onPrompt: () => {} });
+  const relay = makeFakeRelay();
+  bridge.attachRelay(relay);
+  const p = bridge.remoteAsk({ tool: "bash", kind: "bash", title: "Run x", detail: "x" });
+  await tick();
+  bridge.callbacks.onControllerDetached();
+  assert.equal(await p, "deny");
 });
