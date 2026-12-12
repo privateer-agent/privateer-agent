@@ -16,7 +16,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { ClaudeCodeDriver, claudeChildEnv, gateViewOf } from "../src/external/claudeCode.ts";
 import { makeExternalApprover } from "../src/external/gate.ts";
@@ -244,9 +244,8 @@ test("the child gets the user's environment without Privateer's or a parent Clau
 
 // ── Claude Code's tools through Privateer's gate ──────────────────────────────
 
-function approver(answer: "allow" | "deny" = "allow") {
+function approver(answer: "allow" | "deny" = "allow", cwd: string = tmpdir()) {
   const asked: string[] = [];
-  const cwd = tmpdir();
   const approve = makeExternalApprover({
     cwd,
     remoteAsk: async (req) => { asked.push(req.tool); return answer; },
@@ -265,6 +264,16 @@ test("gate: Claude Code's in-folder Read, Glob and Grep run without asking", asy
   assert.equal(await g.judge("Glob", { pattern: "**/*.ts" }), true);
   assert.equal(await g.judge("Grep", { pattern: "TODO", path: g.cwd }), true);
   assert.deepEqual(g.asked, []);
+});
+
+test("gate: a credential read is asked even inside the folder (home folder as cwd)", async () => {
+  const g = approver("deny", homedir());
+  assert.equal(await g.judge("Read", { file_path: join(homedir(), ".ssh", "id_ed25519") }), false);
+  assert.equal(await g.judge("Read", { file_path: join(homedir(), ".aws", "credentials") }), false);
+  assert.deepEqual(g.asked, ["Read", "Read"]);
+  // An ordinary file in the same folder still reads without asking.
+  assert.equal(await g.judge("Read", { file_path: join(homedir(), "notes.txt") }), true);
+  assert.equal(g.asked.length, 2);
 });
 
 test("gate: Claude Code's Bash, edits, outside reads and web calls are put to the driver", async () => {

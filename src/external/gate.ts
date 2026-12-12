@@ -1,11 +1,11 @@
 // Privateer's permission gate, applied to another vendor's agent's tool calls.
 //
 // The same decideToolCall our own sessions run, so an outside agent gets no softer
-// posture than ours: reads inside the folder pass silently, writes / shell / network
-// / anything outside the folder go to the person driving, and dangerous commands are
-// asked even when the app's no-quarter switch is up. Every call is treated as remote
-// (there is no keyboard user at the host to ask), so with nobody attached the
-// bridge's remoteAsk answers "deny" and the call is blocked.
+// posture than ours: reads inside the folder pass silently (credential files excepted),
+// writes / shell / network / anything outside the folder go to the person driving, and
+// dangerous commands are asked even when the app's no-quarter switch is up. Every call
+// is treated as remote (there is no keyboard user at the host to ask), so with nobody
+// attached the bridge's remoteAsk answers "deny" and the call is blocked.
 
 import { decideToolCall, isRemoteUnsafeTool, type GateController } from "../ext/permissionGate.ts";
 import { noQuarterActive } from "../permissions/noQuarter.ts";
@@ -33,6 +33,10 @@ export function makeExternalApprover(deps: ExternalGateDeps): (toolName: string,
     allowlist: [],
     allowedOutsideRoots: deps.allowedOutsideRoots ?? [],
     cwd: deps.cwd,
+    // A credential read (~/.ssh, ~/.aws, ~/.privateer keys…) is asked even inside the
+    // folder: a phone-started agent with no folder works in the home folder, and a
+    // prompt-injected one would otherwise read a private key without a word.
+    guardSecretReads: true,
     localAsk: async () => "deny",
     getRemote: () => true,
     getNoQuarter: deps.getNoQuarter,
