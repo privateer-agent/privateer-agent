@@ -4,8 +4,12 @@
 // posture than ours: reads inside the folder pass silently (credential files excepted),
 // writes / shell / network / anything outside the folder go to the person driving, and
 // dangerous commands are asked even when the app's no-quarter switch is up. Every call
-// is treated as remote (there is no keyboard user at the host to ask), so with nobody
-// attached the bridge's remoteAsk answers "deny" and the call is blocked.
+// is treated as remote (there is no keyboard user at the host to ask). With the relay
+// down the bridge's remoteAsk answers "deny" at once; with the relay up but nobody
+// attached it keeps the request for whoever attaches (and pushes the phone), and
+// denies it if no answer comes within its timeout (remoteBridge approvalTimeoutMs,
+// 10 min). APPROVAL_BACKSTOP_MS below is only a second bound for an approver that
+// has no timeout of its own.
 
 import { decideToolCall, isRemoteUnsafeTool, type GateController } from "../ext/permissionGate.ts";
 import { noQuarterActive } from "../permissions/noQuarter.ts";
@@ -21,9 +25,16 @@ export interface ExternalGateDeps {
    * files the app sent). Held by reference: the host may add to it later.
    */
   allowedOutsideRoots?: string[];
+  /** Override the backstop bound on one approval (tests). */
+  approvalTimeoutMs?: number;
   /** Told about each block, for the host's log. */
   onBlocked?: (toolName: string, reason: string) => void;
 }
+
+// Past the bridge's own 10-minute bound, so it never pre-empts it (the bridge's expiry
+// also forgets the request, so it isn't re-sent to the next app that attaches); it
+// exists so a remoteAsk without a timeout can't wedge the agent's tool call forever.
+const APPROVAL_BACKSTOP_MS = 11 * 60_000;
 
 export function makeExternalApprover(deps: ExternalGateDeps): (toolName: string, input: unknown, signal: AbortSignal) => Promise<boolean> {
   let mode: ReturnType<GateController["getMode"]> = "default";
@@ -42,6 +53,7 @@ export function makeExternalApprover(deps: ExternalGateDeps): (toolName: string,
     getNoQuarter: deps.getNoQuarter,
     getSkipAllPermissions: noQuarterActive,
     remoteAsk: deps.remoteAsk,
+    approvalTimeoutMs: deps.approvalTimeoutMs ?? APPROVAL_BACKSTOP_MS,
     blockedWhenRemote: isRemoteUnsafeTool,
   };
   return async (toolName, input, signal) => {

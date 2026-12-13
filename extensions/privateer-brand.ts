@@ -774,7 +774,7 @@ export default function privateerBrand(pi: any): void {
   // signin/signout stay registered as undocumented aliases — they were the shipped
   // names, they're in muscle memory and in older docs, and an alias costs nothing.
   pi.registerCommand?.("login", {
-    description: "Log in to your Privateer account · /login keys for a provider API key",
+    description: "Sign in: your Privateer account, a subscription (/login subscription) or a provider API key (/login keys)",
     handler: (_args: string, ctx: any) => doSignIn(ctx),
   });
   pi.registerCommand?.("logout", {

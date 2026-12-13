@@ -27,6 +27,44 @@ export function treeSpawnOptions(): { detached: boolean } {
   return { detached: !IS_WINDOWS };
 }
 
+// Every agent group this process started and that is still running. A group of its own
+// (`detached`) does NOT die with us: a harbor that exits before an agent's stop() ladder
+// finishes would leave Claude Code, its MCP servers and whatever they ran behind. So the
+// harbor ends what is left (endAllProcessTrees), and an exit we didn't plan for still
+// SIGKILLs every group on the way out.
+const live = new Set<ChildProcess>();
+let exitHookInstalled = false;
+
+/** Track a child started with treeSpawnOptions() by the real spawn, until it exits. */
+export function trackProcessTree(child: ChildProcess): void {
+  if (IS_WINDOWS || typeof child.pid !== "number") return;
+  live.add(child);
+  child.once("exit", () => live.delete(child));
+  if (!exitHookInstalled) {
+    exitHookInstalled = true;
+    // Synchronous by necessity ('exit' runs no more event-loop turns).
+    process.once("exit", () => { for (const c of live) signalTree(c, "SIGKILL", true); });
+  }
+}
+
+/** How many tracked agent groups are still running. */
+export function liveProcessTrees(): number {
+  return live.size;
+}
+
+/**
+ * End every tracked group still running: SIGTERM, then SIGKILL after `killAfterMs` for
+ * any that are still there. For a process about to exit, after each agent's own stop()
+ * has had its chance.
+ */
+export async function endAllProcessTrees(killAfterMs = 1000): Promise<void> {
+  if (!live.size) return;
+  for (const c of live) signalTree(c, "SIGTERM", true);
+  const end = Date.now() + killAfterMs;
+  while (live.size && Date.now() < end) await new Promise((r) => setTimeout(r, 50));
+  for (const c of live) signalTree(c, "SIGKILL", true);
+}
+
 function signalTree(child: ChildProcess, sig: NodeJS.Signals, ownGroup: boolean): void {
   const pid = child.pid;
   if (!ownGroup || typeof pid !== "number" || pid <= 0) {

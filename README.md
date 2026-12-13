@@ -159,8 +159,9 @@ npm start
 
 ## Configure a provider
 
-Privateer reads keys from environment variables, or you can `/login` to an account and skip
-keys entirely. One provider is enough:
+Privateer reads keys from environment variables, or you can `/login` to a Privateer account and skip
+keys entirely. `/login keys` saves a provider key instead, and `/login subscription` signs in with a
+Claude, ChatGPT or Copilot plan. One provider is enough:
 
 ```bash
 export OPENROUTER_API_KEY=sk-or-...      # gateway to almost everything
@@ -392,14 +393,14 @@ API keys, and output is truncated and run through a secret redactor before it le
 ### Drive your other agents too
 
 **`privateer external <agent>`** puts another coding agent on the relay, so you can drive
-it from the app like a Privateer terminal: **Claude Code, Gemini CLI, OpenClaw and Pi**, the
-presets **Codex, GitHub Copilot, Cursor, OpenCode, goose, Qwen Code, Kiro CLI and Cline**,
+it from the app like a Privateer terminal: **Claude Code, Antigravity CLI, OpenClaw and Pi**, the
+presets **Codex, GitHub Copilot, Cursor, OpenCode, goose, Qwen Code, Kiro CLI, Cline and Hermes Agent**,
 or **your own**: any agent that speaks the Agent Client Protocol.
 
 ```sh
-privateer external claude     # or: codex, cursor, copilot, opencode, gemini, …
+privateer external claude     # or: codex, cursor, copilot, opencode, antigravity, …
 privateer external list       # which are installed on this computer
-privateer external login gemini   # sign an agent in to its own vendor, here
+privateer external login antigravity   # sign an agent in to its own vendor, here
 privateer external add amp --name Amp -- amp-acp   # add your own harness
 privateer external openclaw --setup   # once: an OpenClaw agent that asks before every shell command
 ```
@@ -695,7 +696,7 @@ yours load the same way, gated like the rest.
 | `/mode` | switch permission mode |
 | `/no-quarter` | turn the gate off for this session (**shift+tab**) |
 | `/verify` | fetch and check the TEE attestation for the current model |
-| `/login` · `/logout` | log in to a Privateer account (device flow) / log out |
+| `/login` · `/logout` | sign in with a Privateer account, a subscription (Claude, ChatGPT, Copilot…) or a provider API key; `/login keys`, `/login subscription` or `/login <provider>` go straight there / log out |
 | `/remote-access` | let the app drive this terminal (off by default) |
 | `/connect` · `/mcp` | manage MCP connectors / see what connected and sign in |
 | `/speak` · `/talk` | read answers aloud / voice input (**alt+t** is push-to-talk) |
@@ -719,7 +720,7 @@ Shell commands:
 | `privateer harbor …` · `privateer channels …` | manage the background services |
 | `privateer mcp list\|login\|logout\|add\|remove` | manage MCP servers from the shell |
 | `privateer acp` | serve the agent to an ACP host ([`docs/acp.md`](docs/acp.md)) |
-| `privateer external <agent>` | drive Claude Code, Codex, Cursor, Gemini CLI, … or your own ACP agent from the app; `list`, `add`, `remove` ([`docs/external-agents.md`](docs/external-agents.md)) |
+| `privateer external <agent>` | drive Claude Code, Codex, Cursor, Antigravity CLI, … or your own ACP agent from the app; `list`, `add`, `remove` ([`docs/external-agents.md`](docs/external-agents.md)) |
 | `privateer fresh [n]` | swap a running terminal's agent from another terminal, even a stuck one |
 | `privateer -p "…"` | one-shot run ([spending flags](#one-shot-runs--p-and-spending)) |
 | `privateer --private` | tools only on a verified-private model, never the network ([details](#hand-off-sensitive-work)) |

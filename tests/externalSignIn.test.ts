@@ -30,25 +30,16 @@ const def = (kind: string) => {
 };
 const noRun: StatusRunner = async () => { throw new Error("must not run"); };
 
-test("gemini: needed with nothing, ok with oauth file or key, unknown with .env or another auth type", async () => {
+test("antigravity: ok only with a Gemini key AND modelProvider gemini, else unknown (keyring login)", async () => {
   const h = home();
   const env = { HOME: h, PATH: "" };
-  assert.equal(await signInState(def("gemini"), env, { run: noRun }), "needed");
-  assert.equal(await signInState(def("gemini"), { ...env, GEMINI_API_KEY: "x" }, { run: noRun }), "ok");
-  assert.equal(await signInState(def("gemini"), { ...env, GEMINI_FORCE_ENCRYPTED_FILE_STORAGE: "true" }, { run: noRun }), "unknown");
-  mkdirSync(join(h, ".gemini"));
-  writeFileSync(join(h, ".gemini", "settings.json"), JSON.stringify({ security: { auth: { selectedType: "vertex-ai" } } }));
-  assert.equal(await signInState(def("gemini"), env, { run: noRun }), "unknown");
-  writeFileSync(join(h, ".gemini", "settings.json"), JSON.stringify({ security: { auth: { selectedType: "oauth-personal" } } }));
-  assert.equal(await signInState(def("gemini"), env, { run: noRun }), "needed");
-  writeFileSync(join(h, ".gemini", "oauth_creds.json"), "{}");
-  assert.equal(await signInState(def("gemini"), env, { run: noRun }), "ok");
-  // GEMINI_CLI_HOME moves where it looks.
-  const other = home();
-  assert.equal(await signInState(def("gemini"), { ...env, GEMINI_CLI_HOME: other }, { run: noRun }), "needed");
-  const h2 = home();
-  writeFileSync(join(h2, ".env"), "GEMINI_API_KEY=x");
-  assert.equal(await signInState(def("gemini"), { HOME: h2 }, { run: noRun }), "unknown");
+  assert.equal(await signInState(def("antigravity"), env, { run: noRun }), "unknown");
+  // The key alone does nothing in Antigravity.
+  assert.equal(await signInState(def("antigravity"), { ...env, GEMINI_API_KEY: "x" }, { run: noRun }), "unknown");
+  mkdirSync(join(h, ".gemini", "antigravity-cli"), { recursive: true });
+  writeFileSync(join(h, ".gemini", "antigravity-cli", "settings.json"), JSON.stringify({ modelProvider: "gemini" }));
+  assert.equal(await signInState(def("antigravity"), { ...env, GEMINI_API_KEY: "x" }, { run: noRun }), "ok");
+  assert.equal(await signInState(def("antigravity"), env, { run: noRun }), "unknown");
 });
 
 test("codex, goose, openclaw, pi, qwen: the files their CLIs write", async () => {
@@ -73,6 +64,26 @@ test("codex, goose, openclaw, pi, qwen: the files their CLIs write", async () =>
   writeFileSync(join(h, ".pi", "agent", "auth.json"), "{}");
   assert.equal(await signInState(def("pi"), env), "ok");
   assert.equal(await signInState(def("qwen-code"), { ...env, DASHSCOPE_API_KEY: "x" }), "ok");
+});
+
+test("hermes: needed only with no key, no auth.json, no .env and no provider in config.yaml", async () => {
+  const h = home();
+  const env = { HOME: h };
+  assert.equal(await signInState(def("hermes"), env, { run: noRun }), "needed", "never set up");
+  assert.equal(await signInState(def("hermes"), { ...env, OPENROUTER_API_KEY: "k" }, { run: noRun }), "ok", "a key");
+  const hh = join(h, ".hermes");
+  mkdirSync(hh);
+  writeFileSync(join(hh, "config.yaml"), "approvals:\n  mode: manual\n");
+  assert.equal(await signInState(def("hermes"), env, { run: noRun }), "needed", "a config with no provider");
+  writeFileSync(join(hh, "config.yaml"), "model:\n  provider: openrouter\n");
+  assert.equal(await signInState(def("hermes"), env, { run: noRun }), "unknown", "a provider whose key we can't see");
+  writeFileSync(join(hh, ".env"), "");
+  assert.equal(await signInState(def("hermes"), env, { run: noRun }), "unknown", ".env is never read");
+  writeFileSync(join(hh, "auth.json"), "{}");
+  assert.equal(await signInState(def("hermes"), env, { run: noRun }), "ok", "its sign-in file");
+  // HERMES_HOME moves all of it.
+  const other = join(h, "elsewhere");
+  assert.equal(await signInState(def("hermes"), { ...env, HERMES_HOME: other }, { run: noRun }), "needed");
 });
 
 test("agents we can't see into are unknown, never needed", async () => {
@@ -108,11 +119,14 @@ test("the app's list marks installed agents that need a sign-in, with the comman
   const h = home();
   const bin = join(h, "bin");
   mkdirSync(bin);
-  for (const c of ["gemini", "openclaw"]) { writeFileSync(join(bin, c), "#!/bin/sh\n"); chmodSync(join(bin, c), 0o755); }
+  for (const c of ["goose", "openclaw", "agy"]) { writeFileSync(join(bin, c), "#!/bin/sh\n"); chmodSync(join(bin, c), 0o755); }
   const list = await listAgentsForAppWithSignIn({ HOME: h, PATH: bin }, join(h, "none.json"));
   const by = (k: string) => list.find((a) => a.kind === k)!;
-  assert.equal(by("gemini").signIn, "needed");
-  assert.equal(by("gemini").signInHint, "gemini");
+  assert.equal(by("goose").signIn, "needed");
+  assert.equal(by("goose").signInHint, "goose configure");
+  // Can't tell (keyring): shown ready, with its sign-in command to hand.
+  assert.equal(by("antigravity").signIn, undefined);
+  assert.equal(by("antigravity").signInHint, "agy acp --login");
   assert.equal(by("openclaw").signIn, "needed");
   assert.equal(by("openclaw").signInHint, "openclaw onboard");
   // Not installed: never marked, no hint.
@@ -126,15 +140,16 @@ test("sign-in commands resolve on PATH; Codex signs in through the codex CLI", a
   const h = home();
   const bin = join(h, "bin");
   mkdirSync(bin);
-  for (const c of ["gemini", "codex-acp"]) { writeFileSync(join(bin, c), "#!/bin/sh\n"); chmodSync(join(bin, c), 0o755); }
+  for (const c of ["agy", "codex-acp"]) { writeFileSync(join(bin, c), "#!/bin/sh\n"); chmodSync(join(bin, c), 0o755); }
   const env = { HOME: h, PATH: bin };
-  const g = await signInCommand(def("gemini"), env);
-  assert.deepEqual(g?.argv, [join(bin, "gemini")]);
-  assert.equal(g?.interactive, true);
+  const g = await signInCommand(def("antigravity"), env);
+  assert.deepEqual(g?.argv, [join(bin, "agy"), "acp", "--login"]);
+  assert.equal(g?.interactive, false);
   assert.equal(await signInCommand(def("codex"), env), null, "codex-acp alone can't sign in");
   writeFileSync(join(bin, "codex"), "#!/bin/sh\n"); chmodSync(join(bin, "codex"), 0o755);
   assert.deepEqual((await signInCommand(def("codex"), env))?.argv, [join(bin, "codex"), "login"]);
   assert.equal(signInHint(def("claude-code")), "claude auth login");
+  assert.equal(signInHint(def("hermes")), "hermes model");
   assert.equal(signInHint(def("cline")), null);
 });
 
@@ -143,9 +158,10 @@ test("sign-in errors: the vendors' wording, not ordinary failures", () => {
     "Not logged in · Please run /login",
     "Invalid API key · Please run /login",
     "OAuth token has expired. Please obtain a new token or refresh your existing token.",
-    "Gemini CLI couldn't open a session: Authentication required.",
+    "Antigravity CLI couldn't open a session: Authentication required.",
     "auth_required",
     "No API key found for anthropic",
+    "Hermes Agent couldn't open a session: Internal error: No LLM provider configured. Run `hermes model` to select a provider, or run `hermes setup` for first-time configuration.",
   ]) assert.ok(looksLikeSignInError(s), s);
   for (const s of [
     "Rate limited (429)",
@@ -158,11 +174,11 @@ test("sign-in errors: the vendors' wording, not ordinary failures", () => {
 test("sign-in requests: filed once a minute per agent, listed, cleared; desktop marker", () => {
   const root = home();
   const t0 = Date.now();
-  assert.deepEqual(fileSignInRequest(def("gemini"), root, t0), { filed: true, desktop: false });
-  assert.deepEqual(listSignInRequests(root).map((r) => [r.kind, r.name]), [["gemini", "Gemini CLI"]]);
+  assert.deepEqual(fileSignInRequest(def("antigravity"), root, t0), { filed: true, desktop: false });
+  assert.deepEqual(listSignInRequests(root).map((r) => [r.kind, r.name]), [["antigravity", "Antigravity CLI"]]);
   const at = listSignInRequests(root)[0].at;
   // Again right away: the one on file stands.
-  fileSignInRequest(def("gemini"), root, t0 + 1000);
+  fileSignInRequest(def("antigravity"), root, t0 + 1000);
   assert.equal(listSignInRequests(root)[0].at, at);
   // The desktop app's marker, fresh and stale.
   mkdirSync(signInRequestDir(root), { recursive: true });
@@ -173,6 +189,6 @@ test("sign-in requests: filed once a minute per agent, listed, cleared; desktop 
   assert.equal(desktopWatchingSignIns(root), false);
   writeFileSync(join(signInRequestDir(root), "junk.json"), '{"kind":"../x"}');
   assert.equal(listSignInRequests(root).length, 1, "malformed requests are skipped");
-  clearSignInRequest("gemini", root);
+  clearSignInRequest("antigravity", root);
   assert.equal(listSignInRequests(root).length, 0);
 });

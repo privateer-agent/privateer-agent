@@ -316,6 +316,32 @@ test("an agent that won't leave a no-ask mode isn't started", async () => {
   await d.stop();
 });
 
+test("startMode: an agent opened in another mode is put in it, and one that can't be isn't started", async () => {
+  const make = (env: NodeJS.ProcessEnv, events: EngineEvent[] = []) => new AcpDriver(
+    { kind: "antigravity", name: "Antigravity CLI", command: "agy", baseArgs: ["acp"], cwd: tmpdir(), spawnImpl: fakeSpawn, baseEnv: env, startMode: "default" },
+    ui(),
+    { onEvent: (e) => events.push(e), onExit: () => {} },
+  );
+  // "auto" isn't one chooseSafeMode would leave; startMode moves it anyway.
+  const events: EngineEvent[] = [];
+  const d = make({ ...process.env, FAKE_ACP_MODES: "auto:default,accept-edits,auto" }, events);
+  await d.start();
+  try {
+    await d.prompt("mode");
+    const deadline = Date.now() + 6000;
+    while (!events.some((e) => e.type === "finish") && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+    assert.equal(events.filter((e) => e.type === "text").map((e: any) => e.text).join(""), "mode=default");
+  } finally {
+    await d.stop();
+  }
+  const refuses = make({ ...process.env, FAKE_ACP_MODES: "auto:default,auto", FAKE_ACP_SETMODE: "fail" });
+  await assert.rejects(refuses.start(), /"auto" mode and wouldn't switch to "default"/);
+  await refuses.stop();
+  const lacks = make({ ...process.env, FAKE_ACP_MODES: "auto:auto,plan" });
+  await assert.rejects(lacks.start(), /offers no "default" mode/);
+  await lacks.stop();
+});
+
 test("an agent stuck in a no-ask mode starts, and the note says nothing will ask", async () => {
   const h = await harness(ui(), { ...process.env, FAKE_ACP_MODES: "yolo:yolo" });
   try {
@@ -329,9 +355,14 @@ test("the gate view never lets the agent's own labels make a request pass silent
   assert.deepEqual(acpGateView({ kind: "execute", title: "x", rawInput: { command: "ls" } }), { name: "bash", input: { command: "ls" } });
   // A request titled like one of our read-only builtins still lands as an unknown tool.
   assert.equal(acpGateView({ kind: "read", title: "read", rawInput: { path: "a" } }, "OpenClaw").name, "read (OpenClaw)");
-  // Gemini sends no rawInput: the person still sees the file and what would be written.
-  const gem = acpGateView({ kind: "edit", title: "Writing to x.txt", locations: [{ path: "/w/x.txt" }], content: [{ type: "diff", path: "x.txt", oldText: "", newText: "hi" }] }, "Gemini CLI");
-  assert.deepEqual(gem, { name: "Writing to x.txt (Gemini CLI)", input: { files: ["/w/x.txt"], changes: [{ path: "x.txt", newText: "hi" }] } });
+  // No rawInput: the person still sees the file and what would be written.
+  const bare = acpGateView({ kind: "edit", title: "Writing to x.txt", locations: [{ path: "/w/x.txt" }], content: [{ type: "diff", path: "x.txt", oldText: "", newText: "hi" }] }, "Some Agent");
+  assert.deepEqual(bare, { name: "Writing to x.txt (Some Agent)", input: { files: ["/w/x.txt"], changes: [{ path: "x.txt", newText: "hi" }] } });
+  // Antigravity: the command is CommandLine (the title only summarises it), and an MCP
+  // call through call_mcp_tool is named as the tool it is, not as a command.
+  assert.deepEqual(acpGateView({ kind: "execute", title: "Touch file", rawInput: { CommandLine: "rm -rf /w", toolSummary: "Touch file" } }, "Antigravity CLI"), { name: "bash", input: { command: "rm -rf /w" } });
+  assert.deepEqual(acpGateView({ kind: "execute", title: "MCP Tool start_agents", rawInput: { ServerName: "privateer_agents", ToolName: "start_agents", Arguments: { agents: [] } } }, "Antigravity CLI"),
+    { name: "privateer_agents/start_agents (Antigravity CLI)", input: { agents: [] } });
   assert.equal(pickOption([{ optionId: "a", kind: "allow_always" }], true), undefined);
   assert.equal(pickOption([{ optionId: "d", kind: "reject_always" }], false), "d");
 });

@@ -1,7 +1,7 @@
 // The environment an outside agent should inherit when the HARBOR starts it.
 //
 // `privateer external <agent>` typed in a terminal hands the agent that terminal's
-// environment, which is what the user's own `claude` / `gemini` / `openclaw` expects:
+// environment, which is what the user's own `claude` / `agy` / `openclaw` expects:
 // their PATH (Homebrew, nvm, ~/.local/bin), their API keys, their config dirs. The
 // harbor has none of that. launchd and systemd start it with a bare PATH and only the
 // two PRIVATEER_* variables the service file forwards (harbor/service.ts), so an agent
@@ -22,9 +22,16 @@ import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 
 const SHELL_TIMEOUT_MS = 10_000;
+// Fresh for a minute (so a spawn right after installing an agent still finds it). Past
+// that, up to STALE_MS old, the cached env is answered at once while ONE shell refreshes
+// it in the background: a login shell is slow (rc files, nvm, theme), and an app
+// attaching asked for it twice at once, each starting its own shell.
 const CACHE_MS = 60_000;
+const STALE_MS = 30 * 60_000;
 
 let cached: { at: number; env: NodeJS.ProcessEnv } | null = null;
+// The one shell read in flight; every caller in the meantime shares it.
+let inflight: Promise<NodeJS.ProcessEnv> | null = null;
 
 /** Parse `env -0` output between two markers. Exported for the test. */
 export function parseMarkedEnv(out: string, marker: string): NodeJS.ProcessEnv | null {
@@ -111,25 +118,59 @@ function askShell(): Promise<NodeJS.ProcessEnv | null> {
   });
 }
 
-/**
- * The user's login-shell environment, cached for a minute (so a spawn right after
- * installing an agent still finds it). Never rejects: a shell that can't be read
- * gives the fallback.
- */
-export async function userShellEnv(): Promise<NodeJS.ProcessEnv> {
-  if (cached && Date.now() - cached.at < CACHE_MS) return cached.env;
-  if (process.platform === "win32") {
-    const env = scrub(process.env);
+function refresh(): Promise<NodeJS.ProcessEnv> {
+  inflight ??= (async () => {
+    try {
+      if (process.platform === "win32") return scrub(process.env);
+      const got = await asker();
+      return got ? scrub(got) : fallbackEnv();
+    } catch {
+      return fallbackEnv();
+    }
+  })().then((env) => {
     cached = { at: Date.now(), env };
     return env;
+  }).finally(() => {
+    inflight = null;
+  });
+  return inflight;
+}
+
+/**
+ * The user's login-shell environment: fresh for a minute, then answered from the cache
+ * while one background read refreshes it (up to STALE_MS; older waits for the read).
+ * Concurrent callers share one shell. Never rejects: a shell that can't be read gives
+ * the fallback.
+ */
+export async function userShellEnv(): Promise<NodeJS.ProcessEnv> {
+  const age = cached ? Date.now() - cached.at : Infinity;
+  if (cached && age < CACHE_MS) return cached.env;
+  if (cached && age < STALE_MS) {
+    void refresh();
+    return cached.env;
   }
-  const got = await askShell();
-  const env = got ? scrub(got) : fallbackEnv();
-  cached = { at: Date.now(), env };
-  return env;
+  return refresh();
+}
+
+/** Start reading the shell now (the harbor at start), so the first spawn doesn't wait. */
+export function warmUserShellEnv(): void {
+  if (!cached) void refresh();
 }
 
 /** Test seam. */
 export function resetUserShellEnvCache(): void {
   cached = null;
+  inflight = null;
+}
+
+let asker: () => Promise<NodeJS.ProcessEnv | null> = askShell;
+
+/** Test seam: stand in for the login shell (null restores it). */
+export function setShellAskerForTest(fn: (() => Promise<NodeJS.ProcessEnv | null>) | null): void {
+  asker = fn ?? askShell;
+}
+
+/** Test seam: pretend the cache was filled `ageMs` ago. */
+export function setUserShellEnvCacheForTest(env: NodeJS.ProcessEnv, ageMs: number): void {
+  cached = { at: Date.now() - ageMs, env };
 }

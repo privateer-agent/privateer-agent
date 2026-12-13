@@ -1,5 +1,5 @@
 // A general Agent Client Protocol driver: any agent that speaks ACP over stdio, put on
-// the relay. OpenClaw (`openclaw acp`) was the first; Gemini CLI, the preset agents
+// the relay. OpenClaw (`openclaw acp`) was the first; Antigravity CLI, the preset agents
 // (Codex, Cursor, OpenCode, …) and the person's own custom agents all run through it
 // (catalog.ts holds their command lines).
 //
@@ -32,7 +32,8 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { acpMcpServer, type FleetAccess } from "../fleet/expose.ts";
 import { emptyUsage, type EngineEvent, type UsageTotals } from "../engine/events.ts";
 import type { AgentCommand, AgentControls, AgentModelChoice, DriverHooks, ExternalDriver, ExternalKind, ExternalUi, SwitchableDriver } from "./types.ts";
-import { stopProcessTree, treeSpawnOptions } from "./processTree.ts";
+import { stopProcessTree, trackProcessTree, treeSpawnOptions } from "./processTree.ts";
+import { LineBuffer } from "./lineBuffer.ts";
 
 const MAX_TOOL_TEXT = 64 * 1024;
 const STDERR_TAIL = 4000;
@@ -60,6 +61,10 @@ export interface AcpDriverOptions {
   args?: string[];
   /** What Privateer's approvals do and don't cover for this agent, shown to the person driving. */
   gateNote?: string;
+  /** The mode every session starts in, whatever the agent's own settings chose
+   *  (Antigravity's "default", which asks before edits and commands). The agent not
+   *  offering it, or refusing it, stops the start. */
+  startMode?: string;
   /** Test seam. */
   spawnImpl?: typeof spawn;
   /** The environment the child inherits from: the user's own. */
@@ -126,8 +131,15 @@ export function chooseSafeMode(modes: unknown): AcpModeChoice {
 export function acpGateView(toolCall: any, agentName = "agent"): { name: string; input: unknown } {
   const raw = toolCall?.rawInput && typeof toolCall.rawInput === "object" ? toolCall.rawInput : {};
   const title = typeof toolCall?.title === "string" && toolCall.title.trim() ? toolCall.title.trim() : "tool";
+  // An MCP tool behind one generic caller (Antigravity's call_mcp_tool, which it marks
+  // execute): name the server and tool, not a command that isn't one.
+  if (typeof raw.ServerName === "string" && raw.ServerName && typeof raw.ToolName === "string" && raw.ToolName) {
+    return { name: `${raw.ServerName}/${raw.ToolName} (${agentName})`, input: raw.Arguments ?? {} };
+  }
   if (toolCall?.kind === "execute") {
-    const command = typeof raw.command === "string" && raw.command ? raw.command : title;
+    // Antigravity names the command CommandLine; its title is only a summary of it.
+    const command = typeof raw.command === "string" && raw.command ? raw.command
+      : typeof raw.CommandLine === "string" && raw.CommandLine ? raw.CommandLine : title;
     return { name: "bash", input: { command } };
   }
   return { name: `${title} (${agentName})`, input: Object.keys(raw).length ? raw : describedInput(toolCall) };
@@ -136,7 +148,7 @@ export function acpGateView(toolCall: any, agentName = "agent"): { name: string;
 const GATE_TEXT_MAX = 2000;
 
 /**
- * What an agent that sends no rawInput (Gemini CLI) is asking to do, from the parts of
+ * What an agent that sends no rawInput is asking to do, from the parts of
  * the tool call it does send: the files it touches (`locations`) and the text it would
  * write (`diff` content). Only for the person deciding: every ACP gate view classifies
  * as an unknown tool and is asked whatever its input says.
@@ -246,7 +258,8 @@ export function acpSwitches(configOptions: unknown, models: unknown): AcpSwitche
 
 export class AcpDriver implements ExternalDriver, SwitchableDriver {
   private child?: ChildProcess;
-  private buf = "";
+  // stdout, split into records (lineBuffer.ts: one pass per chunk, bounded).
+  private readonly lines = new LineBuffer((line) => this.onLine(line));
   private stderrTail = "";
   private seq = 0;
   private readonly waiting = new Map<number, (msg: any) => void>();
@@ -342,6 +355,8 @@ export class AcpDriver implements ExternalDriver, SwitchableDriver {
       ...(this.opts.spawnImpl ? {} : treeSpawnOptions()),
     });
     this.child = child;
+    // Ended with us if we exit before stop() finishes (processTree.ts).
+    if (!this.opts.spawnImpl) trackProcessTree(child);
     const spawned = new Promise<void>((resolve, reject) => {
       child.once("spawn", () => resolve());
       child.once("error", (err: NodeJS.ErrnoException) => {
@@ -391,6 +406,15 @@ export class AcpDriver implements ExternalDriver, SwitchableDriver {
     this.rawModels = sess.result?.models;
     this.applySwitches();
 
+    const want = this.opts.startMode;
+    if (want && sess.result?.modes?.currentModeId !== want) {
+      const offered = Array.isArray(sess.result?.modes?.availableModes) && sess.result.modes.availableModes.some((m: any) => m?.id === want);
+      const res = offered ? await this.call("session/set_mode", { sessionId: this.sessionId, modeId: want }, START_TIMEOUT_MS) : null;
+      if (!offered || res?.error) {
+        throw new Error(`${this.opts.name} opened in its "${sess.result?.modes?.currentModeId ?? "?"}" mode and ${offered ? `wouldn't switch to "${want}": ${rpcErrorText(res!.error)}` : `offers no "${want}" mode`}. Privateer runs it only in "${want}", where it asks before acting.`);
+      }
+      return;
+    }
     const mode = chooseSafeMode(sess.result?.modes);
     if (mode.switchTo) {
       const res = await this.call("session/set_mode", { sessionId: this.sessionId, modeId: mode.switchTo }, START_TIMEOUT_MS);
@@ -517,17 +541,13 @@ export class AcpDriver implements ExternalDriver, SwitchableDriver {
   }
 
   private onStdout(chunk: string): void {
-    this.buf += chunk;
-    let nl: number;
-    while ((nl = this.buf.indexOf("\n")) >= 0) {
-      let line = this.buf.slice(0, nl);
-      this.buf = this.buf.slice(nl + 1);
-      if (line.endsWith("\r")) line = line.slice(0, -1);
-      if (!line.trim()) continue;
-      let msg: any;
-      try { msg = JSON.parse(line); } catch { continue; }
-      this.onMessage(msg);
-    }
+    this.lines.push(chunk);
+  }
+
+  private onLine(line: string): void {
+    let msg: any;
+    try { msg = JSON.parse(line); } catch { return; }
+    this.onMessage(msg);
   }
 
   private onMessage(msg: any): void {
@@ -637,7 +657,7 @@ export class AcpDriver implements ExternalDriver, SwitchableDriver {
           finish(() => reply(cancelled));
           return;
         }
-        // Some agents (Gemini CLI) announce a call that needs approval only here, with
+        // Some agents announce a call that needs approval only here, with
         // no tool_call update first; the app should still see it start.
         // Others (OpenClaw) announce the call first and then ask under a new id: that
         // approval is about the newest announced call still waiting to start.
@@ -661,7 +681,7 @@ export class AcpDriver implements ExternalDriver, SwitchableDriver {
           this.ui.notify(`${this.opts.name} offered no one-time approval for ${view.name}, so it was denied.`);
         }
         finish(() => reply(optionId ? { outcome: { outcome: "selected", optionId } } : cancelled));
-        // Not every agent reports a call it was refused (Gemini CLI doesn't); close it
+        // Not every agent reports a call it was refused; close it
         // here so the app doesn't show it running forever.
         if (ok !== true && typeof tc?.toolCallId === "string") this.closeDenied(tc.toolCallId);
       } catch {
@@ -682,6 +702,9 @@ export class AcpDriver implements ExternalDriver, SwitchableDriver {
     if (name === undefined) return;
     this.toolNames.delete(id);
     this.closedTools.add(id);
+    // Only late updates for a call just denied need catching; a long session must not
+    // keep every id it ever closed (oldest first: a Set iterates in insertion order).
+    if (this.closedTools.size > 500) this.closedTools.delete(this.closedTools.values().next().value as string);
     this.emit({ type: "tool-error", id, name, error: "Not approved by the person driving this session from the Privateer app." });
   }
 

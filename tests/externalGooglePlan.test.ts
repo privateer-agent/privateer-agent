@@ -56,7 +56,7 @@ test("OpenClaw: a Google Ultra OAuth profile warns; an API key doesn't", () => {
     assert.equal(externalDataUse("openclaw", "openrouter/some-model", { OPENCLAW_STATE_DIR: ultra }), undefined);
     assert.equal(externalDataUse("openclaw", undefined, { OPENCLAW_STATE_DIR: key }), undefined);
     // Only OpenClaw looks at OpenClaw's profiles.
-    assert.equal(externalDataUse("gemini", undefined, { OPENCLAW_STATE_DIR: ultra }), undefined);
+    assert.equal(externalDataUse("antigravity", undefined, { OPENCLAW_STATE_DIR: ultra }), undefined);
   } finally {
     for (const d of [ultra, key, none]) rmSync(d, { recursive: true, force: true });
   }

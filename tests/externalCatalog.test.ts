@@ -20,11 +20,11 @@ import {
 
 const fresh = () => join(mkdtempSync(join(tmpdir(), "pv-cat-")), "external-agents.json");
 
-test("eight presets ship beside the four built-ins, each with a distinct id", () => {
+test("nine presets ship beside the four built-ins, each with a distinct id", () => {
   const path = fresh();
   const all = allAgents(path);
-  assert.deepEqual(all.filter((d) => d.source === "builtin").map((d) => d.kind), ["claude-code", "gemini", "openclaw", "pi"]);
-  assert.deepEqual(all.filter((d) => d.source === "preset").map((d) => d.kind), ["codex", "copilot", "cursor", "opencode", "goose", "qwen-code", "kiro", "cline"]);
+  assert.deepEqual(all.filter((d) => d.source === "builtin").map((d) => d.kind), ["claude-code", "antigravity", "openclaw", "pi"]);
+  assert.deepEqual(all.filter((d) => d.source === "preset").map((d) => d.kind), ["codex", "copilot", "cursor", "opencode", "goose", "qwen-code", "kiro", "cline", "hermes"]);
   const ids = all.flatMap((d) => [d.kind, ...(d.aliases ?? [])]);
   assert.equal(new Set(ids).size, ids.length);
   for (const d of all.filter((x) => x.source === "preset")) assert.equal(d.driver, "acp");
@@ -33,7 +33,10 @@ test("eight presets ship beside the four built-ins, each with a distinct id", ()
 test("names resolve through aliases, case-insensitively", () => {
   const path = fresh();
   assert.equal(resolveAgent("claude", path)?.kind, "claude-code");
-  assert.equal(resolveAgent("Gemini-CLI", path)?.kind, "gemini");
+  assert.equal(resolveAgent("agy", path)?.kind, "antigravity");
+  // Gemini CLI was retired for personal accounts; its names now start Antigravity.
+  assert.equal(resolveAgent("Gemini-CLI", path)?.kind, "antigravity");
+  assert.equal(resolveAgent("gemini", path)?.kind, "antigravity");
   assert.equal(resolveAgent("cursor-agent", path)?.kind, "cursor");
   assert.equal(resolveAgent("qwen", path)?.kind, "qwen-code");
   assert.equal(resolveAgent("nope", path), null);

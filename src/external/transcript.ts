@@ -9,14 +9,20 @@
 // showed an empty session, as if nothing had happened in it.
 //
 // In memory only, and bounded: it dies with the session, and it holds no more than the
-// relay would send anyway (RelayClient.sendSnapshot keeps the last 80 entries).
+// relay would send anyway (RelayClient.sendSnapshot: the conversation as far back as
+// its budget reaches, the detail for the newest 80 entries). The two are capped apart:
+// one cap over every kind let a tool-heavy turn push the prompts out, and the full
+// snapshot then replaced the app's feed with a history that began mid-turn.
 //
 // Pure (no relay import) so it can be tested against plain events.
 
 import type { EngineEvent } from "../engine/events.ts";
 import type { SnapshotEntry } from "../remote/transcriptSnapshot.ts";
 
-const MAX_ENTRIES = 200;
+// The conversation (`you`, `assistant`) and the detail (tools, reasoning, notices) are
+// evicted separately, oldest first; detail goes long before the conversation does.
+const MAX_TALK = 400;
+const MAX_DETAIL = 200;
 const MAX_TEXT = 8000;
 const MAX_TOOL_TEXT = 2000;
 const STOPPED = "Stopped before it finished.";
@@ -34,8 +40,12 @@ function clip(s: string, n: number): string {
   return s.length > n ? s.slice(0, n - 1) + "…" : s;
 }
 
+const isTalkEntry = (e: SnapshotEntry): boolean => e.kind === "you" || e.kind === "assistant";
+
 export class ExternalTranscript {
   private entries: SnapshotEntry[] = [];
+  private talk = 0;
+  private detail = 0;
   // The entry streamed text/reasoning is appended to, while it is the latest one.
   private open: SnapshotEntry | null = null;
 
@@ -118,7 +128,19 @@ export class ExternalTranscript {
   private push(entry: SnapshotEntry): void {
     this.open = null;
     this.entries.push(entry);
-    if (this.entries.length > MAX_ENTRIES) this.entries.splice(0, this.entries.length - MAX_ENTRIES);
+    const isTalk = isTalkEntry(entry);
+    if (isTalk) this.talk++;
+    else this.detail++;
+    if (this.detail > MAX_DETAIL) this.evictOldest(false);
+    if (this.talk > MAX_TALK) this.evictOldest(true);
+  }
+
+  private evictOldest(talk: boolean): void {
+    const i = this.entries.findIndex((e) => isTalkEntry(e) === talk);
+    if (i < 0) return;
+    this.entries.splice(i, 1);
+    if (talk) this.talk--;
+    else this.detail--;
   }
 
   private findTool(id: string): SnapshotEntry | undefined {

@@ -1,8 +1,10 @@
-// Which outside agents this computer can start: the four with their own drivers, eight
+// Which outside agents this computer can start: the four with their own drivers, the
 // popular ACP agents that come preset, and the person's own (a custom harness).
 //
-//   built-in   Pi, Claude Code, OpenClaw, Gemini CLI: each has a driver or setup of
-//              its own (piRpc.ts, claudeCode.ts, openclawAgent.ts, Gemini's flags).
+//   built-in   Pi, Claude Code, OpenClaw, Antigravity CLI: each has a driver or setup
+//              of its own (piRpc.ts, claudeCode.ts, openclawAgent.ts, antigravityAcpArgs).
+//              Antigravity replaced Gemini CLI, which Google stopped serving for personal
+//              accounts on 2026-06-18; "gemini" and "gemini-cli" now name Antigravity.
 //   preset     agents that speak the Agent Client Protocol over stdio, run through the
 //              generic AcpDriver with the command line their vendor documents. Taken
 //              from the ACP registry (cdn.agentclientprotocol.com/registry/v1/latest),
@@ -20,7 +22,7 @@ import { accessSync, constants, existsSync, mkdirSync, readFileSync, renameSync,
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { globalDir } from "../config/paths.ts";
 
-export type AgentDriverKind = "pi" | "claude-code" | "openclaw" | "gemini" | "acp";
+export type AgentDriverKind = "pi" | "claude-code" | "openclaw" | "antigravity" | "acp";
 export type AgentSource = "builtin" | "preset" | "custom";
 
 export interface AgentDef {
@@ -39,6 +41,18 @@ export interface AgentDef {
   install?: string;
   /** Other names people type. */
   aliases?: string[];
+  /** For an ACP agent: the session mode it always runs in, the one that asks (Hermes's
+   *  "default"). The start fails if the agent won't take it (acpClient.ts startMode). */
+  startMode?: string;
+}
+
+/**
+ * Antigravity's ACP command line. Telemetry off; the attachments folder joins the
+ * workspace, since its file tools read only there. No permission flag: it starts in its
+ * Default mode, which asks before edits and commands.
+ */
+export function antigravityAcpArgs(attachDir: string): string[] {
+  return ["acp", "--disable-telemetry", "--add-dir", attachDir];
 }
 
 /** Where custom agents are kept. */
@@ -48,7 +62,7 @@ export function customAgentsPath(): string {
 
 const BUILTIN: AgentDef[] = [
   { kind: "claude-code", name: "Claude Code", driver: "claude-code", source: "builtin", command: "claude", baseArgs: [], aliases: ["claude", "claudecode"], install: "npm install -g @anthropic-ai/claude-code" },
-  { kind: "gemini", name: "Gemini CLI", driver: "gemini", source: "builtin", command: "gemini", baseArgs: [], aliases: ["gemini-cli"], install: "npm install -g @google/gemini-cli" },
+  { kind: "antigravity", name: "Antigravity CLI", driver: "antigravity", source: "builtin", command: "agy", baseArgs: [], aliases: ["agy", "antigravity-cli", "gemini", "gemini-cli"], install: "curl -fsSL https://antigravity.google/cli/install.sh | bash" },
   { kind: "openclaw", name: "OpenClaw", driver: "openclaw", source: "builtin", command: "openclaw", baseArgs: [], install: "see openclaw.ai" },
   { kind: "pi", name: "Pi", driver: "pi", source: "builtin", command: "pi", baseArgs: [] },
 ];
@@ -65,6 +79,10 @@ const PRESETS: AgentDef[] = [
   { kind: "qwen-code", name: "Qwen Code", driver: "acp", source: "preset", command: "qwen", baseArgs: ["--acp"], aliases: ["qwen"], install: "npm install -g @qwen-code/qwen-code" },
   { kind: "kiro", name: "Kiro CLI", driver: "acp", source: "preset", command: "kiro-cli", baseArgs: ["acp"], aliases: ["kiro-cli"], install: "see kiro.dev/docs/cli" },
   { kind: "cline", name: "Cline", driver: "acp", source: "preset", command: "cline", baseArgs: ["--acp"], aliases: ["cline-cli"], install: "npm install -g cline" },
+  // Nous Research's agent. ACP is an optional part of its install; `hermes acp --check`
+  // says whether it is there. Pinned to its "default" mode, which asks before edits
+  // (hermes.ts says what else it asks about).
+  { kind: "hermes", name: "Hermes Agent", driver: "acp", source: "preset", command: "hermes", baseArgs: ["acp"], aliases: ["hermes-agent", "nous-hermes"], startMode: "default", install: "see hermes-agent.nousresearch.com, then add its ACP part (`hermes acp --check` says if it is missing)" },
 ];
 
 // ── custom agents ─────────────────────────────────────────────────────────────
@@ -243,6 +261,8 @@ export interface AgentListing {
   signIn?: "needed";
   /** The vendor's own sign-in command as typed ("codex login"), when there is one. */
   signInHint?: string;
+  /** "approve": the step is approving this computer on OpenClaw's gateway (signIn.ts). */
+  signInAction?: "approve";
 }
 
 /**
@@ -265,14 +285,15 @@ export function listAgentsForApp(env: NodeJS.ProcessEnv, path = customAgentsPath
  * harbor sends the app; the checks run side by side and each is bounded.
  */
 export async function listAgentsForAppWithSignIn(env: NodeJS.ProcessEnv, path = customAgentsPath()): Promise<AgentListing[]> {
-  const { signInState, signInHint } = await import("./signIn.ts");
+  const { signInState, signInHint, signInAction } = await import("./signIn.ts");
   const defs = allAgents(path);
   const base = listAgentsForApp(env, path);
   return Promise.all(base.map(async (a, i) => {
     const def = defs[i];
     if (!a.installed || !def || def.kind !== a.kind) return a;
-    const hint = signInHint(def);
+    const hint = signInHint(def, env);
     const state = await signInState(def, env).catch(() => "unknown" as const);
-    return { ...a, ...(state === "needed" ? { signIn: "needed" as const } : null), ...(hint ? { signInHint: hint } : null) };
+    const action = state === "needed" ? signInAction(def, env) : undefined;
+    return { ...a, ...(state === "needed" ? { signIn: "needed" as const } : null), ...(hint ? { signInHint: hint } : null), ...(action ? { signInAction: action } : null) };
   }));
 }

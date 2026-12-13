@@ -57,12 +57,34 @@ test("transcript: text after a tool call is a new entry, not glued to the one be
 
 test("transcript: bounded, and a snapshot is a copy", () => {
   const tr = new ExternalTranscript();
-  for (let i = 0; i < 260; i++) tr.addPrompt(`p${i}`);
-  assert.equal(tr.length, 200);
+  for (let i = 0; i < 460; i++) tr.addPrompt(`p${i}`);
+  assert.equal(tr.length, 400);
   const s = tr.snapshot();
   assert.equal(s[0].text, "p60");
   s[0].text = "edited";
   assert.equal(tr.snapshot()[0].text, "p60");
+});
+
+// 2026-12-13: one 200-entry cap over every kind let a tool-heavy turn push the prompts
+// out, and the full snapshot then replaced the app's feed with history from mid-turn.
+test("transcript: tool-heavy turns evict tools first, never the prompts", () => {
+  const tr = new ExternalTranscript();
+  tr.addPrompt("first prompt");
+  tr.onEvent({ type: "text", text: "First answer." } as any);
+  tr.onEvent({ type: "finish" } as any);
+  tr.addPrompt("second prompt");
+  for (let i = 0; i < 500; i++) {
+    tr.onEvent({ type: "tool-call", id: `t${i}`, name: "Bash", input: { command: `step ${i}` } } as any);
+    tr.onEvent({ type: "tool-result", id: `t${i}`, name: "Bash", output: "ok" } as any);
+  }
+  tr.onEvent({ type: "text", text: "Done." } as any);
+  const s = tr.snapshot();
+  const talk = s.filter((e) => e.kind === "you" || e.kind === "assistant").map((e) => e.text);
+  assert.deepEqual(talk, ["first prompt", "First answer.", "second prompt", "Done."]);
+  const tools = s.filter((e) => e.kind === "tool");
+  assert.equal(tools.length, 200, "detail is capped on its own");
+  assert.equal(tools[tools.length - 1].tool?.id, "t499", "the newest tools are the ones kept");
+  assert.equal(s[0].text, "first prompt", "the feed starts at the start, not mid-turn");
 });
 
 function alive(pid: number): boolean {

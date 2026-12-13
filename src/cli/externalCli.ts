@@ -29,13 +29,14 @@ function usage(): string {
     "                 OpenClaw config (backed up first), then exit",
     "",
     "Approvals come to whoever is driving from the app. Pi and Claude Code ask through",
-    "Privateer's rules (reads inside the folder run, anything else asks). Gemini CLI",
-    "asks about shell commands, edits and web fetches. OpenClaw asks before every",
-    "shell command once --setup has added its locked-down agent; without it, OpenClaw's",
-    "own settings decide, and out of the box it asks about nothing. Every other agent",
-    "asks what its own settings say to ask; one left in a mode that asks about nothing",
-    "is switched to its asking mode for the session. The agent uses its own model and",
-    "settings, so Privateer's privacy protections don't cover what it sends.",
+    "Privateer's rules (reads inside the folder run, anything else asks). Antigravity",
+    "CLI asks about shell commands, edits, web fetches and MCP tools. OpenClaw asks",
+    "before every shell command once --setup has added its locked-down agent; without",
+    "it, OpenClaw's own settings decide, and out of the box it asks about nothing.",
+    "Every other agent asks what its own settings say to ask; one left in a mode that",
+    "asks about nothing is switched to its asking mode for the session. The agent uses",
+    "its own model and settings, so Privateer's privacy protections don't cover what",
+    "it sends.",
     "You can also start one from the app: Agents → New agent on this computer.",
     "Needs this computer signed in to Privateer and Remote access on.",
   ].join("\n");
@@ -139,7 +140,7 @@ async function login(typed: string | undefined, userEnv: NodeJS.ProcessEnv, user
     process.stderr.write(`${def.name} isn't installed on this computer.${def.install ? ` Install it: ${def.install}` : ""}\n`);
     return 1;
   }
-  const { signInCommand, signInState } = await import("../external/signIn.ts");
+  const { signInCommand, signInState, signInAction } = await import("../external/signIn.ts");
   const { childEnv } = await import("../external/piRpc.ts");
   // The user's own environment, without Privateer's variables (and Pi pinned to the
   // user's own settings folder, never Privateer's).
@@ -152,8 +153,11 @@ async function login(typed: string | undefined, userEnv: NodeJS.ProcessEnv, user
     return 1;
   }
   const before = await signInState(def, env);
+  // OpenClaw's gateway holding this computer's connection: the step is approving it.
+  const approving = signInAction(def, env) === "approve";
   if (before === "ok") process.stdout.write(`${def.name} already looks signed in. Running its sign-in anyway.\n`);
-  process.stdout.write(`Signing in to ${def.name}: running \`${cmd.shown}\`. Follow its steps.\n`);
+  if (approving) process.stdout.write(`${def.name}'s gateway is waiting for you to approve this computer's connection. It shows the request, then asks before approving.\n`);
+  else process.stdout.write(`Signing in to ${def.name}: running \`${cmd.shown}\`. Follow its steps.\n`);
   if (cmd.interactive) process.stdout.write(`It opens ${def.name} itself: once you're signed in, quit it (/quit, or Ctrl+C twice) to come back here.\n`);
   process.stdout.write("\n");
   const { spawn } = await import("node:child_process");
@@ -162,12 +166,14 @@ async function login(typed: string | undefined, userEnv: NodeJS.ProcessEnv, user
     child.once("error", (e) => { process.stderr.write(`Couldn't run ${cmd.shown}: ${e.message}\n`); resolve(1); });
     child.once("exit", (c) => resolve(c ?? 1));
   });
+  const { clearSignInRequest, noteSignInChanged } = await import("../external/signIn.ts");
+  // A harbor on this computer caches the sign-in check; tell it to ask again.
+  noteSignInChanged();
   const after = await signInState(def, env);
-  const { clearSignInRequest } = await import("../external/signIn.ts");
   process.stdout.write("\n");
   if (after === "ok") {
     clearSignInRequest(def.kind);
-    process.stdout.write(`${def.name} is signed in. Start it from the Privateer app again.\n`);
+    process.stdout.write(approving ? `${def.name} is approved. Start it from the Privateer app again.\n` : `${def.name} is signed in. Start it from the Privateer app again.\n`);
     return 0;
   }
   if (after === "needed") {

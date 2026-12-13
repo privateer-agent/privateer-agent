@@ -182,6 +182,11 @@ function parseSpec(spec: string): { provider: string; modelId: string } {
   return { provider: spec.slice(0, sep), modelId: spec.slice(sep + 1) };
 }
 
+// The most a shutdown waits for live sessions to stop and post their answers (an
+// agent's own stop ladder is 3 s grace + 2 s SIGTERM + 2 s SIGKILL). launchd's default
+// exit timeout is 20 s.
+const SHUTDOWN_CAP_MS = 8_000;
+
 function log(msg: string): void {
   process.stdout.write(`[${new Date().toISOString()}] ${msg}\n`);
 }
@@ -330,6 +335,11 @@ export class Harbor {
   // could post the same items (duplicates in the Inbox) and the slower one's save would
   // overwrite what the faster one left.
   private flushing?: Promise<void>;
+  // A live session's result being posted right now (deliverResult): already on the
+  // pending queue, so the flush must not post it a second time meanwhile.
+  private readonly delivering = new Set<string>();
+  // …and the posts themselves, which a shutdown waits for (within its cap).
+  private readonly deliveries = new Set<Promise<void>>();
 
   // App-facing routine management (list/save/delete/pause/run) over the harbor's
   // relay. Run-now is injected here since only the harbor can actually fire one;
@@ -402,18 +412,57 @@ export class Harbor {
     this.timer = setInterval(() => void this.tick(), TICK_MS);
     this.syncRelay();
     void this.flushPendingCloud();
+    // Read the login shell now, not on the first spawn or attach (a few seconds with
+    // nvm and a prompt theme). Never on hosted Harbor, which has no user shell to read.
+    if (!isHosted()) void import("../external/userShellEnv.ts").then((m) => m.warmUserShellEnv()).catch(() => {});
     const count = loadRoutines().filter((r) => r.enabled).length;
     log(`harbor started (pid ${process.pid}); ${count} enabled routine(s). Tick every ${TICK_MS / 1000}s.`);
     void this.tick();
   }
 
-  stop(): void {
+  // Resolves once the live sessions have stopped and filed their answers, or after
+  // SHUTDOWN_CAP_MS, whichever is first; then whatever agent process is still running is
+  // ended. A caller about to exit awaits it: exiting first used to kill each session's
+  // stop half way (its answer not yet posted) and leave the agents' process groups,
+  // which do not die with us, running.
+  stop(): Promise<void> {
     if (this.timer) clearInterval(this.timer);
     this.server?.close();
     this.relay?.stop();
     // Tear down any live spawned sessions (each revokes its own account session).
-    for (const handle of this.liveTasks.values()) void handle.stop();
+    const stops = [...this.liveTasks.values()].map((handle) => handle.stop().catch(() => {}));
     this.liveTasks.clear();
+    return (async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cap = new Promise<void>((r) => { timer = setTimeout(r, SHUTDOWN_CAP_MS); });
+      // A session files its answer as it stops, so the posts are known once the stops are.
+      const settled = Promise.allSettled(stops).then(() => Promise.allSettled([...this.deliveries]));
+      await Promise.race([settled, cap]);
+      clearTimeout(timer);
+      const { endAllProcessTrees } = await import("../external/processTree.ts");
+      await endAllProcessTrees(1000);
+    })();
+  }
+
+  // A live session's answer for the Inbox. Queued on disk FIRST and removed once
+  // posted: a harbor that exits mid-post (shutdown, a crash) used to lose it, since
+  // the queue was only written after a failure. The next flush sends what is left.
+  private deliverResult(entry: PendingCloud): void {
+    const key = pendingKey(entry);
+    try { addPendingCloud(entry); } catch (e) { log(`couldn't queue a result: ${(e as Error).message}`); }
+    this.delivering.add(key);
+    const p = (async () => {
+      try {
+        const ok = await this.postOutbox(entry.routine, entry.at, entry.status, entry.content, entry.kind ?? "task", entry.media ?? [], entry.source);
+        if (ok) savePendingCloud(loadPendingCloud().filter((q) => pendingKey(q) !== key));
+      } catch (e) {
+        log(`outbox post failed (kept for the next flush): ${(e as Error).message}`);
+      } finally {
+        this.delivering.delete(key);
+      }
+    })();
+    this.deliveries.add(p);
+    void p.finally(() => this.deliveries.delete(p));
   }
 
   private syncRelay(): void {
@@ -567,9 +616,16 @@ export class Harbor {
   // user's login-shell PATH, the one a spawn would use). Ids and names only: a custom
   // agent's command line and env stay on this computer. Never on hosted Harbor, which
   // has none of the person's agents or accounts.
+  //
+  // Single-flight: an attach pushes it and the app asks for it at the same moment, and
+  // each used to read the login shell and run every sign-in check (Claude Code's is a
+  // process start). A request arriving mid-read is answered by that read's frame; the
+  // shell env and the sign-in checks are cached underneath (userShellEnv, signIn.ts).
+  private outsideAgentsRun?: Promise<void>;
   private pushOutsideAgents(): void {
     if (isHosted()) return;
-    void (async () => {
+    if (this.outsideAgentsRun) return;
+    this.outsideAgentsRun = (async () => {
       try {
         const { userShellEnv } = await import("../external/userShellEnv.ts");
         const { listAgentsForAppWithSignIn } = await import("../external/catalog.ts");
@@ -577,7 +633,9 @@ export class Harbor {
       } catch (e) {
         log(`couldn't list outside agents: ${(e as Error).message}`);
       }
-    })();
+    })().finally(() => {
+      this.outsideAgentsRun = undefined;
+    });
   }
 
   // The phone asked for an outside agent to be signed in on this computer
@@ -792,6 +850,8 @@ export class Harbor {
     if (queue.length === 0) return;
     const sent = new Set<string>();
     for (const p of queue) {
+      // Being posted by deliverResult right now: that post removes it.
+      if (this.delivering.has(pendingKey(p))) continue;
       // Stop at the first failure: order is preserved, and whatever broke this one
       // (offline, no outbox key yet) will break the rest too.
       if (!(await this.postOutbox(p.routine, p.at, p.status, p.content, p.kind ?? "routine", p.media ?? [], p.source))) break;
@@ -905,7 +965,7 @@ export class Harbor {
       // then tear down. If the report fails, stay up and try again next tick.
       if (!(await this.reportSchedule(true))) return;
       log("hosted: idle — suspending (server will wake for the next routine)");
-      this.stop();
+      await this.stop();
       void revokeLocalSessions().finally(() => process.exit(0));
       return;
     }
@@ -1274,9 +1334,7 @@ export class Harbor {
           const model = spec.model && spec.model.trim() ? spec.model : loadHarborConfig().defaultModel;
           // termId: the app's Follow up reopens the chat that drove this session.
           const source: OutboxSource = { prompt: spec.prompt, cwd: spec.cwd, model, termId };
-          if (!(await this.postOutbox(title, at, status, body, "task", [], source))) {
-            addPendingCloud({ routine: title, at, status, content: body, kind: "task", source });
-          }
+          this.deliverResult({ routine: title, at, status, content: body, kind: "task", source });
         })();
       },
     });
@@ -1303,7 +1361,7 @@ export class Harbor {
         const reason = (e as Error).message;
         log(`Couldn't start an outside agent: ${reason}`);
         // Not signed in to its own vendor: the app offers to sign it in on this computer.
-        this.relay?.sendTaskSpawnError(reason, (e as { signIn?: string }).signIn);
+        this.relay?.sendTaskSpawnError(reason, (e as { signIn?: string }).signIn, (e as { signInAction?: "approve" }).signInAction);
         this.relay?.sendNotice(`Couldn't start the agent: ${reason}`);
       }
     })();
@@ -1347,9 +1405,7 @@ export class Harbor {
           // Which agent answered, so the app's Inbox shows its mark (and the model
           // it reported, when it said).
           const source: OutboxSource = { prompt: spec.prompt, cwd: spec.cwd, agent: kind, termId, ...(model ? { model } : {}) };
-          if (!(await this.postOutbox(t, at, status, body, "task", [], source))) {
-            addPendingCloud({ routine: t, at, status, content: body, kind: "task", source });
-          }
+          this.deliverResult({ routine: t, at, status, content: body, kind: "task", source });
         })();
       },
     });
@@ -1663,10 +1719,18 @@ export class Harbor {
 // Entry point for `privateer harbor`. Caller must have imported ./boot.ts first.
 export function runHarbor(): void {
   const harbor = new Harbor();
+  let shuttingDown = false;
   const shutdown = () => {
+    // A second signal (Ctrl+C twice) means now: the exit hook still SIGKILLs every
+    // agent group we started (processTree.ts).
+    if (shuttingDown) process.exit(1);
+    shuttingDown = true;
     log("shutting down");
-    harbor.stop();
-    void revokeLocalSessions().finally(() => process.exit(0));
+    // Let the live sessions stop and file their answers first (bounded: stop()).
+    void harbor.stop()
+      .catch(() => {})
+      .then(() => revokeLocalSessions())
+      .finally(() => process.exit(0));
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);

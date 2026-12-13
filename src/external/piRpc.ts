@@ -32,12 +32,14 @@ import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { emptyUsage, addUsage, type EngineEvent, type UsageTotals } from "../engine/events.ts";
 import type { AgentCommand, AgentControls, AgentModelChoice, DriverHooks, ExternalDriver, ExternalUi, SwitchableDriver } from "./types.ts";
-import { stopProcessTree, treeSpawnOptions } from "./processTree.ts";
+import { stopProcessTree, trackProcessTree, treeSpawnOptions } from "./processTree.ts";
+import { LineBuffer } from "./lineBuffer.ts";
 
 /** Must match piGateExtension.ts. */
 export const APPROVE_TITLE = "privateer:approve-tool";
 
 export const PI_GATE_EXTENSION = fileURLToPath(new URL("./piGateExtension.ts", import.meta.url));
+const PI_BUNDLED_LAUNCHER = fileURLToPath(new URL("./piBundledLauncher.mjs", import.meta.url));
 
 // How much of a tool's output goes up as a result. The relay bounds it again; this
 // just keeps a runaway `cat` from being stringified whole first.
@@ -79,7 +81,11 @@ function onPath(name: string, env: NodeJS.ProcessEnv): string | null {
  * that ships inside Privateer — run with the user's environment and ~/.pi settings, not
  * Privateer's, so it is still "their" Pi, just not one they installed separately.
  */
-export function resolvePiCommand(bin: string | undefined, env: NodeJS.ProcessEnv): { command: string; prefix: string[]; bundled: boolean } {
+export function resolvePiCommand(
+  bin: string | undefined,
+  env: NodeJS.ProcessEnv,
+  electron = Boolean((process.versions as Record<string, string | undefined>).electron),
+): { command: string; prefix: string[]; bundled: boolean; env?: Record<string, string> } {
   if (bin) return { command: bin, prefix: [], bundled: false };
   const found = onPath("pi", env);
   if (found) return { command: found, prefix: [], bundled: false };
@@ -89,7 +95,12 @@ export function resolvePiCommand(bin: string | undefined, env: NodeJS.ProcessEnv
     let dir = dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent")));
     for (let i = 0; i < 6 && !existsSync(join(dir, "package.json")); i++) dir = dirname(dir);
     const cli = join(dir, "dist", "bundle", "cli.js");
-    if (existsSync(cli)) return { command: process.execPath, prefix: [cli], bundled: true };
+    if (existsSync(cli)) {
+      // Under the desktop app process.execPath is Electron, a GUI app unless told to be
+      // Node; piBundledLauncher.mjs takes the flag off again before Pi loads.
+      if (electron) return { command: process.execPath, prefix: [PI_BUNDLED_LAUNCHER, cli], bundled: true, env: { ELECTRON_RUN_AS_NODE: "1" } };
+      return { command: process.execPath, prefix: [cli], bundled: true };
+    }
   } catch { /* not resolvable: fall through to the plain name, which reports ENOENT */ }
   return { command: "pi", prefix: [], bundled: false };
 }
@@ -188,13 +199,16 @@ export function piModelChoice(m: any): AgentModelChoice | null {
 export class PiRpcDriver implements ExternalDriver, SwitchableDriver {
   readonly kind = "pi" as const;
   private child?: ChildProcess;
-  private buf = "";
+  // stdout, split into records (lineBuffer.ts: one pass per chunk, bounded).
+  private readonly lines = new LineBuffer((line) => this.onLine(line));
   private stderrTail = "";
   private seq = 0;
   private readonly waiting = new Map<string, (res: any) => void>();
   private readonly dialogs = new Map<string, AbortController>();
   private stopping = false;
   private exited = false;
+  private exitCode: number | null = null;
+  private exitSignal: NodeJS.Signals | null = null;
   private _model?: string;
   /** True when running the Pi bundled with Privateer (no `pi` on PATH). */
   bundled = false;
@@ -260,11 +274,15 @@ export class PiRpcDriver implements ExternalDriver, SwitchableDriver {
 
   /** The models and commands Pi offers. Older Pis without these just offer none. */
   private async readCatalog(): Promise<void> {
-    const models = await this.command({ type: "get_available_models" });
+    // Both asked at once: Pi's RPC mode handles each line as it arrives and answers by
+    // the `id` we sent, so the two round trips overlap instead of queueing.
+    const [models, cmds] = await Promise.all([
+      this.command({ type: "get_available_models" }),
+      this.command({ type: "get_commands" }),
+    ]);
     if (models?.success && Array.isArray(models.data?.models)) {
       this._choices = models.data.models.map(piModelChoice).filter((c: AgentModelChoice | null): c is AgentModelChoice => !!c).slice(0, MAX_PI_MODELS);
     }
-    const cmds = await this.command({ type: "get_commands" });
     if (cmds?.success && Array.isArray(cmds.data?.commands)) {
       this._commands = cmds.data.commands
         .filter((c: any) => c && typeof c.name === "string" && c.name)
@@ -273,8 +291,9 @@ export class PiRpcDriver implements ExternalDriver, SwitchableDriver {
   }
 
   async start(): Promise<void> {
-    const env = { ...childEnv(this.opts.baseEnv ?? process.env, this.opts.userAgentDir), ...(this.opts.fleet ? fleetEnv(this.opts.fleet) : {}) };
-    const resolved = this.opts.spawnImpl ? { command: this.opts.bin ?? "pi", prefix: [], bundled: false } : resolvePiCommand(this.opts.bin, env);
+    const env: NodeJS.ProcessEnv = { ...childEnv(this.opts.baseEnv ?? process.env, this.opts.userAgentDir), ...(this.opts.fleet ? fleetEnv(this.opts.fleet) : {}) };
+    const resolved: ReturnType<typeof resolvePiCommand> = this.opts.spawnImpl ? { command: this.opts.bin ?? "pi", prefix: [], bundled: false } : resolvePiCommand(this.opts.bin, env);
+    if (resolved.env) Object.assign(env, resolved.env);
     this.bundled = resolved.bundled;
     const bin = resolved.command;
     const fleetExt = this.opts.fleet ? ["-e", PI_AGENTS_EXTENSION] : [];
@@ -287,6 +306,8 @@ export class PiRpcDriver implements ExternalDriver, SwitchableDriver {
       ...(this.opts.spawnImpl ? {} : treeSpawnOptions()),
     });
     this.child = child;
+    // Ended with us if we exit before stop() finishes (processTree.ts).
+    if (!this.opts.spawnImpl) trackProcessTree(child);
     const spawned = new Promise<void>((resolve, reject) => {
       child.once("spawn", () => resolve());
       child.once("error", (err: NodeJS.ErrnoException) => {
@@ -304,9 +325,16 @@ export class PiRpcDriver implements ExternalDriver, SwitchableDriver {
     await spawned;
     // The handshake doubles as the model lookup for the banner. A Pi too old for RPC
     // mode exits here, and the exit is what the caller sees.
-    const state = await this.command({ type: "get_state" });
+    // get_state first on the wire, the catalog right behind it (no wait between).
+    const [state] = await Promise.all([this.command({ type: "get_state" }), this.readCatalog()]);
+    if (!state && this.exited) {
+      // "exit" can beat the last stderr chunk; "close" means the pipes are drained.
+      if (child.exitCode !== null || child.signalCode !== null) {
+        await new Promise<void>((r) => { child.once("close", () => r()); setTimeout(r, 500).unref?.(); });
+      }
+      throw new Error(this.quitBeforeStart());
+    }
     if (!state?.success) throw new Error(`Pi refused get_state: ${state?.error ?? "no answer"}`);
-    await this.readCatalog();
     this.applyState(state.data);
   }
 
@@ -371,17 +399,13 @@ export class PiRpcDriver implements ExternalDriver, SwitchableDriver {
   }
 
   private onStdout(chunk: string): void {
-    this.buf += chunk;
-    let nl: number;
-    while ((nl = this.buf.indexOf("\n")) >= 0) {
-      let line = this.buf.slice(0, nl);
-      this.buf = this.buf.slice(nl + 1);
-      if (line.endsWith("\r")) line = line.slice(0, -1);
-      if (!line.trim()) continue;
-      let rec: any;
-      try { rec = JSON.parse(line); } catch { continue; } // stdout is protocol-only; ignore junk
-      this.onRecord(rec);
-    }
+    this.lines.push(chunk);
+  }
+
+  private onLine(line: string): void {
+    let rec: any;
+    try { rec = JSON.parse(line); } catch { return; } // stdout is protocol-only; ignore junk
+    this.onRecord(rec);
   }
 
   private onRecord(rec: any): void {
@@ -507,8 +531,18 @@ export class PiRpcDriver implements ExternalDriver, SwitchableDriver {
     })();
   }
 
+  /** Pi died before the handshake: say so, with how it ended and the last thing it printed. */
+  private quitBeforeStart(): string {
+    const how = this.exitSignal ? `signal ${this.exitSignal}` : `code ${this.exitCode ?? "?"}`;
+    const last = this.stderrTail.split("\n").map((l) => l.trim()).filter(Boolean).pop();
+    const said = last ? `: ${last.length > 200 ? last.slice(0, 197) + "…" : last}` : "";
+    return `Pi quit before it started (${how})${said}`;
+  }
+
   private onExit(code: number | null, signal: NodeJS.Signals | null): void {
     this.exited = true;
+    this.exitCode = code;
+    this.exitSignal = signal;
     for (const resolve of this.waiting.values()) resolve(null);
     this.waiting.clear();
     for (const ac of this.dialogs.values()) ac.abort();

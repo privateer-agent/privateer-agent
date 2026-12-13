@@ -253,10 +253,17 @@ test("readableError unwraps a provider's JSON-in-a-string", async () => {
 test("resolvePiCommand: --bin wins, then pi on PATH, then the bundled copy under node", async () => {
   const { resolvePiCommand } = await import("../src/external/piRpc.ts");
   assert.deepEqual(resolvePiCommand("/opt/pi", { PATH: "" }), { command: "/opt/pi", prefix: [], bundled: false });
-  const bundled = resolvePiCommand(undefined, { PATH: "" });
+  const bundled = resolvePiCommand(undefined, { PATH: "" }, false);
   assert.equal(bundled.bundled, true);
   assert.equal(bundled.command, process.execPath);
   assert.match(bundled.prefix[0], /pi-coding-agent[\\/]dist[\\/]bundle[\\/]cli\.js$/);
+  assert.equal(bundled.env, undefined);
+  // Under the desktop app execPath is Electron: without ELECTRON_RUN_AS_NODE it starts
+  // the GUI, hits the single-instance lock and exits 0 before answering get_state.
+  const electron = resolvePiCommand(undefined, { PATH: "" }, true);
+  assert.match(electron.prefix[0], /piBundledLauncher\.mjs$/);
+  assert.match(electron.prefix[1], /pi-coding-agent[\\/]dist[\\/]bundle[\\/]cli\.js$/);
+  assert.deepEqual(electron.env, { ELECTRON_RUN_AS_NODE: "1" });
 });
 
 test("the app can switch Pi's model and thinking level, and sees its commands", async () => {
@@ -287,4 +294,15 @@ test("the app can switch Pi's model and thinking level, and sees its commands", 
 test("Pi's thinking levels follow its own rule", () => {
   assert.deepEqual(piThinkingLevels({ reasoning: false }), []);
   assert.deepEqual(piThinkingLevels({ reasoning: true, thinkingLevelMap: { minimal: null, max: "max" } }), ["off", "low", "medium", "high", "max"]);
+});
+
+test("a Pi that quits before the handshake says it quit, how, and its last stderr line", async () => {
+  // What the desktop app's Electron binary did without ELECTRON_RUN_AS_NODE: exit before a word.
+  const quitter = ((_bin: string, _args: string[], opts: any) =>
+    spawn(process.execPath, ["-e", "process.stderr.write('warming up\\nError: no API key for google\\n'); process.exit(3)"], opts)) as any;
+  const driver = new PiRpcDriver({ cwd: tmpdir(), spawnImpl: quitter, baseEnv: process.env }, ui(), { onEvent: () => {}, onExit: () => {} });
+  await assert.rejects(driver.start(), (err: Error) => {
+    assert.equal(err.message, "Pi quit before it started (code 3): Error: no API key for google");
+    return true;
+  });
 });

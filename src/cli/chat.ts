@@ -197,6 +197,15 @@ async function main() {
       relay?.sendContext({ model: currentSpec, cwd, version: agentVersion() });
       relay?.sendCommands(availableCommands());
     },
+    // Our socket dropped and came back: an app that stayed attached isn't re-announced
+    // and missed what was sent meanwhile, so resync it the same way (the server drops
+    // these when nobody is there).
+    onRelayReconnected: () => {
+      let entries: SnapshotEntry[] = [];
+      try { entries = transcriptSnapshot(session?.sessionManager?.getBranch?.() ?? []); } catch { /* no session yet */ }
+      relay?.sendSnapshot(entries, { full: entries.length > 0, running: turnActive });
+      relay?.sendContext({ model: currentSpec, cwd, version: agentVersion() });
+    },
     onStatus: (t) => console.log(`\n${DIM}⟿ ${t}${RESET}`),
     // The driver asked for something, then closed the app (or lost the network) before
     // the answer came back. The relay dropped every frame of it, so seal the reply to

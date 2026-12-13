@@ -18,7 +18,7 @@
 import type { EngineEvent } from "../engine/events.ts";
 
 /**
- * An outside agent's id: a built-in ("pi", "claude-code", "openclaw", "gemini"), a preset
+ * An outside agent's id: a built-in ("pi", "claude-code", "openclaw", "antigravity"), a preset
  * ACP agent ("codex", "cursor", …) or one the person added (catalog.ts). It is part of
  * the termId, so it is short and plain: catalog.ts AGENT_ID_RE.
  */

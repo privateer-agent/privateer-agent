@@ -35,7 +35,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { emptyUsage, addUsage, type EngineEvent, type UsageTotals } from "../engine/events.ts";
 import type { AgentCommand, AgentControls, AgentModelChoice, DriverHooks, ExternalDriver, ExternalUi, SwitchableDriver } from "./types.ts";
-import { stopProcessTree, treeSpawnOptions } from "./processTree.ts";
+import { stopProcessTree, trackProcessTree, treeSpawnOptions } from "./processTree.ts";
+import { LineBuffer } from "./lineBuffer.ts";
 import { claudeMcpConfig, type FleetAccess } from "../fleet/expose.ts";
 
 const MAX_TOOL_TEXT = 64 * 1024;
@@ -181,7 +182,8 @@ export function claudeCommands(raw: unknown): AgentCommand[] {
 export class ClaudeCodeDriver implements ExternalDriver, SwitchableDriver {
   readonly kind = "claude-code" as const;
   private child?: ChildProcess;
-  private buf = "";
+  // stdout, split into records (lineBuffer.ts: one pass per chunk, bounded).
+  private readonly lines = new LineBuffer((line) => this.onLine(line));
   private stderrTail = "";
   private seq = 0;
   private readonly waiting = new Map<string, (res: any) => void>();
@@ -286,6 +288,8 @@ export class ClaudeCodeDriver implements ExternalDriver, SwitchableDriver {
       ...(this.opts.spawnImpl ? {} : treeSpawnOptions()),
     });
     this.child = child;
+    // Ended with us if we exit before stop() finishes (processTree.ts).
+    if (!this.opts.spawnImpl) trackProcessTree(child);
     const spawned = new Promise<void>((resolve, reject) => {
       child.once("spawn", () => resolve());
       child.once("error", (err: NodeJS.ErrnoException) => {
@@ -391,17 +395,13 @@ export class ClaudeCodeDriver implements ExternalDriver, SwitchableDriver {
   }
 
   private onStdout(chunk: string): void {
-    this.buf += chunk;
-    let nl: number;
-    while ((nl = this.buf.indexOf("\n")) >= 0) {
-      let line = this.buf.slice(0, nl);
-      this.buf = this.buf.slice(nl + 1);
-      if (line.endsWith("\r")) line = line.slice(0, -1);
-      if (!line.trim()) continue;
-      let rec: any;
-      try { rec = JSON.parse(line); } catch { continue; }
-      this.onRecord(rec);
-    }
+    this.lines.push(chunk);
+  }
+
+  private onLine(line: string): void {
+    let rec: any;
+    try { rec = JSON.parse(line); } catch { return; }
+    this.onRecord(rec);
   }
 
   private onRecord(rec: any): void {

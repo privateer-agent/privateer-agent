@@ -103,7 +103,43 @@ function redactSecrets(s: string): string {
 const PROMPT_SEEN_MAX = 32 * 1024;
 
 function safe(s: string, max: number): string {
-  return clip(redactSecrets(s), max);
+  if (s.length <= max + CUT_MARGIN) return clip(redactSecrets(s), max);
+  // Only the head survives the clip: filter just it, plus a margin cut at a line end so
+  // a secret that straddles the clip is still seen whole (see redactedTail).
+  const nl = s.lastIndexOf("\n", max + CUT_MARGIN);
+  if (nl <= max) return clip(redactSecrets(s), max); // one long line: no safe place to cut
+  let head = redactSecrets(s.slice(0, nl));
+  // A BEGIN still standing after redaction lost its END to the cut: the rest is key.
+  const begin = head.search(PEM_BEGIN);
+  if (begin >= 0) head = head.slice(0, begin) + "[redacted private key]";
+  return head.slice(0, max) + `\n… (${s.length - max} more chars)`;
+}
+
+const PEM_BEGIN = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
+const PEM_END = /-----END [A-Z ]*PRIVATE KEY-----/;
+
+// How far past the kept part a cut is made before filtering. Every pattern in
+// redactSecrets but the PEM block stays on one line, and the cut is made at a line end,
+// so a secret is only cut off from what identifies it when one match spans more than
+// this — a PEM block is ~3 KB at most.
+const CUT_MARGIN = 8 * 1024;
+
+/**
+ * redactSecrets(s).slice(-max), without filtering all of `s`: the tail, plus a margin
+ * that starts on a line boundary, is filtered and then cut. A line longer than the
+ * margin at the cut point leaves no safe boundary, so that case filters everything,
+ * as before. Exported for the test.
+ */
+export function redactedTail(s: string, max: number): string {
+  if (s.length <= max + CUT_MARGIN) return redactSecrets(s).slice(-max);
+  const from = s.length - max - CUT_MARGIN;
+  const nl = s.indexOf("\n", from);
+  if (nl < 0 || nl >= s.length - max) return redactSecrets(s).slice(-max);
+  let tail = redactSecrets(s.slice(nl + 1));
+  // An END still standing after redaction lost its BEGIN to the cut: before it is key.
+  const end = PEM_END.exec(tail);
+  if (end) tail = "[redacted private key]" + tail.slice(end.index + end[0].length);
+  return tail.slice(-max);
 }
 
 // An ad-hoc task the app asks the harbor to run headlessly (task_submit) or to spawn
@@ -118,7 +154,7 @@ export interface TaskSpec {
   tools?: string[];
   title?: string;
   // task_spawn only: start ANOTHER vendor's agent (external/host.ts) instead of a
-  // Privateer session — "claude-code", "gemini", "openclaw", "pi". Signed like the rest,
+  // Privateer session — "claude-code", "antigravity", "openclaw", "pi". Signed like the rest,
   // but only when present (taskControlArgs), so an app that predates it still verifies.
   agent?: string;
   // task_spawn only: the DESKTOP started this for itself, so the spawn registers as a
@@ -324,6 +360,10 @@ export interface RelayCallbacks {
   onStatus?: (text: string) => void;
   // The relay socket closed (controller no longer reachable until reconnect).
   onDisconnected?: () => void;
+  // The socket opened again after an earlier one had been open (a reconnect, not the
+  // first connect). The server does not re-send `controller_attached` to us, and what
+  // we sent while down is lost, so the owner resyncs (RemoteBridge.onRelayReconnected).
+  onReconnected?: () => void;
 }
 
 const RECONNECT_MS = 3000;
@@ -385,6 +425,14 @@ const MAX_INFLIGHT_ATTACH = 8; // simultaneous transfers
 const FILE_CHUNK_CHARS = 180_000;
 // Coalesce streaming deltas so we don't emit one WS frame per token.
 const TEXT_FLUSH_MS = 60;
+// The most one tool's progress goes on the wire. Pi and the ACP agents send the WHOLE
+// output so far on every update, so a chatty command was a frame (and a secret scan of
+// everything it had printed) per line; only the latest output matters, since each
+// frame replaces the last in the app's card.
+const PROGRESS_FLUSH_MS = 300;
+// What a catch-up snapshot's entries may add up to, in UTF-8 bytes: well under the
+// relay's 256 KB frame cap with the envelope on top.
+const SNAPSHOT_BUDGET_BYTES = 160 * 1024;
 
 
 /** What the app may ask a desktop tab's app to do about an update of itself. */
@@ -439,7 +487,7 @@ function projectEvent(ev: EngineEvent): Record<string, unknown> {
     case "tool-call":
       return { type: "tool-call", id: ev.id, name: ev.name, input: safe(asText(ev.input), 2000) };
     case "tool-progress":
-      return { type: "tool-progress", id: ev.id, name: ev.name, output: redactSecrets(ev.output).slice(-4000) };
+      return { type: "tool-progress", id: ev.id, name: ev.name, output: redactedTail(String(ev.output ?? ""), 4000) };
     case "tool-result":
       return { type: "tool-result", id: ev.id, name: ev.name, output: safe(asText(ev.output), 4000) };
     case "tool-error":
@@ -491,6 +539,13 @@ export class RelayClient {
   private hostPromptOff: (() => void) | null = null;
   // Current backoff delay for the next unqualified scheduleReconnect(); reset on 'open'.
   private reconnectDelay = RECONNECT_MS;
+  // A socket of ours has opened before: the next 'open' is a reconnect (onReconnected).
+  private everOpened = false;
+  // tool-progress, coalesced per tool id (see sendProgress): the latest output not yet
+  // sent, and when each tool last had a frame on the wire.
+  private readonly progressHeld = new Map<string, Extract<EngineEvent, { type: "tool-progress" }>>();
+  private readonly progressSentAt = new Map<string, number>();
+  private progressTimer: ReturnType<typeof setTimeout> | undefined;
   // Last refusal reason reported, so a 4xx is logged once instead of on every retry.
   private refusal: string | null = null;
   // Why the last connection attempt failed, kept for connectionStatus(). A refusal
@@ -592,6 +647,9 @@ export class RelayClient {
     this.settleFirstConnect(new Error("relay stopped before registering"));
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = undefined; }
     if (this.flushTimer) { clearTimeout(this.flushTimer); this.flushTimer = undefined; }
+    if (this.progressTimer) { clearTimeout(this.progressTimer); this.progressTimer = undefined; }
+    this.progressHeld.clear();
+    this.progressSentAt.clear();
     this.stopHeartbeat();
     this.connectedAt = 0;
     this.reconnectDelay = RECONNECT_MS; // a restarted client shouldn't inherit old backoff
@@ -648,6 +706,8 @@ export class RelayClient {
 
       ws.on("open", () => {
         opened = true;
+        const reconnect = this.everOpened;
+        this.everOpened = true;
         this.refusal = null; // a later refusal is news again
         this.lastFailure = null; // whatever kept us out is history
         this.reconnectDelay = RECONNECT_MS; // reachable again — next blip retries fast
@@ -655,6 +715,12 @@ export class RelayClient {
         this.startHeartbeat(ws);
         this.settleFirstConnect(); // terminal is live on the relay — awaitRegistered() resolves
         this.cb.onStatus?.("Remote access connected — drive this terminal from the Privateer app.");
+        // Frames sent while we were down are gone (a turn's `finish` among them), and an
+        // app that stayed attached through the blip is not re-announced: let the owner
+        // resync it. Nobody there → the server drops what it sends.
+        if (reconnect) {
+          try { this.cb.onReconnected?.(); } catch (e) { this.debug(`onReconnected threw: ${(e as Error)?.message}`); }
+        }
       });
       // Anything the server sends counts as proof of life for the watchdog. `ws`
       // answers server pings with a pong for us, and answers our pings with 'pong'.
@@ -1375,15 +1441,67 @@ export class RelayClient {
   // and the app would spin until its own timeout. Fire-and-forget over the management relay.
   // `signIn`: the outside agent's kind when it couldn't start because it isn't signed
   // in to its own vendor (external/signIn.ts); the app offers to sign it in there.
-  sendTaskSpawnError(reason: string, signIn?: string): void {
-    this.rawSend({ type: "task_spawn_error", reason: safe(reason, 300), ...(signIn ? { signIn: signIn.slice(0, 24) } : {}) });
+  // `signInAction: "approve"`: that step is approving this computer on OpenClaw's
+  // gateway (external/signIn.ts openclawPendingApproval), so the app words it so.
+  sendTaskSpawnError(reason: string, signIn?: string, signInAction?: "approve"): void {
+    this.rawSend({
+      type: "task_spawn_error",
+      reason: safe(reason, 300),
+      ...(signIn ? { signIn: signIn.slice(0, 24) } : {}),
+      ...(signIn && signInAction === "approve" ? { signInAction: "approve" } : {}),
+    });
   }
 
   sendEvent(ev: EngineEvent): void {
     if (ev.type === "text") return this.bufferDelta("text", ev.text);
     if (ev.type === "reasoning") return this.bufferDelta("reasoning", ev.text);
+    if (ev.type === "tool-progress") return this.sendProgress(ev);
     this.flushDeltas(); // preserve ordering relative to buffered text
+    // …and to held progress: a tool's last progress frame must land before its result,
+    // and every tool's before the turn's finish.
+    this.flushProgress();
     this.rawSend({ type: "event", event: projectEvent(ev) });
+  }
+
+  // One tool's progress: sent at once if that tool had no frame in the last
+  // PROGRESS_FLUSH_MS, else held (replacing whatever was held) for the next flush.
+  private sendProgress(ev: Extract<EngineEvent, { type: "tool-progress" }>): void {
+    const id = String(ev.id);
+    const last = this.progressSentAt.get(id) ?? 0;
+    const now = Date.now();
+    if (!this.progressHeld.size && now - last >= PROGRESS_FLUSH_MS) {
+      this.flushDeltas();
+      this.progressSentAt.set(id, now);
+      this.rawSend({ type: "event", event: projectEvent(ev) });
+      return;
+    }
+    // Re-inserted so the held map stays in order of latest update.
+    this.progressHeld.delete(id);
+    this.progressHeld.set(id, ev);
+    if (!this.progressTimer) {
+      const wait = Math.max(0, PROGRESS_FLUSH_MS - (now - last));
+      this.progressTimer = setTimeout(() => {
+        this.progressTimer = undefined;
+        this.flushDeltas();
+        this.flushProgress();
+      }, wait);
+      this.progressTimer.unref?.();
+    }
+  }
+
+  private flushProgress(): void {
+    if (this.progressTimer) { clearTimeout(this.progressTimer); this.progressTimer = undefined; }
+    if (!this.progressHeld.size) return;
+    const now = Date.now();
+    for (const [id, ev] of this.progressHeld) {
+      this.progressSentAt.set(id, now);
+      this.rawSend({ type: "event", event: projectEvent(ev) });
+    }
+    this.progressHeld.clear();
+    // Bounded: the timestamps only matter for tools still running.
+    if (this.progressSentAt.size > 256) {
+      for (const [id, at] of this.progressSentAt) if (now - at > PROGRESS_FLUSH_MS) this.progressSentAt.delete(id);
+    }
   }
 
   // Catch-up history sent to a controller on attach. Structured (not markdown) so
@@ -1402,18 +1520,26 @@ export class RelayClient {
     entries: { kind: string; text: string; tool?: SnapshotTool; from?: "agent" }[],
     meta?: { full?: boolean; running?: boolean },
   ): void {
-    const shaped = entries.map((e): Record<string, unknown> => {
+    // Shaped (clipped, secret-filtered) lazily: only the entries the pick below walks
+    // are ever shaped, so a long session no longer filters its whole history on every
+    // attach. Each is shaped once and its size measured in UTF-8 BYTES — the relay's
+    // frame cap is bytes, and CJK or emoji text is up to 3–4 bytes a char.
+    type Raw = (typeof entries)[number];
+    const shapedOf = new Map<Raw, Record<string, unknown>>();
+    const shape = (e: Raw): Record<string, unknown> => {
+      let out = shapedOf.get(e);
+      if (out) return out;
       const t = e.tool;
-      return t
+      out = t
         ? {
             kind: e.kind,
             text: "",
             tool: {
               id: t.id,
               name: t.name,
-              input: safe(t.input, 500),
-              ...(t.output !== undefined ? { output: safe(t.output, 1500) } : {}),
-              ...(t.error !== undefined ? { error: safe(t.error, 1000) } : {}),
+              input: safe(String(t.input ?? ""), 500),
+              ...(t.output !== undefined ? { output: safe(String(t.output), 1500) } : {}),
+              ...(t.error !== undefined ? { error: safe(String(t.error), 1000) } : {}),
               ...(t.running ? { running: true } : {}),
             },
           }
@@ -1423,10 +1549,13 @@ export class RelayClient {
             // Another agent's prompt to this one; the app keeps it out of its chat.
             ...(e.kind === "you" && e.from === "agent" ? { from: "agent" } : {}),
           };
-    });
+      shapedOf.set(e, out);
+      return out;
+    };
     // The conversation as far back as fits, the detail for the newest 80 (see
     // pickSnapshotEntries: a working turn's tools used to push the prompts out).
-    const out = pickSnapshotEntries(shaped as Array<Record<string, unknown> & { kind: string }>, (x) => JSON.stringify(x).length, { budget: 160 * 1024 });
+    const picked = pickSnapshotEntries(entries, (e) => Buffer.byteLength(JSON.stringify(shape(e)), "utf8"), { budget: SNAPSHOT_BUDGET_BYTES });
+    const out = picked.map(shape);
     this.rawSend({ type: "snapshot", entries: out, ...(meta?.full ? { full: true, running: meta.running === true } : {}) });
   }
 
@@ -1642,7 +1771,7 @@ export class RelayClient {
   // The outside agents this machine can start: id, name, where it comes from (built-in,
   // preset, the person's own), whether it is installed, and how to install it. Never a
   // command line or an environment.
-  sendOutsideAgents(agents: { kind: string; name: string; source: string; installed: boolean; install?: string; signIn?: "needed"; signInHint?: string }[]): void {
+  sendOutsideAgents(agents: { kind: string; name: string; source: string; installed: boolean; install?: string; signIn?: "needed"; signInHint?: string; signInAction?: "approve" }[]): void {
     // Cut, not clip(): these are labels, and clip's "… (n more chars)" tail would be shown.
     const short = (s: string, max: number) => redactSecrets(s).slice(0, max);
     this.rawSend({
@@ -1657,6 +1786,8 @@ export class RelayClient {
         // own sign-in command to show; the app never runs it.
         ...(a.installed && a.signIn === "needed" ? { signIn: "needed" } : null),
         ...(a.signInHint ? { signInHint: short(a.signInHint, 60) } : null),
+        // That step is approving this computer on OpenClaw's gateway, not a sign-in.
+        ...(a.installed && a.signIn === "needed" && a.signInAction === "approve" ? { signInAction: "approve" } : null),
       })),
     });
   }

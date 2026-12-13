@@ -278,6 +278,15 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
         bridge.callbacks.onPrompt(spec.prompt);
       }
     },
+    // Our socket dropped and came back: resync an app that stayed attached (it isn't
+    // re-announced, and missed what was sent meanwhile). Not the attach handler: who is
+    // attached and the initial prompt are left alone.
+    onRelayReconnected: () => {
+      let entries: SnapshotEntry[] = [];
+      try { entries = markAgentPrompts(transcriptSnapshot(session?.sessionManager?.getBranch?.() ?? []), fromAgent); } catch { /* no session yet */ }
+      relay?.sendSnapshot(entries, { full: entries.length > 0, running: turnActive });
+      relay?.sendContext({ model: modelSpec, cwd, version: agentVersion() });
+    },
     onAttachment: (file) => sinceLastPrompt.push(attachments.register(file)),
     onTerminate: () => void stop(),
     onStatus: (t) => deps.log(`live task ${termId}: ${t}`),

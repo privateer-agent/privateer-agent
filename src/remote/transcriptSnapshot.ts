@@ -28,6 +28,9 @@ export interface SnapshotEntry {
   from?: "agent";
 }
 
+// How much of a tool's output a tool entry's `text` line repeats (the whole is on `tool`).
+const TEXT_PREVIEW = 200;
+
 function asText(v: unknown): string {
   if (typeof v === "string") return v;
   try {
@@ -97,7 +100,10 @@ export function transcriptSnapshot(entries: readonly any[]): SnapshotEntry[] {
         const tool = { ...entry.tool!, running: false };
         if (m.isError) tool.error = text;
         else tool.output = text;
-        out[at] = { ...entry, text: `${entry.text}\n  ↳ ${text}`, tool };
+        // The full output lives on `tool` (the relay clips it there); the text line only
+        // carries a short preview. Joining the whole output in made a long session copy
+        // every tool's output once more on each attach, for a field the relay drops.
+        out[at] = { ...entry, text: `${entry.text}\n  ↳ ${text.length > TEXT_PREVIEW ? `${text.slice(0, TEXT_PREVIEW)}…` : text}`, tool };
         break;
       }
     }

@@ -1,7 +1,16 @@
 {
   "$comment": "The banner's What's New list, newest first: the two to four things a returning user should notice, not a changelog. `reviewedFor` is the release this list was last looked at for. A release can't ship until it equals package.json's version (scripts/check-whats-new.mjs, run by `npm test` and by release.yml before anything builds), so every release, patches included, is a deliberate look at this list. If nothing new is worth a line, bumping `reviewedFor` alone is the answer. `since` is the release an entry arrived in. `cmd` is shown in the accent colour.",
-  "reviewedFor": "1.0.0",
+  "reviewedFor": "1.0.1",
   "items": [
+    {
+      "text": "/login is now a menu: sign in to your Privateer account, use a subscription you already have, or add your own API key",
+      "cmd": "/login",
+      "since": "1.0.1"
+    },
+    {
+      "text": "Outside agents: Antigravity CLI replaces Gemini CLI, Hermes Agent joins the presets, and an OpenClaw gateway waiting on an approval now says so in the app",
+      "since": "1.0.1"
+    },
     {
       "text": "/usage shows the session's context, cache, tokens and estimated cost; /usage on keeps it in the footer",
       "cmd": "/usage",
@@ -11,14 +20,6 @@
       "text": "Keys added with /login keys now live in your system's credential store (macOS Keychain, Linux Secret Service, Windows DPAPI), not a plain file",
       "cmd": "/login keys",
       "since": "1.0.0"
-    },
-    {
-      "text": "Outside agents driven from the app: Stop ends the whole process, and the app sees the session's history when it reconnects",
-      "since": "1.0.0"
-    },
-    {
-      "text": "Prompts, commands and answers from the app are now signed by your account, so the relay server can no longer send your terminal any of its own",
-      "since": "0.15.11"
     }
   ]
 }

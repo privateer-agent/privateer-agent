@@ -209,7 +209,7 @@ test("the MCP server answers initialize, lists the tools and carries a call to t
       const req = JSON.parse(buf.slice(0, nl));
       seen.push(req);
       const res = req.op === "harnesses"
-        ? { ok: true, data: [{ id: "gemini", name: "Gemini CLI", installed: true }] }
+        ? { ok: true, data: [{ id: "antigravity", name: "Antigravity CLI", installed: true }] }
         : req.op === "send_file"
           ? { ok: true, text: "Sent." }
           : { ok: true, text: `Started 1 agent. (${req.args.agents[0].task})` };
@@ -312,8 +312,8 @@ test("sendFileFromDisk: refuses with nobody watching, sends the bytes when someo
 test.after(() => rmSync(dir, { recursive: true, force: true }));
 
 test("start: the harness as the person said it (name, alias, any case) starts the right one", async () => {
-  const harnesses = [{ id: "claude-code", name: "Claude Code", installed: true, aliases: ["claude", "claudecode"] }, { id: "gemini", name: "Gemini CLI", installed: true, aliases: ["gemini-cli"] }];
-  for (const [typed, want] of [["Claude Code", "claude-code"], ["claude", "claude-code"], ["claude_code", "claude-code"], ["Claude Code CLI", "claude-code"], ["Gemini CLI", "gemini"], ["gemini", "gemini"], ["Privateer", "privateer"]] as const) {
+  const harnesses = [{ id: "claude-code", name: "Claude Code", installed: true, aliases: ["claude", "claudecode"] }, { id: "antigravity", name: "Antigravity CLI", installed: true, aliases: ["agy", "antigravity-cli", "gemini", "gemini-cli"] }];
+  for (const [typed, want] of [["Claude Code", "claude-code"], ["claude", "claude-code"], ["claude_code", "claude-code"], ["Claude Code CLI", "claude-code"], ["Antigravity CLI", "antigravity"], ["agy", "antigravity"], ["Gemini CLI", "antigravity"], ["gemini", "antigravity"], ["antigravity cli", "antigravity"], ["Privateer", "privateer"]] as const) {
     assert.equal(matchHarness(typed, harnesses), want, typed);
   }
   assert.equal(matchHarness("cursor", harnesses), null);
@@ -324,7 +324,7 @@ test("start: the harness as the person said it (name, alias, any case) starts th
   assert.equal(f.started[0].harness, "claude-code");
   const bad = await f.fleet.handle(token, "start", { agents: [{ task: "x", harness: "cursor" }] });
   assert.equal(bad.ok, false);
-  assert.match(bad.text, /Installed here: "privateer", "claude-code", "gemini"/, "names the choices, no second call needed");
+  assert.match(bad.text, /Installed here: "privateer", "claude-code", "antigravity"/, "names the choices, no second call needed");
 });
 
 test("the start tool says it starts outside harnesses like Claude Code", () => {

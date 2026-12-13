@@ -13,8 +13,8 @@
 //      tools — in-folder reads pass, the rest is put to the person driving, and with
 //      nobody attached it is denied. There is no local prompt: this process has no
 //      keyboard user to ask.
-//      ACP agents (OpenClaw, Gemini CLI; acpClient.ts) only ask about what their own
-//      settings ask about — Gemini edits/shell/fetches; OpenClaw every shell command
+//      ACP agents (OpenClaw, Antigravity CLI; acpClient.ts) only ask about what their own
+//      settings ask about — Antigravity edits/shell/fetches/MCP; OpenClaw every shell command
 //      when its locked-down agent is set up (openclawAgent.ts), otherwise whatever the
 //      user's OpenClaw config says, which out of the box is nothing — and those
 //      requests go through the same gate; the driver's gateNote tells the app what
@@ -40,7 +40,7 @@ import { EXTERNAL_TERM_PREFIX, isSwitchable, type AgentCommand, type AgentContro
 import { resolveAgent, type AgentDef } from "./catalog.ts";
 import { clearPresence, takeStopRequest, writePresence } from "./presence.ts";
 import { ExternalTranscript } from "./transcript.ts";
-import { looksLikeSignInError, signInAdvice } from "./signIn.ts";
+import { looksLikeOpenClawApprovalError, looksLikeSignInError, openclawApprovalMessage, signInAdvice } from "./signIn.ts";
 import { dataUseLine, externalDataUse, type ExternalDataUse } from "./googlePlan.ts";
 import type { ChildReport, FleetParent } from "../fleet/fleet.ts";
 import { fleetAccess, type FleetAccess } from "../fleet/expose.ts";
@@ -113,9 +113,12 @@ export interface ExternalSession {
 export class ExternalStartError extends Error {
   /** The agent's kind when it couldn't start because it isn't signed in to its vendor. */
   signIn?: string;
-  constructor(message: string, opts?: { signIn?: string }) {
+  /** "approve": the step is approving this computer (OpenClaw's gateway), not a vendor sign-in. */
+  signInAction?: "approve";
+  constructor(message: string, opts?: { signIn?: string; signInAction?: "approve" }) {
     super(message);
     if (opts?.signIn) this.signIn = opts.signIn;
+    if (opts?.signIn && opts.signInAction) this.signInAction = opts.signInAction;
   }
 }
 
@@ -133,10 +136,12 @@ export const OPENCLAW_LOCKED_NOTE =
 export const OPENCLAW_DEFAULT_NOTE =
   "OpenClaw's own settings decide what it asks about, and out of the box it asks about nothing: shell commands, file edits and messages on your chat channels run without coming to you. Run `privateer external openclaw --setup` on the computer to give app sessions a locked-down agent that asks before every shell command.";
 
-// Gemini CLI in its default approval mode asks before shell commands, file writes
-// and edits, and web fetches; reading and searching run without asking.
-const GEMINI_GATE_NOTE =
-  "Gemini CLI asks before shell commands, file edits and web fetches, and those come to you here. Reading files and web searches run without asking.";
+// Antigravity CLI in its Default mode (forced at start) asks before shell commands,
+// file writes and edits, web fetches and MCP tools. It doesn't ask to read in the
+// folder or, as of 1.5.30, to write in the OS temp folder ($TMPDIR); the person's own
+// allow rules in its settings also still apply.
+export const ANTIGRAVITY_GATE_NOTE =
+  "Antigravity CLI runs in its Default mode here: it asks before shell commands, file edits, web fetches and MCP tools, and those come to you here. Reading files in the folder and writing to the computer's temp folder run without asking, as does anything your own Antigravity permission rules allow.";
 
 // Any other ACP agent (a preset or the person's own): its own settings decide what it
 // asks about. What it asks comes here; a mode that asks about nothing is switched away
@@ -228,7 +233,7 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
 
   // Files the app sends land here: our own 0700 scratch folder, created up front so an
   // agent that can only read inside its workspace can be told about it at start
-  // (Gemini's --include-directories), and removed when the session ends.
+  // (Antigravity's --add-dir), and removed when the session ends.
   const attachDir = mkdtempSync(join(tmpdir(), "privateer-ext-att-"));
   let attachN = 0;
   // Reads under it pass Privateer's gate like reads inside the folder: the person who
@@ -417,7 +422,6 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
       // What Privateer's approvals cover for this agent, when it is less than every call.
       const note = (driver as { gateNote?: string } | null)?.gateNote;
       if (note) bridge.sendNotice(note);
-      if (toolsNote) bridge.sendNotice(toolsNote);
       // A spawn's task, delivered once, THROUGH the bridge so it counts as a driven turn.
       if (!initialSent && opts.initialPrompt?.trim()) {
         initialSent = true;
@@ -429,6 +433,16 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
       lastActive = Date.now();
       presence();
       log(`${DIM}○ The app let go of ${name}.${RESET}`);
+    },
+    // Our relay socket dropped and came back. An app that stayed attached is not
+    // re-announced and missed what was sent meanwhile (a `finish` among it would leave
+    // its working pill on), so resync it as an attach would. Nobody there: the server
+    // drops these. Deliberately not the attach handler: presence, the initial prompt
+    // and the notices are not re-run.
+    onRelayReconnected: () => {
+      relay?.sendSnapshot(transcript.snapshot(), { full: true, running: driver?.running ?? false });
+      sendContext();
+      sendControls(true);
     },
     onStatus: (t) => log(`${DIM}⟿ ${t}${RESET}`),
     ...(opts.child ? { holdApprovals: { onWaiting: (waiting: boolean) => opts.child?.report({ waiting }) } } : {}),
@@ -524,8 +538,6 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
   }
 
   let hint: string | undefined;
-  // Why this agent won't have Privateer's tools, when we can tell (Gemini only, below).
-  let toolsNote: string | undefined;
   switch (def.driver) {
     case "pi": {
       const { PiRpcDriver } = await import("./piRpc.ts");
@@ -559,50 +571,56 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
       }, ui, hooks);
       break;
     }
-    case "gemini": {
+    case "antigravity": {
       const { AcpDriver } = await import("./acpClient.ts");
+      const { antigravityAcpArgs } = await import("./catalog.ts");
       driver = new AcpDriver({
-        kind: "gemini",
+        kind: "antigravity",
         name,
-        command: opts.bin ?? "gemini",
-        // Default approval mode whatever the user's settings say, so auto-edit or yolo
-        // set for their own terminal use doesn't carry into a session driven remotely.
-        // The attachments folder joins the workspace: Gemini's file tools read only there.
-        baseArgs: ["--experimental-acp", "--approval-mode", "default", "--include-directories", attachDir],
+        command: opts.bin ?? def.command,
+        baseArgs: antigravityAcpArgs(attachDir),
+        // Default mode whatever the user's settings say, so auto or accept-edits set for
+        // their own terminal use doesn't carry into a session driven remotely.
+        startMode: "default",
         cwd,
         args: opts.args,
         baseEnv,
-        gateNote: GEMINI_GATE_NOTE,
+        install: def.install,
+        gateNote: ANTIGRAVITY_GATE_NOTE,
         ...(fleet ? { fleet } : {}),
       }, ui, hooks);
       break;
     }
     case "acp": {
       const { AcpDriver } = await import("./acpClient.ts");
+      // Hermes: its yolo switch never reaches it, and the note says what it asks about
+      // under its own approvals setting (hermes.ts).
+      const hermes = def.source === "preset" && def.kind === "hermes" ? await import("./hermes.ts") : null;
       driver = new AcpDriver({
         kind,
         name,
         command: opts.bin ?? def.command,
         baseArgs: def.baseArgs,
+        ...(def.startMode ? { startMode: def.startMode } : {}),
         cwd,
         args: opts.args,
-        baseEnv,
+        baseEnv: hermes ? hermes.hermesAcpEnv(baseEnv) : baseEnv,
         env: def.env,
         install: def.install,
-        gateNote: acpGateNote(def),
+        gateNote: hermes ? hermes.hermesGateNote(baseEnv) : acpGateNote(def),
         ...(fleet ? { fleet } : {}),
       }, ui, hooks);
       break;
     }
   }
 
-  const failStart = async (message: string, signIn?: string): Promise<never> => {
+  const failStart = async (message: string, signIn?: string, signInAction?: "approve"): Promise<never> => {
     finished = true;
     if (fleetToken) { try { opts.fleet?.drop(fleetToken); } catch { /* gone */ } }
     try { await driver?.stop(); } catch { /* never started */ }
     bridge.dispose();
     try { rmSync(attachDir, { recursive: true, force: true }); } catch { /* best effort */ }
-    throw new ExternalStartError(message, { signIn });
+    throw new ExternalStartError(message, { signIn, signInAction });
   };
 
   try {
@@ -612,18 +630,16 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
     // --bin is a terminal flag; someone starting it from the app can't pass one, and what
     // decides there is the PATH of the user's login shell (userShellEnv.ts).
     if (opts.startedBy === "app") why = why.replace(/, or pass --bin with its path\./, " on this computer, so it's on the PATH your login shell sets up.");
+    // OpenClaw's gateway is holding this computer's connection for approval
+    // (signIn.ts openclawPendingApproval): its own words are a wall of request ids,
+    // and the fix is a step on this computer the app can offer, like a sign-in.
+    if (def.driver === "openclaw" && looksLikeOpenClawApprovalError(why)) {
+      log(`${YELLOW}✗ ${why}${RESET}`);
+      await failStart(openclawApprovalMessage(), kind, "approve");
+    }
     // Its own vendor login is missing or expired: say so in a way the app can act on.
     const signIn = (e as { signIn?: boolean })?.signIn === true || looksLikeSignInError(why) ? kind : undefined;
     await failStart(`Couldn't start ${name}: ${why}`, signIn);
-  }
-
-  // Gemini CLI skips Privateer's tools without a word when it is too old or the folder
-  // isn't trusted (geminiTrust.ts): say so, on each attach, instead of leaving the person
-  // to find out when it says it can't send a file.
-  if (fleet && def.driver === "gemini") {
-    const { geminiToolsNote } = await import("./geminiTrust.ts");
-    toolsNote = geminiToolsNote(cwd, (driver as { agentVersion?: string } | null)?.agentVersion, baseEnv);
-    if (toolsNote) log(`${YELLOW}  ${toolsNote}${RESET}`);
   }
 
   relay = new RelayClient(bridge.callbacks, { termId, label, private: opts.private === true });

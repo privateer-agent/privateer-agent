@@ -1,4 +1,4 @@
-# Outside agents: drive Claude Code, Codex, Cursor, Gemini CLI and others from the app
+# Outside agents: drive Claude Code, Codex, Cursor, Antigravity CLI and others from the app
 
 `privateer external <agent>` starts another vendor's coding agent on this computer and puts
 it on the relay as one terminal, so you can drive it from the Privateer app on your phone,
@@ -6,7 +6,7 @@ the web or the desktop app: send prompts, watch it work, and answer its approval
 
 ```sh
 privateer external claude            # Claude Code, in the current folder
-privateer external gemini --cwd ~/src/app
+privateer external antigravity --cwd ~/src/app
 privateer external codex --label "Codex on the laptop"
 privateer external claude -- --model sonnet   # args after -- go to the agent
 privateer external list              # every agent, and which are installed here
@@ -19,8 +19,8 @@ privateer external add amp --name Amp -- amp-acp   # your own (any ACP agent)
 
 | | Agents | How they run |
 |---|---|---|
-| **Built in** | Claude Code, Gemini CLI, OpenClaw, Pi | each with its own driver or setup (below) |
-| **Preset** | Codex, GitHub Copilot, Cursor, OpenCode, goose, Qwen Code, Kiro CLI, Cline | the generic ACP driver, with the command line the vendor documents (taken from the ACP registry, `cdn.agentclientprotocol.com/registry/v1/latest/registry.json`, December 2026) |
+| **Built in** | Claude Code, Antigravity CLI, OpenClaw, Pi | each with its own driver or setup (below) |
+| **Preset** | Codex, GitHub Copilot, Cursor, OpenCode, goose, Qwen Code, Kiro CLI, Cline, Hermes Agent | the generic ACP driver, with the command line the vendor documents (taken from the ACP registry, `cdn.agentclientprotocol.com/registry/v1/latest/registry.json`, December 2026) |
 | **Yours** | anything that speaks the Agent Client Protocol over stdio | the generic ACP driver, with the command line you gave |
 
 Presets are listed whether or not they are installed; `privateer external list` and the app
@@ -36,6 +36,7 @@ say which are, and a missing one's error says how to install it.
 | Qwen Code | `qwen-code` (`qwen`) | `qwen --acp` |
 | Kiro CLI | `kiro` (`kiro-cli`) | `kiro-cli acp` |
 | Cline | `cline` | `cline --acp` |
+| Hermes Agent | `hermes` (`hermes-agent`, `nous-hermes`) | `hermes acp`, always in its `default` mode (below) |
 
 ## Adding your own (a custom harness)
 
@@ -117,7 +118,7 @@ nobody can drop or swap it in transit (`tests/taskSpawn.test.ts`). The harbor st
 - **Environment.** A harbor runs under launchd/systemd with a bare environment, so the agent
   gets your login shell's instead (`userShellEnv.ts`: `$SHELL -ilc`, read between markers with
   `env -0`, 10s timeout, cached a minute; a fallback PATH with the usual install folders if
-  the shell fails). That is how `claude` in `~/.local/bin` or `gemini` from Homebrew is found.
+  the shell fails). That is how `claude` or `agy` in `~/.local/bin` is found.
   A missing agent's error says to install it on that computer, not to pass `--bin`.
 - **Which agents.** On attach the harbor sends an `outside_agents` frame: every agent from
   the catalog with `installed` (found on the login-shell PATH a spawn would use), its source
@@ -134,7 +135,7 @@ nobody can drop or swap it in transit (`tests/taskSpawn.test.ts`). The harbor st
 
 ## Not signed in to its own vendor
 
-An agent can be installed and still unable to work: Gemini CLI never signed in with Google,
+An agent can be installed and still unable to work: Antigravity never signed in with Google,
 Codex with no ChatGPT login, OpenClaw never onboarded. Signing in opens a browser or asks
 questions in a terminal, so it is never done from a phone. `src/external/signIn.ts` does
 three things about it:
@@ -144,7 +145,8 @@ three things about it:
   shell, a credentials file that exists (never read), a config setting, or for Claude Code its
   own `claude auth status --json`. The answer is `ok`, `needed` or `unknown`, and only
   `needed` reaches the app (`signIn: "needed"`, with `signInHint`, the vendor's sign-in command
-  as typed). Anything a check can't see (keychain storage, OpenCode's free models, Copilot,
+  as typed). Hermes is `needed` only with no provider key, no `auth.json`, no `.env` and no
+  provider in its `config.yaml` (under `HERMES_HOME`, else `~/.hermes`). Anything a check can't see (keychain storage, OpenCode's free models, Copilot,
   Cursor, Kiro, Cline, a custom harness) is `unknown` and shows as ready: a wrong "needs
   sign-in" is the worse mistake.
 - **Marks failures.** A start that fails on the login (an ACP agent refusing `session/new`)
@@ -153,8 +155,8 @@ three things about it:
   `error` event, with a hint. The app turns either into its sign-in dialog instead of only
   Retry.
 - **Signs in.** `privateer external login <agent>` runs the vendor's own sign-in in the
-  terminal (`claude auth login`, `gemini`, `codex login`, `opencode auth login`, `goose
-  configure`, `openclaw onboard`, …), then checks it took. The desktop app's **Sign in**
+  terminal (`claude auth login`, `agy acp --login`, `codex login`, `opencode auth login`, `goose
+  configure`, `hermes model`, `openclaw onboard`, …), then checks it took. The desktop app's **Sign in**
   button opens a terminal running the same command (`treeview/desktop/src/main/harnessSignIn.mjs`,
   which decides the command from the agent's id; the page only sends the id).
 
@@ -169,8 +171,8 @@ Sign in and Not now, also for requests filed while it was closed.
 
 Files sent from the app are written to a private folder (`mkdtemp`, mode 0700) made for the
 session and removed when it ends. The folder is added to the gate's allowed roots, so a read
-there doesn't ask, and the prompt gets a line naming each file's path. Gemini CLI's file tools
-only read inside its workspace, so it is started with `--include-directories <folder>`.
+there doesn't ask, and the prompt gets a line naming each file's path. Antigravity's file tools
+only read inside its workspace without asking, so it is started with `--add-dir <folder>`.
 
 Files go the other way too. An agent started from the app (or by another agent) gets
 `send_file_to_app` beside the "Privateer agents" tools (`src/fleet/`: the MCP server for
@@ -183,14 +185,10 @@ Privateer app"), flagged when the file is outside the folder or is a credential.
 server's instructions also tell the agent it is talking to the person through the app. Without
 that line, Claude Code told the person it was "in a plain terminal" and couldn't reach the app.
 Not covered: agents started with `privateer external …` in a terminal (no harbor, so no fleet
-socket), and Gemini CLI 0.26, whose ACP mode never sees MCP tools. Gemini CLI 0.73 sees them,
-but only in a folder the person has trusted in Gemini: folder trust is on by default, and an
-untrusted folder starts no MCP servers, so the tools are silently missing there.
-Privateer doesn't trust folders for the person (that would also trust a repo's own `.gemini`
-settings, MCP servers and hooks). Instead `src/external/geminiTrust.ts` reads Gemini's own
-trust files at start, and the app gets a note on attach: "Update Gemini CLI to 0.73 or later"
-when it reports no version or an older one, or "doesn't trust this folder … run
-/permissions trust" when the folder isn't trusted.
+socket). Antigravity loads MCP tools lazily: its system prompt names each server's tools,
+and the model calls them through one `call_mcp_tool {ServerName, ToolName, Arguments}`. Agy
+marks that call `execute`, so the gate view (`acpGateView`) names it `<server>/<tool>` rather
+than showing it as a shell command.
 
 ## The desktop tray
 
@@ -254,7 +252,8 @@ there is no local prompt, because this process has no keyboard user to ask.
 | **Pi** | `pi --mode rpc` with a small gate extension loaded into it (`piGateExtension.ts`); Privateer's bundled Pi if none is on `PATH` | **Every tool call**, through Privateer's own rules: reads and searches inside the folder run, anything else asks |
 | **Claude Code** | your `claude`, over its stream-json control protocol (the one the Agent SDK speaks) | **Every tool call**, through Privateer's rules, via a `PreToolUse` hook set to block if the hook fails. A `claude` too old to promise that is refused (*update it with `claude update`*) |
 | **OpenClaw** | `openclaw acp --session agent:privateer:…` against your running gateway, once `--setup` has run; otherwise your default agent | **After `--setup`: every shell command**, and the tools that write, message, browse or spawn are off (see below). **Without it: whatever your OpenClaw settings ask, which out of the box is nothing** |
-| **Gemini CLI** | `gemini --experimental-acp --approval-mode default` | **Shell commands, file edits and web fetches**, as Gemini's default mode asks; reading files and web searches run without asking. The default mode is forced, so an auto-edit or yolo setting for your own terminal use doesn't carry over |
+| **Antigravity CLI** | `agy acp --disable-telemetry --add-dir <attachments>`, then `session/set_mode default` | **Shell commands, file writes and edits, web fetches and MCP tools**, as its Default mode asks; reading in the folder runs without asking, and so (agy 1.5.30) does writing in the OS temp folder (`$TMPDIR`). Default mode is forced (`startMode`; the start fails if agy won't take it), so an `auto` or `accept-edits` setting for your own terminal use doesn't carry over. Allow rules in your own `~/.gemini/antigravity-cli/settings.json` still apply. Antigravity replaced Gemini CLI, which stopped serving personal accounts on 2026-06-18; `gemini` and `gemini-cli` start it |
+| **Hermes Agent** | `hermes acp`, then `session/set_mode default`; `HERMES_YOLO_MODE` and its unattended-session variables (`HERMES_SESSION_*`, `HERMES_CRON*`, `HERMES_INTERACTIVE`, `HERMES_RPC_*`) are removed from its environment (`hermes.ts`) | **File edits** (its Default mode, forced like Antigravity's; its `accept_edits` and `dont_ask` modes allow them unasked), and **only the shell commands and code it judges dangerous** (`rm -rf`, system files, `curl … \| sh`), as its `approvals.mode` in `~/.hermes/config.yaml` says: `manual` (its default) asks those, `smart` lets its own model approve the low-risk ones, `off` asks none. Ordinary commands, web search, browsing and its sub-agents run without asking: ACP gives Hermes no mode that asks for every command. The note shown when you attach says which of these applies (`hermesGateNote`). It writes nothing under `/private/var` (macOS's temp folder) with its file tools, and keeps its own memory (`state.db`) and the skills it writes in `~/.hermes` |
 | **Presets and your own** | the catalog's command line | **Whatever the agent's own settings ask about.** What it asks comes to you; what it doesn't ask about runs. A session that opens in a mode that asks nothing (yolo, bypass, full access…) is switched to the agent's asking mode first (see below) |
 
 ### No-ask modes
@@ -291,13 +290,37 @@ dry-run, and the result is read back and checked. Your own agents, the global ex
 and your channels are untouched. Each start checks the agent is still locked down and falls
 back to your default agent, with a notice saying so, if it isn't.
 
-For OpenClaw and Gemini CLI the terminal prints the limit at start and the app shows it as a
+### OpenClaw's gateway waiting on an approval
+
+The ACP bridge connects to your gateway as this computer's OpenClaw identity
+(`~/.openclaw/identity/device.json`). If that identity was paired with less than a session
+needs (only `operator.read`, say), the gateway files a scope-upgrade request and refuses the
+bridge ("scope upgrade pending approval"). A start that fails this way says so in plain words
+and is marked like a missing sign-in (`signInAction: "approve"`): the list shows **Needs
+approval**, and Sign in (desktop button, Remind me from the phone, `privateer external login
+openclaw`) opens a terminal running `openclawApprove.mjs`: it shows this computer's newest
+waiting request from OpenClaw's state files, asks, and on a yes approves it with OpenClaw's own
+`approveDevicePairing` (what its CLI's local fallback calls), never another device's request.
+It does not use `openclaw devices approve <id>`: every OpenClaw CLI command connects as this
+same identity and replaces the waiting request first, so that command answers "unknown
+requestId" here (OpenClaw 2026.5.28). If a later OpenClaw moves the function, the approver says
+so and points to `openclaw dashboard`, which approves as a different device. Nothing is
+approved without the person at this computer answering.
+
+For OpenClaw and Antigravity CLI the terminal prints the limit at start and the app shows it as a
 notice when you attach. An approval is always answered *once*: Privateer never picks an
 agent's "always allow" option, so one yes from a phone can't turn into a standing rule.
 
-Gemini CLI has to be signed in first: run `gemini` once in a terminal on this computer.
-Signing in can open a browser, which can't happen from a phone, so `privateer external
-gemini` refuses with that instruction instead of starting the sign-in.
+Hermes Agent needs a model provider set up first: run `hermes model` (or `privateer external
+login hermes`) once in a terminal. A start without one fails with "No LLM provider configured",
+which the app treats as a missing sign-in. Hermes's ACP and MCP parts are optional pieces of its
+install: without ACP, `hermes acp` won't start (`hermes acp --check` says so); without MCP, it
+runs but doesn't get the "Privateer agents" tools or `send_file_to_app`.
+
+Antigravity CLI has to be signed in first: run `agy acp --login` (or `privateer external
+login antigravity`) once in a terminal on this computer. Signing in opens a browser, which
+can't happen from a phone, so a start without it fails with "Authentication required" and
+the app offers Sign in instead of starting the sign-in.
 
 ## How it works
 
@@ -318,7 +341,7 @@ open approvals closed, as it does for Privateer's own agent.
 | `src/external/gate.ts` | `makeExternalApprover`: the same `decideToolCall` Privateer's own tools go through; fails closed on any error |
 | `src/external/piRpc.ts`, `piGateExtension.ts` | Pi over its RPC mode |
 | `src/external/claudeCode.ts` | Claude Code over stream-json: `initialize` with the hook, `hook_callback` / `can_use_tool` answers, interrupt, queued messages |
-| `src/external/acpClient.ts` | a generic ACP client (OpenClaw, Gemini CLI, presets, custom agents) and the no-ask mode switch. Hand-rolled because the bundled ACP library rejects newer update types |
+| `src/external/acpClient.ts` | a generic ACP client (OpenClaw, Antigravity CLI, presets, custom agents) and the no-ask mode switch. Hand-rolled because the bundled ACP library rejects newer update types |
 
 Every driven turn ends in exactly one terminal event (`finish`, `aborted` or `error`), which
 is what lets the app's turn state settle whatever the agent does.
@@ -345,6 +368,7 @@ None of these call a paid model. Each agent is a fake that speaks its protocol:
 | `tests/externalCatalog.test.ts` | the catalog: presets, aliases, custom-agent checks, the 0600 file, a broken file, and that the app's list carries no command line or env |
 | `tests/relayContext.test.ts` | the `outside_agents` frame's shape and bounds, and `outside_agents_list` |
 | `tests/externalHost.test.ts` | the login-shell environment, attachments, the OpenClaw config merge and lock-down check, presence records and the stop file |
+| `tests/externalHermes.test.ts` | Hermes: the preset and its forced mode, the environment it gets, `approvals.mode` read from its config, the note per setting |
 | `tests/externalSignIn.test.ts` | the sign-in checks per agent (needed only when sure), Claude Code's status answer, the app's list, sign-in commands, the error matcher, sign-in requests |
 | `treeview/desktop/scripts/check-harness-sign-in.mjs` | the terminal script: quoting, exit status, self-removal, per platform; malformed ids refused |
 | `treeview/client/e2e/cross-surface/web-harness-sign-in.mjs` | end to end, web client and an isolated desktop app: the row, the dialog, Remind me, the desktop's question, Start anyway failing into the dialog |
@@ -356,5 +380,9 @@ None of these call a paid model. Each agent is a fake that speaks its protocol:
 To try a real agent end to end without spending anything, point it at a local fake model
 server: `ANTHROPIC_BASE_URL` with an isolated `CLAUDE_CONFIG_DIR` for Claude Code,
 `GOOGLE_GEMINI_BASE_URL` + `GEMINI_API_KEY` with an isolated `GEMINI_CLI_HOME` for Gemini
-CLI, and an isolated gateway (`OPENCLAW_STATE_DIR`, its own port, a fake OpenAI-compatible
-provider) for OpenClaw, never your everyday one.
+CLI, an isolated gateway (`OPENCLAW_STATE_DIR`, its own port, a fake OpenAI-compatible
+provider) for OpenClaw, never your everyday one, and an isolated `HERMES_HOME` whose
+`config.yaml` names a `custom` provider at the fake server for Hermes. `scripts/check-external-real.ts`
+does this for each agent; `--only hermes --hermes-bin <path>` runs Hermes from a copy that isn't
+on `PATH` (9/9 against hermes-agent 0.19.0 with its `acp` and `mcp` parts, 2026-12-13, including a
+plain command that runs unasked and an `rm -rf` that asks).

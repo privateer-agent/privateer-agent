@@ -2,7 +2,7 @@
 // to sign it in.
 //
 // An agent can be installed (on PATH, so the app lists it as ready) and still be
-// unable to work: Gemini CLI never signed in with Google, Codex with no ChatGPT login,
+// unable to work: Codex with no ChatGPT login, Kiro or Cursor never logged in,
 // OpenClaw never onboarded. Without this, the person finds out only after tapping
 // Start on their phone (an ACP agent refuses to open a session) or after sending a
 // message (Claude Code fails its first turn). So the harbor checks each installed
@@ -58,6 +58,84 @@ export interface SignInOptions {
   /** The user's home (default: $HOME from env, else the OS's). */
   home?: string;
   run?: StatusRunner;
+  /**
+   * Reuse a recent answer from Claude Code's status command (default: on with the real
+   * runner, off with an injected one, so a test's runner is always asked).
+   */
+  cache?: boolean;
+  /** Privateer's folder, for the sign-in marker (default: globalDir()). Tests. */
+  root?: string;
+}
+
+// `claude auth status` is a process start (~0.5 s of node), and the harbor asked it on
+// every app attach and again when the app asked for the list, concurrently. Its answer
+// is kept: "ok"/"unknown" for 5 minutes, "needed" for 30 s (that is the one the person
+// is busy fixing), and dropped at once when a sign-in finishes through Privateer
+// (`privateer external login`, the desktop's Sign in: noteSignInChanged), or when
+// Claude Code's credentials file changes. Concurrent askers share one run.
+const STATUS_CACHE_MS = 5 * 60_000;
+const NEEDED_CACHE_MS = 30_000;
+const statusCache = new Map<string, { at: number; stamp: string; state: SignInState }>();
+const statusInflight = new Map<string, Promise<SignInState>>();
+
+function mtimeOf(path: string): string {
+  try { return String(statSync(path).mtimeMs); } catch { return "-"; }
+}
+
+function changedMarker(root?: string): string {
+  return join(signInRequestDir(root), ".changed");
+}
+
+/** What invalidates a cached answer: our sign-in marker, Claude Code's credentials file. */
+function statusStamp(home: string, root?: string): string {
+  return `${mtimeOf(changedMarker(root))}|${mtimeOf(join(home, ".claude", ".credentials.json"))}`;
+}
+
+/**
+ * A sign-in finished (or was tried) on this computer: drop cached answers here, and
+ * touch the marker so a harbor in another process drops its own.
+ */
+export function noteSignInChanged(root?: string): void {
+  statusCache.clear();
+  try {
+    const dir = signInRequestDir(root);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(changedMarker(root), String(Date.now()), { mode: 0o600 });
+  } catch { /* the in-process cache is cleared anyway */ }
+}
+
+/** Test seam. */
+export function resetSignInCache(): void {
+  statusCache.clear();
+  statusInflight.clear();
+}
+
+async function claudeStatus(bin: string, env: NodeJS.ProcessEnv, home: string, opts?: SignInOptions): Promise<SignInState> {
+  const ask = async (): Promise<SignInState> => {
+    // Its own answer (logins live in the macOS keychain, where a file check can't
+    // see them). An older CLI without `auth status` fails: unknown.
+    const res = await (opts?.run ?? defaultRunner)(bin, ["auth", "status", "--json"], env);
+    if (!res) return "unknown";
+    let parsed: any;
+    try { parsed = JSON.parse(res.stdout); } catch { return "unknown"; }
+    if (parsed?.loggedIn === true) return "ok";
+    if (parsed?.loggedIn === false) return "needed";
+    return "unknown";
+  };
+  if (!(opts?.cache ?? !opts?.run)) return ask();
+  const key = `${bin}\0${home}`;
+  const stamp = statusStamp(home, opts?.root);
+  const hit = statusCache.get(key);
+  if (hit && hit.stamp === stamp && Date.now() - hit.at < (hit.state === "needed" ? NEEDED_CACHE_MS : STATUS_CACHE_MS)) return hit.state;
+  let p = statusInflight.get(key);
+  if (!p) {
+    p = ask().then((state) => {
+      statusCache.set(key, { at: Date.now(), stamp, state });
+      return state;
+    }).finally(() => statusInflight.delete(key));
+    statusInflight.set(key, p);
+  }
+  return p;
 }
 
 const set = (env: NodeJS.ProcessEnv, ...keys: string[]) => keys.some((k) => typeof env[k] === "string" && env[k]!.trim() !== "");
@@ -81,7 +159,7 @@ const PI_PROVIDER_KEYS = [
   "AZURE_OPENAI_API_KEY", "AWS_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_BEARER_TOKEN_BEDROCK", "COPILOT_GITHUB_TOKEN",
 ];
 
-/** Gemini CLI and Qwen Code share a layout (Qwen is a fork): <dir>/oauth_creds.json and settings.json. */
+/** Qwen Code's layout (a Gemini CLI fork): <dir>/oauth_creds.json and settings.json. */
 function geminiLike(dir: string, home: string, oauthType: string): SignInState {
   if (existsSync(join(dir, "oauth_creds.json"))) return "ok";
   // A .env beside the settings (or in the home folder) may hold the API key.
@@ -105,22 +183,15 @@ export async function signInState(def: AgentDef, env: NodeJS.ProcessEnv, opts?: 
         if (set(env, "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")) return "ok";
         const bin = findOnPath(def.command, env);
         if (!bin) return "unknown";
-        // Its own answer (logins live in the macOS keychain, where a file check can't
-        // see them). An older CLI without `auth status` fails: unknown.
-        const res = await (opts?.run ?? defaultRunner)(bin, ["auth", "status", "--json"], env);
-        if (!res) return "unknown";
-        let parsed: any;
-        try { parsed = JSON.parse(res.stdout); } catch { return "unknown"; }
-        if (parsed?.loggedIn === true) return "ok";
-        if (parsed?.loggedIn === false) return "needed";
-        return "unknown";
+        return await claudeStatus(bin, env, home, opts);
       }
-      case "gemini": {
-        if (set(env, "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA")) return "ok";
-        // Encrypted storage puts the login somewhere a file check can't see.
-        if (env.GEMINI_FORCE_ENCRYPTED_FILE_STORAGE === "true") return "unknown";
-        const root = env.GEMINI_CLI_HOME && env.GEMINI_CLI_HOME.trim() ? env.GEMINI_CLI_HOME : home;
-        return geminiLike(join(root, ".gemini"), home, "oauth-personal");
+      case "antigravity": {
+        // A Gemini API key counts only with modelProvider "gemini" in its settings (the
+        // key alone does nothing). A Google sign-in lives in the OS keyring, where a
+        // file check can't see it: unknown, and a failed start offers Sign in.
+        const s = readJson(join(home, ".gemini", "antigravity-cli", "settings.json"));
+        if (s?.modelProvider === "gemini" && set(env, "GEMINI_API_KEY")) return "ok";
+        return "unknown";
       }
       case "qwen-code": {
         if (set(env, "OPENAI_API_KEY", "DASHSCOPE_API_KEY", "QWEN_API_KEY")) return "ok";
@@ -145,14 +216,20 @@ export async function signInState(def: AgentDef, env: NodeJS.ProcessEnv, opts?: 
         return /^\s*GOOSE_PROVIDER\s*:/m.test(cfg) ? "ok" : "needed";
       }
       case "openclaw": {
-        const dir = env.OPENCLAW_STATE_DIR && env.OPENCLAW_STATE_DIR.trim() ? env.OPENCLAW_STATE_DIR : join(home, ".openclaw");
-        return existsSync(join(dir, "openclaw.json")) ? "ok" : "needed";
+        if (!existsSync(join(openclawStateDir(env, home), "openclaw.json"))) return "needed";
+        // Onboarded, but its gateway is holding this computer's connection until the
+        // person approves it (openclawPendingApproval below).
+        return openclawPendingApproval(env, home) ? "needed" : "ok";
       }
       case "pi": {
         if (set(env, ...PI_PROVIDER_KEYS)) return "ok";
         const dir = env.PI_CODING_AGENT_DIR && env.PI_CODING_AGENT_DIR.trim() ? env.PI_CODING_AGENT_DIR : join(home, ".pi", "agent");
         return existsSync(join(dir, "auth.json")) || existsSync(join(dir, "models.json")) ? "ok" : "needed";
       }
+      case "hermes":
+        // A provider key, its auth.json, its .env or a provider in its config.yaml
+        // (hermes.ts). Needed only when it has none of them.
+        return (await import("./hermes.ts")).hermesSignInState(env, home);
       // OpenCode has models that need no account; Kiro and Cline keep logins where we
       // can't look. Unknown, so they show as ready.
       default:
@@ -169,7 +246,8 @@ export async function signInState(def: AgentDef, env: NodeJS.ProcessEnv, opts?: 
 interface SignInRecipe { bin?: string; args: string[]; interactive?: boolean }
 const RECIPES: Record<string, SignInRecipe> = {
   "claude-code": { args: ["auth", "login"] },
-  gemini: { args: [], interactive: true },
+  // Google sign-in for the ACP server, then it exits.
+  antigravity: { args: ["acp", "--login"] },
   codex: { bin: "codex", args: ["login"] },
   copilot: { args: [], interactive: true },
   cursor: { args: ["login"] },
@@ -177,15 +255,27 @@ const RECIPES: Record<string, SignInRecipe> = {
   goose: { args: ["configure"] },
   "qwen-code": { args: [], interactive: true },
   kiro: { args: ["login"] },
+  // Picks the model provider and asks for its key or sign-in, then exits.
+  hermes: { args: ["model"] },
   openclaw: { args: ["onboard"] },
   pi: { args: [], interactive: true },
 };
 
-/** What to show the person for an agent's sign-in, e.g. "gemini" or "codex login". No path. */
-export function signInHint(def: AgentDef): string | null {
+/**
+ * What to show the person for an agent's sign-in, e.g. "agy acp --login" or "codex login". No path.
+ * With `env`, OpenClaw's answer is its approval preview while its gateway holds this
+ * computer's connection (openclawPendingApproval).
+ */
+export function signInHint(def: AgentDef, env?: NodeJS.ProcessEnv): string | null {
   const r = def.source === "custom" ? undefined : RECIPES[def.kind];
   if (!r) return null;
+  if (env && def.kind === "openclaw" && openclawPendingApproval(env, homeOf(env))) return OPENCLAW_APPROVE_HINT;
   return [r.bin ?? def.command, ...r.args].join(" ");
+}
+
+/** What the sign-in step is: a vendor sign-in, or approving this computer (OpenClaw's gateway). */
+export function signInAction(def: AgentDef, env: NodeJS.ProcessEnv): "approve" | undefined {
+  return def.kind === "openclaw" && def.source !== "custom" && openclawPendingApproval(env, homeOf(env)) ? "approve" : undefined;
 }
 
 // The copy of Pi inside Privateer, as piRpc.ts resolvePiCommand finds it. Repeated here
@@ -209,8 +299,8 @@ export interface SignInCommand {
   shown: string;
   /** It opens the agent itself; quit it once signed in. */
   interactive: boolean;
-  /** Pi's copy inside Privateer, run by the Node running us (under Electron, with
-   *  ELECTRON_RUN_AS_NODE=1). */
+  /** Run by the Node running us (Pi's copy inside Privateer, OpenClaw's approver): under
+   *  Electron, with ELECTRON_RUN_AS_NODE=1. */
   bundled: boolean;
 }
 
@@ -230,20 +320,106 @@ export async function signInCommand(def: AgentDef, env: NodeJS.ProcessEnv): Prom
   }
   const bin = findOnPath(r.bin ?? def.command, env);
   if (!bin) return null;
+  if (def.kind === "openclaw") {
+    const pending = openclawPendingApproval(env, homeOf(env));
+    if (pending) return { argv: openclawApproveArgv(bin, pending.deviceId), shown: OPENCLAW_APPROVE_HINT, interactive: false, bundled: !!process.versions.electron };
+  }
   return { argv: [bin, ...r.args], shown, interactive: !!r.interactive, bundled: false };
+}
+
+// ── OpenClaw's gateway holding this computer's connection ───────────────────
+//
+// OpenClaw's gateway pairs every client identity with the access it approved. The
+// OpenClaw CLI on this computer has one identity (<state>/identity/device.json), and
+// the ACP bridge Privateer starts (`openclaw acp`) connects as it. When that identity
+// was once paired with less (`operator.read`, say, from a status probe) and the bridge
+// asks for more (read/write/admin to run a session), the gateway files a "scope
+// upgrade" request and refuses the bridge until someone approves it:
+//
+//   gateway connect failed: GatewayClientRequestError: scope upgrade pending approval
+//   (requestId: …)
+//
+// Nothing about the person's OpenClaw is wrong, and nothing on a phone can fix it: the
+// approval is OpenClaw's own `openclaw devices approve`, on this computer. So a start
+// that fails this way says that in plain words, and the Sign in path (the desktop's
+// button, "Remind me on <machine>", `privateer external login openclaw`) shows the
+// request and asks before approving it (openclawApprove.mjs). Only a request from THIS computer's identity
+// counts: a phone or another machine waiting on the gateway is not ours to approve.
+
+/** What the person types on that computer: Privateer's approver (openclawApprove.mjs).
+ *  Not `openclaw devices approve`: run as this computer's identity, it replaces the very
+ *  request it was asked to approve. */
+export const OPENCLAW_APPROVE_HINT = "privateer external login openclaw";
+
+function openclawStateDir(env: NodeJS.ProcessEnv, home: string): string {
+  return env.OPENCLAW_STATE_DIR && env.OPENCLAW_STATE_DIR.trim() ? env.OPENCLAW_STATE_DIR : join(home, ".openclaw");
+}
+
+export interface OpenClawPendingApproval { requestId: string; deviceId: string; scopes: string[] }
+
+/**
+ * The newest request this computer's own OpenClaw identity has waiting on its gateway,
+ * or null. Reads OpenClaw's state files (no gateway call: connecting as that identity
+ * would itself file a request). Never throws.
+ */
+export function openclawPendingApproval(env: NodeJS.ProcessEnv, home = homeOf(env)): OpenClawPendingApproval | null {
+  try {
+    const dir = openclawStateDir(env, home);
+    const own = readJson(join(dir, "identity", "device.json"))?.deviceId;
+    if (typeof own !== "string" || !own) return null;
+    const raw = readJson(join(dir, "devices", "pending.json"));
+    const list: any[] = Array.isArray(raw) ? raw : raw && typeof raw === "object" ? Object.values(raw) : [];
+    let best: any = null;
+    for (const r of list) {
+      if (!r || r.deviceId !== own || typeof r.requestId !== "string") continue;
+      if (!best || (Number(r.ts) || 0) > (Number(best.ts) || 0)) best = r;
+    }
+    if (!best) return null;
+    return { requestId: best.requestId, deviceId: own, scopes: Array.isArray(best.scopes) ? best.scopes.filter((s: unknown) => typeof s === "string") : [] };
+  } catch {
+    return null;
+  }
+}
+
+// What the gateway says when it is holding a connection for approval: a scope or role
+// upgrade, or a first pairing.
+const OPENCLAW_APPROVAL_ERROR = /(?:scope|role|metadata) upgrade pending approval|pairing required|pairing_required|device pairing (?:is )?(?:required|pending)/i;
+
+export function looksLikeOpenClawApprovalError(text: string | undefined | null): boolean {
+  return typeof text === "string" && OPENCLAW_APPROVAL_ERROR.test(text);
+}
+
+/** The start error, in words the person can act on (kept short: the phone shows ~300 chars). */
+export function openclawApprovalMessage(): string {
+  return `OpenClaw's gateway on this computer is waiting for you to approve its connection. Approve it in the Privateer desktop app there, or run \`${OPENCLAW_APPROVE_HINT}\` on that computer, then start OpenClaw again.`;
+}
+
+// The approver the terminal runs (openclawApprove.mjs): it reads the request from
+// OpenClaw's state, shows it, asks, and approves it with OpenClaw's own function, never
+// connecting as this computer's identity (which would replace the request first).
+const OPENCLAW_APPROVER = fileURLToPath(new URL("./openclawApprove.mjs", import.meta.url));
+
+/**
+ * The command behind the Sign in button while OpenClaw needs approval: the approver,
+ * run by the Node running us (under Electron, with ELECTRON_RUN_AS_NODE=1: `bundled`).
+ * It approves only a request from `deviceId` (this computer's OpenClaw), only on a yes.
+ */
+export function openclawApproveArgv(bin: string, deviceId: string): string[] {
+  return [process.execPath, OPENCLAW_APPROVER, bin, deviceId];
 }
 
 // What agents say when the trouble is their login. Claude Code: "Not logged in · Please
 // run /login", "Invalid API key · Please run /login", "OAuth token has expired"; ACP
-// agents: "Authentication required" (auth_required). Kept narrow: a match only adds a
-// Sign in button next to the agent's own words.
-const SIGN_IN_ERROR = /not logged in|please run \/login|\brun \/login\b|not signed in|sign(?:ed)? ?in (?:again|required)|log ?in (?:again|required)|authentication (?:is )?required|auth_required|not authenticated|unauthenticated|invalid (?:x-)?api[ -]key|api[ -]key (?:is )?(?:missing|not set|not found|invalid)|no api[ -]key|missing api[ -]key|oauth token (?:has )?(?:expired|been revoked)|credentials? (?:not found|missing|(?:have |has )?expired)|please (?:re-?)?authenticate/i;
+// agents: "Authentication required" (auth_required); Hermes: "No LLM provider configured.
+// Run `hermes model` …". Kept narrow: a match only adds a Sign in button next to the
+// agent's own words.
+const SIGN_IN_ERROR = /no (?:llm |model |inference )?provider (?:is )?configured|not logged in|please run \/login|\brun \/login\b|not signed in|sign(?:ed)? ?in (?:again|required)|log ?in (?:again|required)|authentication (?:is )?required|auth_required|not authenticated|unauthenticated|invalid (?:x-)?api[ -]key|api[ -]key (?:is )?(?:missing|not set|not found|invalid)|no api[ -]key|missing api[ -]key|oauth token (?:has )?(?:expired|been revoked)|credentials? (?:not found|missing|(?:have |has )?expired)|please (?:re-?)?authenticate/i;
 
 export function looksLikeSignInError(text: string | undefined | null): boolean {
   return typeof text === "string" && SIGN_IN_ERROR.test(text);
 }
 
-/** "Sign in to Gemini CLI on this computer: run `gemini` in a terminal, …" for logs and the CLI. */
+/** "Sign in to Codex on this computer: run `codex login` in a terminal, …" for logs and the CLI. */
 export function signInAdvice(def: AgentDef): string {
   const hint = signInHint(def);
   return hint

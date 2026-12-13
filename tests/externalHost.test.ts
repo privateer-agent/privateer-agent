@@ -109,8 +109,8 @@ test("the approvals file gets our agent with a deny fallback, and keeps everythi
 });
 
 test("presence: a record is listed while its process lives, and the tray's stop request is consumed", async () => {
-  const termId = "ext-gemini-abc";
-  const base = { termId, kind: "gemini", name: "Gemini CLI", label: "Gemini CLI", cwd: "/w", startedAt: new Date().toISOString(), startedBy: "app" as const, driven: true, running: false };
+  const termId = "ext-antigravity-abc";
+  const base = { termId, kind: "antigravity", name: "Antigravity CLI", label: "Antigravity CLI", cwd: "/w", startedAt: new Date().toISOString(), startedBy: "app" as const, driven: true, running: false };
   presence.writePresence({ ...base, pid: process.pid });
   assert.deepEqual(presence.listPresence().map((p) => p.termId), [termId]);
   assert.equal(presence.takeStopRequest(termId), false);

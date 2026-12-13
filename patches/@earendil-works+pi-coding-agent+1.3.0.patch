@@ -1244,7 +1244,7 @@ index 65aa0b1..51537ef 100644
          }
          return "path";
 diff --git a/node_modules/@earendil-works/pi-coding-agent/dist/core/slash-commands.js b/node_modules/@earendil-works/pi-coding-agent/dist/core/slash-commands.js
-index 25cc1c5..8a90edd 100644
+index 25cc1c5..7c3132e 100644
 --- a/node_modules/@earendil-works/pi-coding-agent/dist/core/slash-commands.js
 +++ b/node_modules/@earendil-works/pi-coding-agent/dist/core/slash-commands.js
 @@ -8,7 +8,7 @@ export const BUILTIN_SLASH_COMMANDS = [
@@ -1256,6 +1256,15 @@ index 25cc1c5..8a90edd 100644
      { name: "copy", description: "Copy last agent message to clipboard" },
      { name: "name", description: "Set session display name" },
      { name: "session", description: "Show session info and stats" },
+@@ -17,7 +17,7 @@ export const BUILTIN_SLASH_COMMANDS = [
+     { name: "fork", description: "Create a new fork from a previous user message" },
+     { name: "clone", description: "Duplicate the current session at the current position" },
+     { name: "trust", description: "Save project trust decision for future sessions" },
+-    { name: "login", description: "Configure provider authentication", argumentHint: "<provider>" },
++    { name: "login", description: "Sign in: Privateer account, a subscription or a provider API key", argumentHint: "[keys | subscription | <provider>]" },
+     { name: "logout", description: "Remove provider authentication" },
+     { name: "new", description: "Start a new session" },
+     { name: "compact", description: "Manually compact the session context" },
 diff --git a/node_modules/@earendil-works/pi-coding-agent/dist/core/tools/output-accumulator.js b/node_modules/@earendil-works/pi-coding-agent/dist/core/tools/output-accumulator.js
 index 640d225..a376a21 100644
 --- a/node_modules/@earendil-works/pi-coding-agent/dist/core/tools/output-accumulator.js
@@ -2190,7 +2199,7 @@ index d447db5..8f7de42 100644
          if (content) {
              text += `\n\n${content}`;
 diff --git a/node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js b/node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js
-index d2343a5..93bbf5b 100644
+index d2343a5..05e2c39 100644
 --- a/node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js
 +++ b/node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js
 @@ -11,7 +11,7 @@ import * as TuiLayouts from "@earendil-works/pi-tui";
@@ -2202,7 +2211,18 @@ index d2343a5..93bbf5b 100644
  import { parseSkillBlock } from "../../core/agent-session.js";
  import { SessionImportFileNotFoundError } from "../../core/agent-session-runtime.js";
  import { CACHE_TTL_MS, collectCacheMisses, computeCacheWaste, detectCacheMiss, } from "../../core/cache-stats.js";
-@@ -177,7 +177,12 @@ export function formatResumeCommand(sessionManager) {
+@@ -61,6 +61,10 @@ import { playArmin3d, playPiLogo3d } from "./components/easter-egg-3d.lazy.js";
+ import { ExtensionEditorComponent } from "./components/extension-editor.js";
+ import { ExtensionInputComponent } from "./components/extension-input.js";
+ import { ExtensionSelectorComponent } from "./components/extension-selector.js";
++// Privateer: /login words that open a menu rather than name a provider.
++const PRIVATEER_LOGIN_KEYS = new Set(["keys", "key", "api", "apikey", "api-key", "api-keys"]);
++const PRIVATEER_LOGIN_SUBSCRIPTION = new Set(["subscription", "subscriptions", "sub"]);
++const PRIVATEER_LOGIN_ACCOUNT = new Set(["account", "privateer"]);
+ import { FooterComponent, formatTokens } from "./components/footer.js";
+ import { formatKeyText, keyDisplayText, keyHint, keyText, rawKeyHint } from "./components/keybinding-hints.js";
+ import { LoginDialogComponent } from "./components/login-dialog.js";
+@@ -177,7 +181,12 @@ export function formatResumeCommand(sessionManager) {
      const sessionFile = sessionManager.getSessionFile();
      if (!sessionFile || !fs.existsSync(sessionFile))
          return undefined;
@@ -2216,7 +2236,7 @@ index d2343a5..93bbf5b 100644
      if (!sessionManager.usesDefaultSessionDir()) {
          args.push("--session-dir", quoteIfNeeded(sessionManager.getSessionDir()));
      }
-@@ -232,6 +237,77 @@ function formatLoginProviderCompletionDescription(provider) {
+@@ -232,6 +241,77 @@ function formatLoginProviderCompletionDescription(provider) {
          .join("/");
      return provider.name === provider.id ? authTypes : `${provider.name} · ${authTypes}`;
  }
@@ -2294,7 +2314,7 @@ index d2343a5..93bbf5b 100644
  export class InteractiveMode {
      runtimeHost;
      renderer;
-@@ -451,9 +527,15 @@ export class InteractiveMode {
+@@ -451,9 +531,15 @@ export class InteractiveMode {
      }
      getBuiltInCommandConflictDiagnostics(extensionRunner) {
          const builtinNames = new Set(BUILTIN_SLASH_COMMANDS.map((command) => command.name));
@@ -2311,7 +2331,32 @@ index d2343a5..93bbf5b 100644
              .map((command) => ({
              type: "warning",
              message: command.invocationName === command.name
-@@ -755,7 +837,7 @@ export class InteractiveMode {
+@@ -504,11 +590,23 @@ export class InteractiveMode {
+         if (loginCommand) {
+             loginCommand.getArgumentCompletions = (prefix) => {
+                 const providers = getLoginProviderCompletionOptions(this.getLoginProviderOptions());
+-                return createFuzzyAutocompleteItems(providers, prefix, getLoginProviderSearchText, (provider) => ({
++                const providerItems = createFuzzyAutocompleteItems(providers, prefix, getLoginProviderSearchText, (provider) => ({
+                     value: provider.id,
+                     label: provider.id,
+                     description: formatLoginProviderCompletionDescription(provider),
+                 }));
++                // Privateer: the menu words first, when the typed prefix starts one.
++                const needle = prefix.trim().toLowerCase();
++                const menuItems = [
++                    { value: "keys", label: "keys", description: "Sign in with a provider API key (OpenRouter, Anthropic, OpenAI…)" },
++                    { value: "subscription", label: "subscription", description: "Sign in with a subscription (Claude, ChatGPT, Copilot…)" },
++                    ...(this.isExtensionCommand("/privateer")
++                        ? [{ value: "account", label: "account", description: "Sign in to your Privateer account" }]
++                        : []),
++                ].filter((item) => item.value.startsWith(needle));
++                if (menuItems.length === 0)
++                    return providerItems;
++                return [...menuItems, ...(providerItems ?? [])];
+             };
+         }
+         // Convert prompt templates to SlashCommand format for autocomplete
+@@ -755,7 +853,7 @@ export class InteractiveMode {
                  hint("app.tools.expand", "more"),
              ].join(theme.fg("muted", " · "));
              const compactOnboarding = () => theme.fg("dim", `Press ${keyText("app.tools.expand")} to show full startup help${showDetails ? " and loaded resources" : ""}.`);
@@ -2320,7 +2365,7 @@ index d2343a5..93bbf5b 100644
              const header = new BuiltInHeader(() => `${withLogo(compactInstructions())}\n${compactOnboarding()}\n\n${onboarding()}`, () => `${withLogo(expandedInstructions())}\n\n${onboarding()}`, this.getStartupExpansionState(), 1, 0);
              if (showLogo)
                  header.onLogoClick = (column, row) => playPiLogo3d(this.renderer, column, row);
-@@ -841,20 +923,18 @@ export class InteractiveMode {
+@@ -841,20 +939,18 @@ export class InteractiveMode {
                  this.showNewVersionNotification(newRelease);
              }
          });
@@ -2353,7 +2398,7 @@ index d2343a5..93bbf5b 100644
          // Check tmux keyboard setup asynchronously
          this.checkTmuxKeyboardSetup().then((warning) => {
              if (warning) {
-@@ -977,7 +1057,7 @@ export class InteractiveMode {
+@@ -977,7 +1073,7 @@ export class InteractiveMode {
              return "tmux extended-keys is off. Modified Enter keys may not work. Add `set -g extended-keys on` to ~/.tmux.conf and restart tmux.";
          }
          if (extendedKeysFormat === "xterm") {
@@ -2362,7 +2407,7 @@ index d2343a5..93bbf5b 100644
          }
          return undefined;
      }
-@@ -1644,14 +1724,14 @@ export class InteractiveMode {
+@@ -1644,14 +1740,14 @@ export class InteractiveMode {
          }
      }
      crashReportInstructions() {
@@ -2379,7 +2424,7 @@ index d2343a5..93bbf5b 100644
          this.ui.requestRender();
      }
      maybeSuggestBugReport(message) {
-@@ -2558,7 +2638,17 @@ export class InteractiveMode {
+@@ -2558,7 +2654,17 @@ export class InteractiveMode {
              if (text === "/model" || text.startsWith("/model ")) {
                  const searchTerm = text.startsWith("/model ") ? text.slice(7).trim() : undefined;
                  this.editor.setText("");
@@ -2398,7 +2443,7 @@ index d2343a5..93bbf5b 100644
                  return;
              }
              if (text === "/thinking" || text.startsWith("/thinking ")) {
-@@ -2636,12 +2726,42 @@ export class InteractiveMode {
+@@ -2636,12 +2742,57 @@ export class InteractiveMode {
              if (text === "/login" || text.startsWith("/login ")) {
                  const providerRef = text.startsWith("/login ") ? text.slice(7).trim() : undefined;
                  this.editor.setText("");
@@ -2413,8 +2458,23 @@ index d2343a5..93bbf5b 100644
 +                // `/login <anything>` (documented as `/login keys`) still reaches Pi's
 +                // own flow, so BYO provider keys stay reachable; and if the extension
 +                // isn't loaded we fall back to Pi for both.
-+                if (!providerRef && this.isExtensionCommand("/privateer")) {
-+                    await this.session.prompt("/privateer login");
++                // Named shortcuts come first, so they never reach Pi's provider lookup:
++                // there an unknown word becomes the provider list's search text, and
++                // "keys" fuzzy-matched 13 minor providers and none of OpenRouter,
++                // Anthropic, OpenAI or any subscription. `/login <provider id>` still
++                // goes straight to that provider, as before.
++                const loginRef = providerRef?.toLowerCase();
++                if (loginRef && PRIVATEER_LOGIN_KEYS.has(loginRef)) {
++                    this.showLoginProviderSelector("api_key");
++                }
++                else if (loginRef && PRIVATEER_LOGIN_SUBSCRIPTION.has(loginRef)) {
++                    this.showLoginProviderSelector("oauth");
++                }
++                else if (this.isExtensionCommand("/privateer") && (!providerRef || PRIVATEER_LOGIN_ACCOUNT.has(loginRef))) {
++                    if (providerRef)
++                        await this.session.prompt("/privateer login");
++                    else
++                        this.showPrivateerLoginChooser();
 +                }
 +                else {
 +                    await this.handleLoginCommand(providerRef);
@@ -2443,7 +2503,7 @@ index d2343a5..93bbf5b 100644
                  return;
              }
              if (text === "/new") {
-@@ -3006,9 +3126,19 @@ export class InteractiveMode {
+@@ -3006,9 +3157,19 @@ export class InteractiveMode {
                      if (entries[0]?.type !== "compaction") {
                          throw new Error("Completed compaction is missing from the session context");
                      }
@@ -2466,7 +2526,7 @@ index d2343a5..93bbf5b 100644
                      this.addMessageToChat(createCompactionSummaryMessage(event.result.summary, event.result.tokensBefore, new Date().toISOString()));
                      if (event.result.usage) {
                          this.addCompactionCostNotice({
-@@ -3441,7 +3571,7 @@ export class InteractiveMode {
+@@ -3441,7 +3602,7 @@ export class InteractiveMode {
          if (this.chatContainer.children.length > 0) {
              this.chatContainer.addChild(new Spacer(1));
          }
@@ -2475,7 +2535,7 @@ index d2343a5..93bbf5b 100644
      }
      async getUserInput() {
          const queuedInput = this.pendingUserInputs.shift();
-@@ -3795,7 +3925,17 @@ export class InteractiveMode {
+@@ -3795,7 +3956,17 @@ export class InteractiveMode {
      }
      showError(errorMessage) {
          this.chatContainer.addChild(new Spacer(1));
@@ -2494,7 +2554,53 @@ index d2343a5..93bbf5b 100644
          this.ui.requestRender();
      }
      showWarning(warningMessage) {
-@@ -5053,6 +5193,13 @@ export class InteractiveMode {
+@@ -4973,6 +5144,31 @@ export class InteractiveMode {
+             return { component: selector, focus: selector, dispose: () => selector.dispose() };
+         });
+     }
++    /**
++     * Privateer: what a bare /login opens. The Privateer account first, then the two
++     * ways to bring your own model that Pi's own menu offered (a subscription such as
++     * Claude or ChatGPT, or a provider API key). Each of the last two opens Pi's
++     * provider list for that kind, unfiltered.
++     */
++    showPrivateerLoginChooser() {
++        const account = "Privateer account";
++        const subscription = "Subscription: Claude, ChatGPT, Copilot and more";
++        const apiKey = "API key: OpenRouter, Anthropic, OpenAI and more";
++        this.showSelector((done) => {
++            const selector = new ExtensionSelectorComponent("Sign in with:", [account, subscription, apiKey], (option) => {
++                done();
++                if (option === account) {
++                    this.session.prompt("/privateer login").catch((error) => this.showError(error instanceof Error ? error.message : String(error)));
++                    return;
++                }
++                this.showLoginProviderSelector(option === subscription ? "oauth" : "api_key");
++            }, () => {
++                done();
++                this.ui.requestRender();
++            });
++            return { component: selector, focus: selector, dispose: () => selector.dispose() };
++        });
++    }
+     showLoginProviderSelector(authType, initialSearchInput) {
+         const providerOptions = this.getLoginProviderOptions(authType);
+         if (providerOptions.length === 0) {
+@@ -4995,7 +5191,12 @@ export class InteractiveMode {
+             }, () => {
+                 done();
+                 if (authType) {
+-                    this.showLoginAuthTypeSelector();
++                    // Back to the menu this list was opened from: ours when the
++                    // Privateer extension is loaded, Pi's otherwise.
++                    if (this.isExtensionCommand("/privateer"))
++                        this.showPrivateerLoginChooser();
++                    else
++                        this.showLoginAuthTypeSelector();
+                 }
+                 else {
+                     this.ui.requestRender();
+@@ -5053,6 +5254,13 @@ export class InteractiveMode {
      }
      async completeProviderAuthentication(providerId, providerName, authType, previousModel) {
          const actionLabel = authType === "oauth" ? `Logged in to ${providerName}` : `Saved API key for ${providerName}`;
@@ -2508,7 +2614,7 @@ index d2343a5..93bbf5b 100644
          const session = this.session;
          // Dynamic catalogs may be empty until the first authenticated network refresh.
          const deferSelection = isUnknownModel(previousModel) &&
-@@ -5101,11 +5248,11 @@ export class InteractiveMode {
+@@ -5101,11 +5309,11 @@ export class InteractiveMode {
              this.footer.invalidate();
              this.updateEditorBorderColor();
              if (selectedModel) {
@@ -2522,7 +2628,7 @@ index d2343a5..93bbf5b 100644
                  if (selectionError) {
                      this.showError(selectionError);
                  }
-@@ -5115,7 +5262,7 @@ export class InteractiveMode {
+@@ -5115,7 +5323,7 @@ export class InteractiveMode {
              }
          };
          if (deferSelection) {

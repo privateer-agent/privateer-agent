@@ -7,8 +7,9 @@
 //
 // The RelayClient itself is KEEP (verbatim 0.2); this bridge is the only new part,
 // so it's what the tests exercise (against a fake relay). Fail-closed throughout:
-// no controller, a disconnect, or an aborted turn all resolve a pending approval
-// to "deny".
+// a dropped socket, the app leaving, an aborted turn, or an approval nobody answers
+// within approvalTimeoutMs all resolve it to "deny". Nothing is ever allowed without
+// an answer.
 
 import { randomUUID } from "node:crypto";
 import { noQuarterActive, setNoQuarter } from "../permissions/noQuarter.ts";
@@ -190,6 +191,12 @@ export interface RemoteBridgeConfig {
   onFilesSearch?: (id: string, query: string) => void;
   // A controller (re)attached — the owner should push a transcript snapshot.
   onControllerAttached?: () => void;
+  // OUR relay socket came back after a drop (not the first connect). The server does not
+  // re-announce an app that stayed attached through it, and every frame sent while the
+  // socket was down is gone (a `finish` among them leaves the app's working pill on), so
+  // the owner should push its context and a full snapshot again. With nobody attached the
+  // server drops them, which costs nothing. Must not change who is believed attached.
+  onRelayReconnected?: () => void;
   // A question is open and no app is attached to see it. Defaults to a content-free
   // push to the account's phones (attentionPush.ts); a test or an owner with its own
   // channel may replace it.
@@ -221,13 +228,22 @@ export interface RemoteBridgeConfig {
 
 const approvalHoldMs = (): number => Number(process.env.PRIVATEER_APPROVAL_HOLD_MS) || 60 * 60_000;
 
+// The bound on an ordinary (not held) approval. Asked with the relay up but nobody known
+// to be attached — the app killed mid-turn, a phone asleep — the request is kept and
+// re-sent to whoever attaches, with a push meanwhile; this is how long that may take
+// before the call is denied. Without it such an approval waited forever: the server
+// drops a request with no controller, and only an answer, an abort, a detach or a
+// disconnect settled it (2026-12-13).
+const approvalTimeoutMs = (): number => Number(process.env.PRIVATEER_APPROVAL_TIMEOUT_MS) || 10 * 60_000;
+
 export class RemoteBridge {
   private relay?: RelayLike;
   private remote = false;
   private noQuarter = noQuarterActive();
   private readonly pending = new Map<string, (d: AskOutcome) => void>();
-  // holdApprovals only: each open approval's request, re-sent to a controller that attaches.
-  private readonly heldReqs = new Map<string, PermissionRequest>();
+  // Every open approval's request, re-sent (same id; the app dedupes) to a controller
+  // that attaches and after our own socket reconnects.
+  private readonly openReqs = new Map<string, PermissionRequest>();
   // Open questions keep their request so a reattaching app can be sent them again.
   private readonly pendingSelects = new Map<string, { resolve: (v: string | null) => void; req: SelectRequest }>();
   private readonly pendingInputs = new Map<string, { resolve: (v: string | null) => void; req: InputRequest }>();
@@ -443,8 +459,17 @@ export class RemoteBridge {
       // terminal to say what is still being asked. Re-send under the SAME ids, so an
       // answer to the earlier frame (one that was in flight across the blip) still lands.
       this.resendOpenQuestions();
-      for (const [id, req] of this.heldReqs) this.relay?.requestApproval(id, req);
+      this.resendOpenApprovals();
       this.cfg.onControllerAttached?.();
+    },
+    // Our socket is back after a drop. Whoever was attached may still be (the server
+    // doesn't re-announce them), so re-send what is still being asked — the app dedupes
+    // by id — and let the owner resync its feed. Presence is NOT assumed: it is
+    // re-learned from the next inbound frame, as before.
+    onReconnected: () => {
+      this.resendOpenQuestions();
+      this.resendOpenApprovals();
+      this.cfg.onRelayReconnected?.();
     },
     // The app left while we're still running. Same posture as a dropped socket: stop
     // treating the turn as remote (the gate must not wait on a controller that isn't
@@ -484,25 +509,39 @@ export class RemoteBridge {
   getPrivacyDisabled = (): boolean => privacyDisabled();
 
   // The gate's remote approver: relay the request to the app and await its
-  // allow/deny. Fail closed if no controller, on abort, or on disconnect. (The gate
-  // also wraps this in its own timeout, so a silent app can't wedge the turn.)
+  // allow/deny. Denied at once with no relay socket; otherwise sent, and KEPT: a
+  // controller that attaches later (the app reopened after being killed) is sent it
+  // again, and with nobody known to be attached the account's phones get a
+  // content-free push. Denied on abort, on disconnect, when the app leaves, and after
+  // approvalTimeoutMs with no answer — so it can never wait forever.
   remoteAsk = (req: PermissionRequest, signal?: AbortSignal): Promise<AskOutcome> => {
     if (this.cfg.holdApprovals) return this.holdAsk(req, signal);
     if (!this.relay || !this.relay.isConnected()) return Promise.resolve("deny");
     const id = randomUUID();
     return new Promise<AskOutcome>((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
       const onAbort = () => settle("deny");
       const settle = (d: AskOutcome) => {
+        if (!this.pending.has(id)) return;
         this.pending.delete(id);
+        this.openReqs.delete(id);
+        if (timer) clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
         resolve(d);
       };
       this.pending.set(id, settle);
+      this.openReqs.set(id, req);
       if (signal) {
         if (signal.aborted) return onAbort();
         signal.addEventListener("abort", onAbort, { once: true });
       }
+      timer = setTimeout(() => settle("deny"), approvalTimeoutMs());
+      timer.unref?.();
+      // Sent even when nobody is known to be attached: after our own socket reconnects
+      // presence is unknown until the app next speaks, and a request into an empty
+      // room is simply dropped by the server.
       this.relay!.requestApproval(id, req);
+      if (this.relay!.hasController?.() === false) requestAttentionPush();
     });
   };
 
@@ -517,14 +556,14 @@ export class RemoteBridge {
       const settle = (d: AskOutcome) => {
         if (!this.pending.has(id)) return;
         this.pending.delete(id);
-        this.heldReqs.delete(id);
+        this.openReqs.delete(id);
         if (timer) clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
         if (!this.pending.size) hold.onWaiting?.(false);
         resolve(d);
       };
       this.pending.set(id, settle);
-      this.heldReqs.set(id, req);
+      this.openReqs.set(id, req);
       if (signal) {
         if (signal.aborted) return onAbort();
         signal.addEventListener("abort", onAbort, { once: true });
@@ -879,6 +918,10 @@ export class RemoteBridge {
     requestAttentionPush();
   }
 
+  private resendOpenApprovals(): void {
+    for (const [id, req] of this.openReqs) this.relay?.requestApproval(id, req);
+  }
+
   private resendOpenQuestions(): void {
     this.releaseQuestionGrace();
     for (const [id, q] of this.pendingSelects) this.relay?.requestSelect(id, q.req);
@@ -904,7 +947,7 @@ export class RemoteBridge {
   private rejectAllPending(): void {
     for (const resolve of [...this.pending.values()]) resolve("deny");
     this.pending.clear();
-    this.heldReqs.clear();
+    this.openReqs.clear();
     // Selects and text prompts are deliberately NOT failed here — see holdOpenQuestions.
     // A save whose controller vanished mid-flight is NOT reported as failed-and-done:
     // the app may have encrypted and stored the artifact before its socket dropped, and

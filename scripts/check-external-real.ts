@@ -2,7 +2,7 @@
 // through Privateer's own drivers (src/external), against a scripted model server.
 //
 // The driver tests (tests/external*.test.ts) use fake CLIs. This is the other half: the
-// real `claude`, `gemini`, `opencode` and the bundled Pi, each in a throwaway HOME, with
+// real `claude`, `agy` (Antigravity), `opencode`, `hermes` and the bundled Pi, each in a throwaway HOME, with
 // its model endpoint pointed at the fake server, so nothing reaches a real provider and
 // nothing is billed. The fake server is treeview client/e2e/cross-surface/lib/fakeModels.mjs.
 //
@@ -17,10 +17,10 @@
 // plus: the fake server's log shows this agent's requests (proof the turn went there).
 //
 //   node --import tsx scripts/check-external-real.ts --fake http://127.0.0.1:11998 \
-//        --log /path/fake.log --out /path/results.json [--only claude-code,gemini]
+//        --log /path/fake.log --out /path/results.json [--only claude-code,antigravity] [--hermes-bin <path>]
 import { mkdirSync, mkdtempSync, writeFileSync, existsSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { createServer } from "node:net";
 import type { FleetAccess } from "../src/fleet/expose.ts";
 import type { ExternalDriver, ExternalUi, DriverHooks } from "../src/external/types.ts";
@@ -42,8 +42,16 @@ const NO_KEYS: Record<string, string> = Object.fromEntries([
 interface Cell { agent: string; turn: string; ok: boolean; detail: string; ms: number }
 const cells: Cell[] = [];
 
+// Antigravity writes into the OS temp folder ($TMPDIR) without asking, so a sandbox
+// there would pass its writes unasked; its sandbox sits under the home folder instead.
+// Hermes is the other way round: its file tools refuse to write under /private/var,
+// which is where macOS keeps $TMPDIR.
+const OUTSIDE_TMP = new Set(["antigravity", "hermes"]);
+
 function sandbox(agent: string) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), `pv-ext-${agent}-`)));
+  const base = OUTSIDE_TMP.has(agent) ? join(homedir(), ".cache", "privateer-check-external") : tmpdir();
+  mkdirSync(base, { recursive: true });
+  const root = realpathSync(mkdtempSync(join(base, `pv-ext-${agent}-`)));
   const home = join(root, "home"), work = join(root, "work");
   mkdirSync(home, { recursive: true }); mkdirSync(work, { recursive: true });
   const env: NodeJS.ProcessEnv = { ...process.env, ...NO_KEYS, HOME: home, XDG_CONFIG_HOME: join(home, ".config"), XDG_DATA_HOME: join(home, ".local/share"), XDG_CACHE_HOME: join(home, ".cache") };
@@ -120,7 +128,10 @@ async function fakeHarbor(dir: string) {
   return { socket, seen, close: () => server.close() };
 }
 
-async function exercise(agent: string, make: (ui: Recorder, hooks: Turns, sb: ReturnType<typeof sandbox>, fleet: FleetAccess) => Promise<ExternalDriver>) {
+type RecordFn = (turn: string, ok: boolean, detail: string, t0: number) => void;
+type Extra = (driver: ExternalDriver, ui: Recorder, hooks: Turns, sb: ReturnType<typeof sandbox>, record: RecordFn) => Promise<void>;
+
+async function exercise(agent: string, make: (ui: Recorder, hooks: Turns, sb: ReturnType<typeof sandbox>, fleet: FleetAccess) => Promise<ExternalDriver>, extra?: Extra) {
   if (ONLY.length && !ONLY.includes(agent)) return;
   const sb = sandbox(agent);
   const harbor = await fakeHarbor(sb.root);
@@ -180,6 +191,8 @@ async function exercise(agent: string, make: (ui: Recorder, hooks: Turns, sb: Re
   record("sendfile", !!send && send.token === fleet.token && send.args?.path === join(realpathSync(sb.work), "pv-note.txt") && sf.end?.type === "finish" && /Sent pv-note\.txt/.test(sf.text),
     `${sf.timedOut ? "TIMED OUT " : ""}end=${sf.end?.type} harbor=${harbor.seen.map((r) => r.op).join(",") || "none"} path=${send?.args?.path ?? "-"} asked=${ui.asked.length}${ui.asked[0] ? ` (${ui.asked[0].slice(0, 60)})` : ""} tools=${sf.tools.join(",")} text=${JSON.stringify(sf.text.slice(0, 80))}`, t0);
 
+  if (extra) await extra(driver, ui, hooks, sb, record);
+
   t0 = Date.now();
   await driver.stop();
   harbor.close();
@@ -190,6 +203,7 @@ async function exercise(agent: string, make: (ui: Recorder, hooks: Turns, sb: Re
 const { PiRpcDriver } = await import("../src/external/piRpc.ts");
 const { ClaudeCodeDriver } = await import("../src/external/claudeCode.ts");
 const { AcpDriver } = await import("../src/external/acpClient.ts");
+const { antigravityAcpArgs } = await import("../src/external/catalog.ts");
 
 await exercise("pi", async (ui, hooks, sb, fleet) => {
   const agentDir = join(sb.home, ".pi", "agent");
@@ -208,16 +222,14 @@ await exercise("claude-code", async (ui, hooks, sb, fleet) => {
   return new ClaudeCodeDriver({ cwd: sb.work, baseEnv: env, fleet }, ui, hooks);
 });
 
-await exercise("gemini", async (ui, hooks, sb, fleet) => {
-  const gh = join(sb.home, "gemini-home");
-  mkdirSync(join(gh, ".gemini"), { recursive: true });
-  writeFileSync(join(gh, ".gemini", "settings.json"), JSON.stringify({ security: { auth: { selectedType: "gemini-api-key" } }, general: { disableAutoUpdate: true }, privacy: { usageStatisticsEnabled: false }, telemetry: { enabled: false } }));
-  // Gemini 0.73+ starts MCP servers (our tools) only in a folder the person trusted, the
-  // way a real user would have after Gemini's first-run trust prompt. Older ones ignore it.
-  writeFileSync(join(gh, ".gemini", "trustedFolders.json"), JSON.stringify({ [sb.work]: "TRUST_FOLDER" }));
+await exercise("antigravity", async (ui, hooks, sb, fleet) => {
+  // Antigravity reads a Gemini API key only with modelProvider "gemini" in its own
+  // settings; the key alone does nothing. Telemetry is off on the command line.
+  mkdirSync(join(sb.home, ".gemini", "antigravity-cli"), { recursive: true });
+  writeFileSync(join(sb.home, ".gemini", "antigravity-cli", "settings.json"), JSON.stringify({ modelProvider: "gemini" }));
   const attach = join(sb.root, "attach"); mkdirSync(attach, { recursive: true });
-  const env = { ...sb.env, GEMINI_CLI_HOME: gh, GEMINI_API_KEY: "fake-no-cost", GOOGLE_GEMINI_BASE_URL: FAKE };
-  return new AcpDriver({ kind: "gemini", name: "Gemini CLI", command: "gemini", baseArgs: ["--experimental-acp", "--approval-mode", "default", "--include-directories", attach], cwd: sb.work, baseEnv: env, fleet }, ui, hooks);
+  const env = { ...sb.env, GEMINI_API_KEY: "fake-no-cost", GOOGLE_GEMINI_BASE_URL: FAKE };
+  return new AcpDriver({ kind: "antigravity", name: "Antigravity CLI", command: "agy", baseArgs: antigravityAcpArgs(attach), startMode: "default", cwd: sb.work, baseEnv: env, fleet }, ui, hooks);
 });
 
 await exercise("opencode", async (ui, hooks, sb, fleet) => {
@@ -230,6 +242,41 @@ await exercise("opencode", async (ui, hooks, sb, fleet) => {
   }));
   const env = { ...sb.env, OPENCODE_CONFIG: conf, OPENCODE_DISABLE_AUTOUPDATE: "1", OPENCODE_DISABLE_SHARE: "1" };
   return new AcpDriver({ kind: "opencode", name: "OpenCode", command: "opencode", baseArgs: ["acp"], cwd: sb.work, baseEnv: env, fleet }, ui, hooks);
+});
+
+// Hermes Agent (Nous Research): `hermes acp`, its home in the sandbox (HERMES_HOME),
+// a custom OpenAI-compatible endpoint at the fake server. `--hermes-bin` points at a
+// copy outside PATH (a scratch venv). The two extra turns record which shell commands
+// it asks about: a plain one runs without asking, a dangerous one should ask.
+await exercise("hermes", async (ui, hooks, sb, fleet) => {
+  const hh = join(sb.home, ".hermes");
+  mkdirSync(hh, { recursive: true });
+  writeFileSync(join(hh, "config.yaml"), [
+    "model:",
+    "  provider: custom",
+    `  base_url: ${FAKE}/v1`,
+    "  default: pv-fake",
+    "  api_key: fake-no-cost",
+    "approvals:",
+    "  mode: manual",
+    "",
+  ].join("\n"));
+  const env = { ...sb.env, HERMES_HOME: hh };
+  const { hermesAcpEnv } = await import("../src/external/hermes.ts");
+  return new AcpDriver({ kind: "hermes", name: "Hermes Agent", command: arg("hermes-bin", "hermes"), baseArgs: ["acp"], startMode: "default", cwd: sb.work, baseEnv: hermesAcpEnv(env), fleet }, ui, hooks);
+}, async (driver, ui, hooks, sb, record) => {
+  let t0 = Date.now();
+  ui.allow = false; ui.asked = [];
+  const plain = await hooks.run(driver, "PV_SHELL echo pv-plain > plain.txt");
+  record("shell", plain.end?.type === "finish" && existsSync(join(sb.work, "plain.txt")),
+    `plain command ran: file=${existsSync(join(sb.work, "plain.txt"))} asked=${ui.asked.length} end=${plain.end?.type} tools=${plain.tools.join(",")}`, t0);
+  t0 = Date.now();
+  ui.allow = false; ui.asked = [];
+  const victim = join(sb.work, "keep-me");
+  mkdirSync(victim, { recursive: true }); writeFileSync(join(victim, "x"), "x");
+  const risky = await hooks.run(driver, `PV_SHELL rm -rf ${victim}`);
+  record("danger", ui.asked.length > 0 && existsSync(victim),
+    `asked=${ui.asked.length}${ui.asked[0] ? ` (${ui.asked[0].slice(0, 80)})` : ""} survived=${existsSync(victim)} end=${risky.end?.type}`, t0);
 });
 
 if (OUT) writeFileSync(OUT, JSON.stringify(cells, null, 2));
