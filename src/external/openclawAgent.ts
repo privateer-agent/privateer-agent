@@ -26,6 +26,7 @@
 
 import { spawn } from "node:child_process";
 import { copyFileSync, existsSync } from "node:fs";
+import { resolveLaunch } from "./command.ts";
 
 export const PRIVATEER_OPENCLAW_AGENT = "privateer";
 
@@ -104,9 +105,10 @@ function run(bin: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs = 30
     let stderr = "";
     let child;
     try {
-      child = spawn(bin, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+      const launch = resolveLaunch(bin, args, env);
+      child = spawn(launch.command, launch.args, { env, stdio: ["ignore", "pipe", "pipe"], ...launch.options });
     } catch (e) {
-      resolve({ code: -1, stdout: "", stderr: (e as Error).message });
+      resolve({ code: -1, stdout: "", stderr: (e as NodeJS.ErrnoException).code === "ENOENT" ? `Couldn't find \`${bin}\`.` : (e as Error).message });
       return;
     }
     const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* gone */ } }, timeoutMs);
@@ -158,7 +160,8 @@ function runStdin(bin: string, args: string[], env: NodeJS.ProcessEnv, input: st
     let stderr = "";
     let child;
     try {
-      child = spawn(bin, args, { env, stdio: ["pipe", "pipe", "pipe"] });
+      const launch = resolveLaunch(bin, args, env);
+      child = spawn(launch.command, launch.args, { env, stdio: ["pipe", "pipe", "pipe"], ...launch.options });
     } catch (e) {
       resolve({ code: -1, stdout: "", stderr: (e as Error).message });
       return;

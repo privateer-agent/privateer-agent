@@ -37,6 +37,7 @@ import { emptyUsage, addUsage, type EngineEvent, type UsageTotals } from "../eng
 import type { AgentCommand, AgentControls, AgentModelChoice, DriverHooks, ExternalDriver, ExternalUi, SwitchableDriver } from "./types.ts";
 import { stopProcessTree, trackProcessTree, treeSpawnOptions } from "./processTree.ts";
 import { LineBuffer } from "./lineBuffer.ts";
+import { resolveLaunch, type Launch } from "./command.ts";
 import { claudeMcpConfig, type FleetAccess } from "../fleet/expose.ts";
 
 const MAX_TOOL_TEXT = 64 * 1024;
@@ -280,10 +281,14 @@ export class ClaudeCodeDriver implements ExternalDriver, SwitchableDriver {
     const bin = this.opts.bin ?? "claude";
     // --mcp-config ADDS to the user's servers (no --strict-mcp-config).
     const fleetArgs = this.opts.fleet ? ["--mcp-config", claudeMcpConfig(this.opts.fleet)] : [];
-    const child = (this.opts.spawnImpl ?? spawn)(bin, [...CLAUDE_CODE_ARGS, ...fleetArgs, ...(this.opts.args ?? [])], {
+    const startError = (err: NodeJS.ErrnoException) => err.code === "ENOENT" ? new Error(`Couldn't find \`${bin}\`. Install Claude Code (https://claude.com/claude-code), or pass --bin with its path.`) : err;
+    let launch: Launch;
+    try { launch = resolveLaunch(bin, [...CLAUDE_CODE_ARGS, ...fleetArgs, ...(this.opts.args ?? [])], env); } catch (e) { throw startError(e as Error); }
+    const child = (this.opts.spawnImpl ?? spawn)(launch.command, launch.args, {
       cwd: this.opts.cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],
+      ...launch.options,
       // Its own process group, so stop() can end what it starts too (processTree.ts).
       ...(this.opts.spawnImpl ? {} : treeSpawnOptions()),
     });
@@ -292,9 +297,7 @@ export class ClaudeCodeDriver implements ExternalDriver, SwitchableDriver {
     if (!this.opts.spawnImpl) trackProcessTree(child);
     const spawned = new Promise<void>((resolve, reject) => {
       child.once("spawn", () => resolve());
-      child.once("error", (err: NodeJS.ErrnoException) => {
-        reject(err.code === "ENOENT" ? new Error(`Couldn't find \`${bin}\`. Install Claude Code (https://claude.com/claude-code), or pass --bin with its path.`) : err);
-      });
+      child.once("error", (err: NodeJS.ErrnoException) => reject(startError(err)));
     });
     child.stdout!.setEncoding("utf8");
     child.stdout!.on("data", (chunk: string) => this.onStdout(chunk));

@@ -34,6 +34,7 @@ import { emptyUsage, type EngineEvent, type UsageTotals } from "../engine/events
 import type { AgentCommand, AgentControls, AgentModelChoice, DriverHooks, ExternalDriver, ExternalKind, ExternalUi, SwitchableDriver } from "./types.ts";
 import { stopProcessTree, trackProcessTree, treeSpawnOptions } from "./processTree.ts";
 import { LineBuffer } from "./lineBuffer.ts";
+import { resolveLaunch, type Launch } from "./command.ts";
 
 const MAX_TOOL_TEXT = 64 * 1024;
 const STDERR_TAIL = 4000;
@@ -347,10 +348,14 @@ export class AcpDriver implements ExternalDriver, SwitchableDriver {
   async start(): Promise<void> {
     const env = acpChildEnv({ ...(this.opts.baseEnv ?? process.env), ...(this.opts.env ?? {}) });
     const bin = this.opts.command;
-    const child = (this.opts.spawnImpl ?? spawn)(bin, [...this.opts.baseArgs, ...(this.opts.args ?? [])], {
+    const startError = (err: NodeJS.ErrnoException) => err.code === "ENOENT" ? new Error(`Couldn't find \`${bin}\`. Install ${this.opts.name}${this.opts.install ? ` (${this.opts.install})` : ""}, or pass --bin with its path.`) : err;
+    let launch: Launch;
+    try { launch = resolveLaunch(bin, [...this.opts.baseArgs, ...(this.opts.args ?? [])], env); } catch (e) { throw startError(e as Error); }
+    const child = (this.opts.spawnImpl ?? spawn)(launch.command, launch.args, {
       cwd: this.opts.cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],
+      ...launch.options,
       // Its own process group, so stop() can end what it starts too (processTree.ts).
       ...(this.opts.spawnImpl ? {} : treeSpawnOptions()),
     });
@@ -359,9 +364,7 @@ export class AcpDriver implements ExternalDriver, SwitchableDriver {
     if (!this.opts.spawnImpl) trackProcessTree(child);
     const spawned = new Promise<void>((resolve, reject) => {
       child.once("spawn", () => resolve());
-      child.once("error", (err: NodeJS.ErrnoException) => {
-        reject(err.code === "ENOENT" ? new Error(`Couldn't find \`${bin}\`. Install ${this.opts.name}${this.opts.install ? ` (${this.opts.install})` : ""}, or pass --bin with its path.`) : err);
-      });
+      child.once("error", (err: NodeJS.ErrnoException) => reject(startError(err)));
     });
     child.stdout!.setEncoding("utf8");
     child.stdout!.on("data", (chunk: string) => this.onStdout(chunk));

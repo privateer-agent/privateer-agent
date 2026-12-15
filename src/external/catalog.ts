@@ -18,9 +18,12 @@
 // over the relay can add one or change its command line: that would be a way to run
 // any program on the machine from a phone.
 
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { delimiter, dirname, isAbsolute, join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { globalDir } from "../config/paths.ts";
+import { findOnPath } from "./command.ts";
+
+export { findOnPath };
 
 export type AgentDriverKind = "pi" | "claude-code" | "openclaw" | "antigravity" | "acp";
 export type AgentSource = "builtin" | "preset" | "custom";
@@ -228,26 +231,6 @@ export function resolveAgent(typed: string, path = customAgentsPath()): AgentDef
     if (d.kind === t || d.aliases?.includes(t)) return d;
   }
   return readCustomAgents(path).agents.find((d) => d.kind === t) ?? null;
-}
-
-/** Where `command` would be found with this PATH, or null. */
-export function findOnPath(command: string, env: NodeJS.ProcessEnv): string | null {
-  const executable = (p: string) => {
-    try {
-      if (!statSync(p).isFile()) return false;
-      accessSync(p, constants.X_OK);
-      return true;
-    } catch {
-      return false;
-    }
-  };
-  if (isAbsolute(command) || command.includes("/")) return executable(command) ? command : null;
-  for (const dir of (env.PATH ?? "").split(delimiter)) {
-    if (!dir) continue;
-    const p = join(dir, command);
-    if (executable(p)) return p;
-  }
-  return null;
 }
 
 /** What the app is told about one agent. Names and ids only: no command lines, no env. */

@@ -28,12 +28,13 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { fleetEnv, PI_AGENTS_EXTENSION, type FleetAccess } from "../fleet/expose.ts";
 import { existsSync } from "node:fs";
-import { delimiter, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { emptyUsage, addUsage, type EngineEvent, type UsageTotals } from "../engine/events.ts";
 import type { AgentCommand, AgentControls, AgentModelChoice, DriverHooks, ExternalDriver, ExternalUi, SwitchableDriver } from "./types.ts";
 import { stopProcessTree, trackProcessTree, treeSpawnOptions } from "./processTree.ts";
 import { LineBuffer } from "./lineBuffer.ts";
+import { findOnPath, resolveLaunch, type Launch } from "./command.ts";
 
 /** Must match piGateExtension.ts. */
 export const APPROVE_TITLE = "privateer:approve-tool";
@@ -63,19 +64,6 @@ export interface PiRpcOptions {
   fleet?: FleetAccess;
 }
 
-/** `name` on PATH, or null. */
-function onPath(name: string, env: NodeJS.ProcessEnv): string | null {
-  const exts = process.platform === "win32" ? (env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";") : [""];
-  for (const dir of (env.PATH ?? "").split(delimiter)) {
-    if (!dir) continue;
-    for (const ext of exts) {
-      const p = join(dir, name + ext);
-      if (existsSync(p)) return p;
-    }
-  }
-  return null;
-}
-
 /**
  * What to run. An explicit --bin, else the user's own `pi` on PATH, else the copy of Pi
  * that ships inside Privateer — run with the user's environment and ~/.pi settings, not
@@ -87,7 +75,7 @@ export function resolvePiCommand(
   electron = Boolean((process.versions as Record<string, string | undefined>).electron),
 ): { command: string; prefix: string[]; bundled: boolean; env?: Record<string, string> } {
   if (bin) return { command: bin, prefix: [], bundled: false };
-  const found = onPath("pi", env);
+  const found = findOnPath("pi", env);
   if (found) return { command: found, prefix: [], bundled: false };
   try {
     // ESM-only exports with no package.json entry, so resolve the main entry the way an
@@ -298,10 +286,14 @@ export class PiRpcDriver implements ExternalDriver, SwitchableDriver {
     const bin = resolved.command;
     const fleetExt = this.opts.fleet ? ["-e", PI_AGENTS_EXTENSION] : [];
     const args = [...resolved.prefix, "--mode", "rpc", "-e", PI_GATE_EXTENSION, ...fleetExt, ...(this.opts.args ?? [])];
-    const child = (this.opts.spawnImpl ?? spawn)(bin, args, {
+    const startError = (err: NodeJS.ErrnoException) => err.code === "ENOENT" ? new Error(`Couldn't find \`${bin}\`. Install Pi, or pass --bin with its path.`) : err;
+    let launch: Launch;
+    try { launch = resolveLaunch(bin, args, env); } catch (e) { throw startError(e as Error); }
+    const child = (this.opts.spawnImpl ?? spawn)(launch.command, launch.args, {
       cwd: this.opts.cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],
+      ...launch.options,
       // Its own process group, so stop() can end what it starts too (processTree.ts).
       ...(this.opts.spawnImpl ? {} : treeSpawnOptions()),
     });
@@ -310,9 +302,7 @@ export class PiRpcDriver implements ExternalDriver, SwitchableDriver {
     if (!this.opts.spawnImpl) trackProcessTree(child);
     const spawned = new Promise<void>((resolve, reject) => {
       child.once("spawn", () => resolve());
-      child.once("error", (err: NodeJS.ErrnoException) => {
-        reject(err.code === "ENOENT" ? new Error(`Couldn't find \`${bin}\`. Install Pi, or pass --bin with its path.`) : err);
-      });
+      child.once("error", (err: NodeJS.ErrnoException) => reject(startError(err)));
     });
     child.stdout!.setEncoding("utf8");
     child.stdout!.on("data", (chunk: string) => this.onStdout(chunk));

@@ -161,9 +161,15 @@ async function login(typed: string | undefined, userEnv: NodeJS.ProcessEnv, user
   if (cmd.interactive) process.stdout.write(`It opens ${def.name} itself: once you're signed in, quit it (/quit, or Ctrl+C twice) to come back here.\n`);
   process.stdout.write("\n");
   const { spawn } = await import("node:child_process");
+  const { resolveLaunch } = await import("../external/command.ts");
   const code = await new Promise<number>((resolve) => {
-    const child = spawn(cmd.argv[0], cmd.argv.slice(1), { stdio: "inherit", env });
-    child.once("error", (e) => { process.stderr.write(`Couldn't run ${cmd.shown}: ${e.message}\n`); resolve(1); });
+    const failed = (e: Error) => { process.stderr.write(`Couldn't run ${cmd.shown}: ${e.message}\n`); resolve(1); };
+    let child;
+    try {
+      const launch = resolveLaunch(cmd.argv[0], cmd.argv.slice(1), env);
+      child = spawn(launch.command, launch.args, { stdio: "inherit", env, ...launch.options });
+    } catch (e) { failed(e as Error); return; }
+    child.once("error", failed);
     child.once("exit", (c) => resolve(c ?? 1));
   });
   const { clearSignInRequest, noteSignInChanged } = await import("../external/signIn.ts");

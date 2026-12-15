@@ -33,7 +33,8 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { globalDir } from "../config/paths.ts";
-import { findOnPath, type AgentDef } from "./catalog.ts";
+import type { AgentDef } from "./catalog.ts";
+import { commandHead, findOnPath, resolveLaunch } from "./command.ts";
 
 export type SignInState = "ok" | "needed" | "unknown";
 
@@ -45,7 +46,8 @@ export type StatusRunner = (command: string, args: string[], env: NodeJS.Process
 
 const defaultRunner: StatusRunner = (command, args, env) => new Promise((resolve) => {
   try {
-    execFile(command, args, { env, timeout: STATUS_TIMEOUT_MS, maxBuffer: 256 * 1024, windowsHide: true }, (err, stdout) => {
+    const launch = resolveLaunch(command, args, env);
+    execFile(launch.command, launch.args, { env, timeout: STATUS_TIMEOUT_MS, maxBuffer: 256 * 1024, windowsHide: true, ...launch.options }, (err, stdout) => {
       if (err && typeof (err as any).code !== "number") return resolve(null);
       resolve({ code: err ? Number((err as any).code) : 0, stdout: String(stdout ?? "") });
     });
@@ -314,17 +316,19 @@ export async function signInCommand(def: AgentDef, env: NodeJS.ProcessEnv): Prom
   const shown = signInHint(def)!;
   if (def.driver === "pi") {
     const own = findOnPath("pi", env);
-    if (own) return { argv: [own, ...r.args], shown, interactive: !!r.interactive, bundled: false };
+    if (own) return { argv: [...commandHead(own, env), ...r.args], shown, interactive: !!r.interactive, bundled: false };
     const cli = bundledPiCli();
     return cli ? { argv: [process.execPath, cli, ...r.args], shown, interactive: !!r.interactive, bundled: true } : null;
   }
   const bin = findOnPath(r.bin ?? def.command, env);
   if (!bin) return null;
+  // On Windows, the program behind an npm shim rather than the shim (command.ts).
+  const head = commandHead(bin, env);
   if (def.kind === "openclaw") {
     const pending = openclawPendingApproval(env, homeOf(env));
-    if (pending) return { argv: openclawApproveArgv(bin, pending.deviceId), shown: OPENCLAW_APPROVE_HINT, interactive: false, bundled: !!process.versions.electron };
+    if (pending) return { argv: openclawApproveArgv(head[head.length - 1]!, pending.deviceId), shown: OPENCLAW_APPROVE_HINT, interactive: false, bundled: !!process.versions.electron };
   }
-  return { argv: [bin, ...r.args], shown, interactive: !!r.interactive, bundled: false };
+  return { argv: [...head, ...r.args], shown, interactive: !!r.interactive, bundled: false };
 }
 
 // ── OpenClaw's gateway holding this computer's connection ───────────────────
