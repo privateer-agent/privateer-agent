@@ -13,7 +13,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { hasCredentials } from "../auth/privateer.ts";
-import { agentDir } from "../config/paths.ts";
+import { agentDir, globalDir } from "../config/paths.ts";
 
 // A capable MULTIMODAL Tinfoil chat model, and Privateer's default everywhere. Tinfoil
 // runs it inside an attestable TEE (the serving enclave's quote is published and the
@@ -101,6 +101,29 @@ export const TINFOIL_MODEL_ID = "tinfoil/gemma4-31b";
 export const TINFOIL_DEFAULT_SPEC = TINFOIL_MODEL_ID;
 export const ACCOUNT_DEFAULT_MODEL_ID = TINFOIL_MODEL_ID;
 export const ACCOUNT_DEFAULT_SPEC = `privateer/${ACCOUNT_DEFAULT_MODEL_ID}`;
+
+// The deployment's own default for a signed-in agent (the server's DEFAULT_AGENT_MODEL_ID,
+// published on GET /api/models and kept in the catalogue cache by providers/account.ts), so
+// it can be changed for everyone without a release. Only ever fills the gap: a saved pick,
+// PRIVATEER_MODEL and a Tinfoil key all outrank it (resolveDefaultModel). Read from disk
+// because a model is resolved before any network call could answer; the first launch after a
+// change still runs the old one.
+export function serverAgentDefault(): string | null {
+  try {
+    const cached = JSON.parse(readFileSync(join(globalDir(), "account-models.json"), "utf8")) as { agentDefault?: unknown; ids?: unknown };
+    const id = cached.agentDefault;
+    if (typeof id !== "string" || !/^[\w.:~-]+(\/[\w.:~-]+)+$/.test(id)) return null;
+    return Array.isArray(cached.ids) && cached.ids.includes(id) ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+/** What a signed-in machine runs when nobody picked: the server's word, else the built-in. */
+export function accountDefaultSpec(): string {
+  const id = serverAgentDefault();
+  return id ? `privateer/${id}` : ACCOUNT_DEFAULT_SPEC;
+}
 
 // The account channel's NEAR confidential-compute model — no longer the default, but
 // still the one account model we can attest in full through the server proxy, so
@@ -199,7 +222,7 @@ export function resolveDefaultModel(opts: ResolveDefaultModelOptions = {}): stri
   if (env.TINFOIL_API_KEY?.trim()) return TINFOIL_DEFAULT_SPEC;
 
   const signedIn = opts.signedIn ?? hasCredentials();
-  if (signedIn) return ACCOUNT_DEFAULT_SPEC;
+  if (signedIn) return accountDefaultSpec();
 
   for (const { env: keyName, spec } of BYO_BY_KEY) {
     if (env[keyName]?.trim()) return spec;

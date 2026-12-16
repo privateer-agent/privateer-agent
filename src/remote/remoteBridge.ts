@@ -186,6 +186,8 @@ export interface RemoteBridgeConfig {
   // The app asked the desktop APP to check/download/install an update of itself.
   // Already signature-verified by RelayClient (strict). Only a desktop tab sets it.
   onAppUpdate?: (action: "check" | "download" | "install") => void;
+  /** Autopilot asked for over the relay (desktop tabs only; see RelayCallbacks.onAutopilot). */
+  onAutopilot?: (cmd: import("./relayClient.ts").AutopilotCommand) => void;
   // The app is autocompleting an `@file` mention in its composer — the owner should
   // list the cwd files matching `query` and reply via sendFileMatches(id, …).
   onFilesSearch?: (id: string, query: string) => void;
@@ -350,6 +352,9 @@ export class RemoteBridge {
     onSkillSetEnabled: (name, enabled, sig, ts) => this.cfg.onSkillSetEnabled?.(name, enabled, sig, ts),
     // A desktop tab wires this to its shell; a CLI terminal has no app to update,
     // and says so rather than letting the button look like it did something.
+    onAutopilot: (cmd) => {
+      if (this.cfg.onAutopilot) this.cfg.onAutopilot(cmd);
+    },
     onAppUpdate: (action) => {
       if (this.cfg.onAppUpdate) this.cfg.onAppUpdate(action);
       else this.relay?.sendNotice("This terminal isn't running in the Privateer desktop app, so there's no app here to update.");

@@ -53,6 +53,21 @@ test("resolveDefaultModel: signed in → the account default (the fix)", () => {
   assert.equal(resolveDefaultModel({ env: {}, signedIn: true }), ACCOUNT_DEFAULT_SPEC);
 });
 
+test("the server's default for agents fills the gap, and only the gap", () => {
+  freshHome();
+  const cache = (o: object) => writeFileSync(join(process.env.PRIVATEER_HOME!, "account-models.json"), JSON.stringify({ v: 2, ids: ["phala/qwen/qwen4-35b-a3b"], ...o }));
+  cache({ agentDefault: "phala/qwen/qwen4-35b-a3b" });
+  assert.equal(resolveDefaultModel({ env: {}, signedIn: true }), "privateer/phala/qwen/qwen4-35b-a3b");
+  assert.equal(resolveDefaultModel({ env: {}, signedIn: true, saved: "privateer/a/b" }), "privateer/a/b", "a pick stands");
+  assert.equal(resolveDefaultModel({ env: { PRIVATEER_MODEL: "x/y" }, signedIn: true }), "x/y");
+  assert.equal(resolveDefaultModel({ env: {}, signedIn: false }), ACCOUNT_DEFAULT_SPEC, "nobody signed in: nothing to bill it to");
+  cache({ agentDefault: "gone/model" });
+  assert.equal(resolveDefaultModel({ env: {}, signedIn: true }), ACCOUNT_DEFAULT_SPEC, "no longer offered");
+  cache({ agentDefault: "../x y" });
+  assert.equal(resolveDefaultModel({ env: {}, signedIn: true }), ACCOUNT_DEFAULT_SPEC);
+  freshHome();
+});
+
 test("resolveDefaultModel: signed out prefers a BYO key, in order", () => {
   assert.equal(resolveDefaultModel({ env: { ANTHROPIC_API_KEY: "sk-a" }, signedIn: false }), "anthropic/claude-opus-4-8");
   assert.equal(resolveDefaultModel({ env: { OPENAI_API_KEY: "sk-o" }, signedIn: false }), "openai/gpt-5.5");

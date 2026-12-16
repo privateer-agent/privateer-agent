@@ -59,9 +59,15 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 public class PComp {
+    /// Stamped into dwExtraInfo of EVERY event this helper sends ("PRIV"), so the input
+    /// watcher below can tell the agent's own clicks from the person's. Same value the
+    /// macOS helper stamps into eventSourceUserData.
+    public static readonly IntPtr MARK = new IntPtr(0x50524956);
     // ── DPI ──────────────────────────────────────────────────────────────
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern IntPtr SetProcessDpiAwarenessContext(IntPtr value);
@@ -146,7 +152,7 @@ public class PComp {
     // HighQualityBicubic for the same reason macOS uses high interpolation: a screenshot
     // is nearly always being REDUCED, and point-sampling text does not look soft, it
     // aliases — strokes break up and the model misreads them.
-    static byte[] Encode(Bitmap source, int w, int h) {
+    static byte[] Encode(Bitmap source, int w, int h, int jpegQuality) {
         using (var scaled = new Bitmap(w, h, PixelFormat.Format32bppArgb)) {
             using (var g = Graphics.FromImage(scaled)) {
                 g.InterpolationMode = InterpolationMode.HighQualityBicubic;
@@ -154,8 +160,24 @@ public class PComp {
                 g.DrawImage(source, new Rectangle(0, 0, w, h));
             }
             using (var ms = new MemoryStream()) {
-                // PNG, not JPEG: UI is flat colour and hard edges, and JPEG ringing on
-                // small text is exactly the detail being read.
+                // PNG by default: UI is flat colour and hard edges, and JPEG ringing on
+                // small text is exactly the detail being read. Autopilot asks for JPEG
+                // (jpegQuality > 0) because it looks after every batch of actions and a
+                // PNG of a busy screen is several times the bytes for the model to read.
+                if (jpegQuality > 0) {
+                    ImageCodecInfo codec = null;
+                    foreach (var c in ImageCodecInfo.GetImageEncoders()) if (c.FormatID == ImageFormat.Jpeg.Guid) codec = c;
+                    if (codec != null) {
+                        using (var ps = new EncoderParameters(1)) {
+                            ps.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)jpegQuality);
+                            using (var opaque = new Bitmap(w, h, PixelFormat.Format24bppRgb)) {
+                                using (var g2 = Graphics.FromImage(opaque)) g2.DrawImageUnscaled(scaled, 0, 0);
+                                opaque.Save(ms, codec, ps);
+                            }
+                        }
+                        return ms.ToArray();
+                    }
+                }
                 scaled.Save(ms, ImageFormat.Png);
                 return ms.ToArray();
             }
@@ -167,16 +189,20 @@ public class PComp {
     /// would be two moments in time, so a person could approve a click against a screen
     /// the model never saw.
     public static byte[][] Capture(int x, int y, int w, int h, int tw, int th, int pw, int ph) {
+        return Capture(x, y, w, h, tw, th, pw, ph, 0);
+    }
+
+    public static byte[][] Capture(int x, int y, int w, int h, int tw, int th, int pw, int ph, int jpegQuality) {
         using (var shot = new Bitmap(w, h, PixelFormat.Format32bppArgb)) {
             using (var g = Graphics.FromImage(shot)) {
                 g.CopyFromScreen(x, y, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy);
             }
-            var main = Encode(shot, tw, th);
+            var main = Encode(shot, tw, th, jpegQuality);
             byte[] preview = null;
             if (pw > 0 && ph > 0) {
                 // Best-effort: the model's frame is already in hand, and a dialog that
                 // falls back to text is far better than a failed capture.
-                try { preview = Encode(shot, pw, ph); } catch {}
+                try { preview = Encode(shot, pw, ph, 0); } catch {}
             }
             return new byte[][] { main, preview };
         }
@@ -218,6 +244,7 @@ public class PComp {
         i.u.mi.dy = (int)Math.Round((gy - vy) * 65535.0 / (vh - 1));
         i.u.mi.mouseData = mouseData;
         i.u.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | extraFlags;
+        i.u.mi.dwExtraInfo = MARK;
         return i;
     }
 
@@ -225,6 +252,31 @@ public class PComp {
         if (button == "right") { down = 0x0008; up = 0x0010; }
         else if (button == "middle") { down = 0x0020; up = 0x0040; }
         else { down = 0x0002; up = 0x0004; }
+    }
+
+    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+
+    /// Where the pointer is now, in global physical pixels.
+    public static int[] Cursor() {
+        POINT p;
+        if (!GetCursorPos(out p)) return new int[] { 0, 0 };
+        return new int[] { p.X, p.Y };
+    }
+
+    /// Ease the pointer from where it is to (gx, gy) over ms milliseconds, so a person
+    /// watching Autopilot can follow it. 0 = jump, as before. Ease-in-out, ~60 steps a
+    /// second — the same curve the macOS helper draws.
+    public static void Glide(int gx, int gy, int ms) {
+        if (ms <= 0) return;
+        var from = Cursor();
+        int steps = Math.Max(2, Math.Min(90, ms / 16));
+        for (int i = 1; i <= steps; i++) {
+            double t = (double)i / steps;
+            double e = t < 0.5 ? 2 * t * t : 1 - Math.Pow(-2 * t + 2, 2) / 2;
+            Send(new INPUT[] { MouseAt((int)Math.Round(from[0] + (gx - from[0]) * e), (int)Math.Round(from[1] + (gy - from[1]) * e), 0, 0) });
+            Thread.Sleep(Math.Max(1, ms / steps));
+        }
     }
 
     public static void Move(int gx, int gy) { Send(new INPUT[] { MouseAt(gx, gy, 0, 0) }); }
@@ -273,6 +325,7 @@ public class PComp {
         i.u.ki.wVk = vk;
         i.u.ki.wScan = scan;
         i.u.ki.dwFlags = flags;
+        i.u.ki.dwExtraInfo = MARK;
         return i;
     }
 
@@ -304,6 +357,130 @@ public class PComp {
         // ctrl before the key it modified leaves applications seeing a bare keypress.
         for (int i = modifiers.Length - 1; i >= 0; i--) up.Add(Key(modifiers[i], 0, KEYEVENTF_KEYUP));
         Send(up.ToArray());
+    }
+
+    // ── Input watching (Autopilot) ───────────────────────────────────────
+    //
+    // While Autopilot runs, the person's own mouse or keyboard must pause it at once,
+    // and Esc twice must stop it. Low-level hooks see every event on the desktop with
+    // its dwExtraInfo, so the helper's own (stamped with MARK) are skipped and anything
+    // else is a person. Hooks need a thread with a message loop, so they live on their
+    // own; events are QUEUED from the hook and written by a separate thread, because a
+    // low-level hook that blocks (on a full stdout pipe, say) stalls the whole desktop's
+    // input until Windows times it out and silently unhooks it.
+    //
+    // Frames are written through Console.Out, which is synchronised, so a watcher line
+    // can never interleave with a reply the request loop is writing.
+
+    public delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetWindowsHookEx(int idHook, HookProc fn, IntPtr hMod, uint threadId);
+    [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hhk);
+    [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+    [DllImport("kernel32.dll")] static extern IntPtr GetModuleHandle(string name);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] static extern int GetMessage(out MSG msg, IntPtr hWnd, uint min, uint max);
+    [DllImport("user32.dll")] static extern bool PostThreadMessage(uint threadId, uint msg, IntPtr w, IntPtr l);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam, lParam; public uint time; public POINT pt; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct MSLLHOOKSTRUCT { public POINT pt; public uint mouseData, flags, time; public IntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct KBDLLHOOKSTRUCT { public uint vkCode, scanCode, flags, time; public IntPtr dwExtraInfo; }
+
+    static HookProc mouseProc, keyProc;      // held so the GC never collects a live hook
+    static IntPtr mouseHook = IntPtr.Zero, keyHook = IntPtr.Zero;
+    static uint hookThreadId;
+    static Thread hookThread, writerThread;
+    static readonly BlockingCollection<string> outbox = new BlockingCollection<string>();
+    static readonly Dictionary<string, long> lastSent = new Dictionary<string, long>();
+
+    static void Queue(string kind) {
+        long now = Environment.TickCount;
+        if (kind != "escape") {
+            // One frame per kind per 200 ms: a moving mouse is hundreds of events a second.
+            lock (lastSent) {
+                long prev;
+                if (lastSent.TryGetValue(kind, out prev) && now - prev < 200) return;
+                lastSent[kind] = now;
+            }
+            outbox.Add("{\"event\":\"input\",\"kind\":\"" + kind + "\"}");
+        } else {
+            outbox.Add("{\"event\":\"escape\"}");
+        }
+    }
+
+    static IntPtr OnMouse(int nCode, IntPtr wParam, IntPtr lParam) {
+        if (nCode >= 0) {
+            var info = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
+            if (info.dwExtraInfo != MARK) {
+                int m = wParam.ToInt32();
+                if (m == 0x0200) Queue("pointer");
+                else if (m == 0x0201 || m == 0x0204 || m == 0x0207 || m == 0x020B) Queue("click");
+                else if (m == 0x020A || m == 0x020E) Queue("scroll");
+            }
+        }
+        return CallNextHookEx(mouseHook, nCode, wParam, lParam);
+    }
+
+    static IntPtr OnKey(int nCode, IntPtr wParam, IntPtr lParam) {
+        if (nCode >= 0) {
+            int m = wParam.ToInt32();
+            if (m == 0x0100 || m == 0x0104) {
+                var info = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
+                if (info.dwExtraInfo != MARK) Queue(info.vkCode == 0x1B ? "escape" : "key");
+            }
+        }
+        return CallNextHookEx(keyHook, nCode, wParam, lParam);
+    }
+
+    /// Start or stop watching. Returns "hook" when the hooks are in, "off" otherwise.
+    public static string Watch(bool on) {
+        if (writerThread == null) {
+            writerThread = new Thread(() => {
+                foreach (var line in outbox.GetConsumingEnumerable()) {
+                    try { Console.Out.WriteLine(line); Console.Out.Flush(); } catch {}
+                }
+            });
+            writerThread.IsBackground = true;
+            writerThread.Start();
+        }
+        if (on) {
+            if (hookThread != null) return "hook";
+            var ready = new ManualResetEvent(false);
+            bool ok = false;
+            hookThread = new Thread(() => {
+                hookThreadId = GetCurrentThreadId();
+                mouseProc = OnMouse;
+                keyProc = OnKey;
+                IntPtr mod = GetModuleHandle(null);
+                mouseHook = SetWindowsHookEx(14, mouseProc, mod, 0); // WH_MOUSE_LL
+                keyHook = SetWindowsHookEx(13, keyProc, mod, 0);     // WH_KEYBOARD_LL
+                ok = mouseHook != IntPtr.Zero && keyHook != IntPtr.Zero;
+                ready.Set();
+                MSG msg;
+                while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0) { }
+                if (mouseHook != IntPtr.Zero) UnhookWindowsHookEx(mouseHook);
+                if (keyHook != IntPtr.Zero) UnhookWindowsHookEx(keyHook);
+                mouseHook = IntPtr.Zero;
+                keyHook = IntPtr.Zero;
+            });
+            hookThread.IsBackground = true;
+            hookThread.Start();
+            ready.WaitOne(3000);
+            if (!ok) { StopHooks(); return "off"; }
+            return "hook";
+        }
+        StopHooks();
+        return "off";
+    }
+
+    static void StopHooks() {
+        var t = hookThread;
+        if (t == null) return;
+        PostThreadMessage(hookThreadId, 0x0012, IntPtr.Zero, IntPtr.Zero); // WM_QUIT
+        t.Join(2000);
+        hookThread = null;
     }
 }
 '@
@@ -355,11 +532,16 @@ function Get-Grants {
     # Windows gates neither screen capture nor synthetic input, so both are true. UIPI
     # can still swallow input aimed at an elevated window and cannot be detected
     # reliably — see the header; it is documented, not reported as a grant.
+    $front = [PComp]::ForegroundPid()
+    $name = $null
+    try { $name = (Get-Process -Id $front -ErrorAction Stop).ProcessName } catch { }
     return [ordered]@{
         screen = $true
         input = $true
         secureInput = $false
-        frontmostPid = [PComp]::ForegroundPid()
+        frontmostPid = $front
+        # The process name, which is what stands in for a bundle id on this platform.
+        frontmostBundleId = $name
     }
 }
 
@@ -381,7 +563,7 @@ function Send-Fail($id, $message) {
     Write-Frame ([ordered]@{ id = $id; ok = $false; error = $message })
 }
 
-if ($Version) { Write-Output 'privateer-computer 1'; exit 0 }
+if ($Version) { Write-Output 'privateer-computer 2'; exit 0 }
 
 if ($Grants) {
     Write-Frame ([ordered]@{ ok = $true; grants = (Get-Grants); displays = (Get-Monitors) })
@@ -418,6 +600,20 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 
             'grants' { Send-Ok $id @{ grants = (Get-Grants) } }
 
+            # What this helper can do beyond the version-1 protocol. "exclude" is NOT
+            # here: on Windows the overlay keeps itself out of captures (the shell sets
+            # WDA_EXCLUDEFROMCAPTURE on its windows), so there is nothing to ask for.
+            'hello' { Send-Ok $id @{ version = 2; features = @('jpeg', 'glide', 'watch', 'pointer_at') } }
+
+            'watch' { Send-Ok $id @{ watch = [PComp]::Watch([bool]$req.on) } }
+
+            'pointer_at' {
+                $c = [PComp]::Cursor()
+                $hit = [PComp]::Monitors() | Where-Object { $c[0] -ge $_.X -and $c[0] -lt ($_.X + $_.W) -and $c[1] -ge $_.Y -and $c[1] -lt ($_.Y + $_.H) } | Select-Object -First 1
+                if (-not $hit) { Send-Fail $id 'the pointer is on no display'; continue }
+                Send-Ok $id @{ display = $hit.Id; x = $c[0] - $hit.X; y = $c[1] - $hit.Y }
+            }
+
             'capture' {
                 $m = Find-Monitor $req.display
                 if (-not $m) { Send-Fail $id 'no such display'; continue }
@@ -425,9 +621,14 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                 $th = if ($req.targetHeight) { [int]$req.targetHeight } else { $m.H }
                 $pw = if ($req.previewWidth) { [int]$req.previewWidth } else { 0 }
                 $ph = if ($req.previewHeight) { [int]$req.previewHeight } else { 0 }
-                $shots = [PComp]::Capture($m.X, $m.Y, $m.W, $m.H, $tw, $th, $pw, $ph)
+                $jpeg = 0
+                if ([string]$req.format -eq 'jpeg') {
+                    $q = if ($req.quality) { [double]$req.quality } else { 0.8 }
+                    $jpeg = [int][Math]::Max(30, [Math]::Min(95, [Math]::Round($q * 100)))
+                }
+                $shots = [PComp]::Capture($m.X, $m.Y, $m.W, $m.H, $tw, $th, $pw, $ph, $jpeg)
                 $fields = [ordered]@{
-                    mimeType = 'image/png'
+                    mimeType = $(if ($jpeg -gt 0) { 'image/jpeg' } else { 'image/png' })
                     data = [Convert]::ToBase64String($shots[0])
                     width = $tw
                     height = $th
@@ -444,6 +645,9 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                 $gx = $m.X + [int]$req.x
                 $gy = $m.Y + [int]$req.y
                 $button = if ($req.button) { [string]$req.button } else { 'left' }
+                # Autopilot's visible glide: ease to the target first, so a person can
+                # follow where it is going. A drag glides to its START.
+                if ($req.glideMs -and [int]$req.glideMs -gt 0) { [PComp]::Glide($gx, $gy, [Math]::Min(1500, [int]$req.glideMs)) }
                 switch ([string]$req.action) {
                     'move' { [PComp]::Move($gx, $gy) }
                     'click' { [PComp]::Click($gx, $gy, $button, 1) }

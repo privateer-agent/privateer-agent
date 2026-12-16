@@ -94,6 +94,9 @@ const SYSTEM_PROMPT = [
   "Describe the image so that model can act on it without seeing it.",
   "Transcribe ALL legible text verbatim (code, error messages, labels, numbers), preserving line breaks.",
   "Then describe layout, UI elements and their state, colors where meaningful, charts/diagrams and what they show, and anything unusual.",
+  // The screen tools (tools/computer.ts) hand a text-only model a screenshot this way,
+  // and it then has to act on it: where things are matters as much as what they are.
+  "If it is a screenshot of a computer screen, say which app and window are in front, and give the approximate position of each control and block of text someone might click or read, as x,y in the image's own pixels from its top-left corner.",
   "Be precise and factual. Do not speculate beyond what is visible. No preamble.",
 ].join(" ");
 

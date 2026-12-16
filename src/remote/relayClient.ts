@@ -164,6 +164,13 @@ export interface TaskSpec {
   private?: boolean;
 }
 
+/** What the app may ask Autopilot to do over the relay (see onAutopilot). */
+export type AutopilotCommand =
+  | { cmd: "start"; mode: "act" | "teach" | "full" }
+  | { cmd: "stop" }
+  | { cmd: "resume" }
+  | { cmd: "answer"; id: string; decision: "allow" | "deny" };
+
 export interface RelayCallbacks {
   // A prompt arrived from the app — feed it into the turn loop (tagged remote).
   onPrompt: (text: string) => void;
@@ -195,6 +202,12 @@ export interface RelayCallbacks {
   // handle() has verified the account's signature (strict: each one is fresh), so a
   // relay can neither forge nor replay a restart.
   onAppUpdate?: (action: AppUpdateAction) => void;
+  // Autopilot asked for from the app (a phone driving this desktop tab): start it,
+  // stop it, resume it after the person here took over, or answer a held action.
+  // Only a desktop tab wires this — it is the one with an overlay to draw — and the
+  // frames that let the agent DO more (start, resume, an "allow") reach here only
+  // once handle() has verified the account's signature; stop and deny need none.
+  onAutopilot?: (cmd: AutopilotCommand) => void;
   // The app toggled the privacy filter. `off` true = pi-privacy is disabled for this
   // session, exactly as `/privacy off` does it: no outbound PII scan or prompt, no
   // tool-result credential redaction, no exfiltration or downgrade guard. The app is
@@ -1007,6 +1020,38 @@ export class RelayClient {
         this.cb.onNoQuarter?.(true);
         break;
       }
+      case "autopilot": {
+        if (!this.cb.onAutopilot) break;
+        const f = frame as { cmd?: unknown; mode?: unknown; id?: unknown; decision?: unknown };
+        if (f.cmd === "stop") { this.cb.onAutopilot({ cmd: "stop" }); break; }
+        if (f.cmd === "answer") {
+          if (typeof f.id !== "string" || !f.id || f.id.length > 64) break;
+          if (f.decision !== "allow") { this.cb.onAutopilot({ cmd: "answer", id: f.id, decision: "deny" }); break; }
+          // Not strict: bound to one hold id, which settles once.
+          const auth = authorizeControl(this.termId, "autopilot", { cmd: "answer", id: f.id, decision: "allow" }, sig(frame), tsOf(frame));
+          if (!auth.ok) {
+            this.refuseControl(auth.message);
+            this.cb.onAutopilot({ cmd: "answer", id: f.id, decision: "deny" });
+            break;
+          }
+          this.cb.onAutopilot({ cmd: "answer", id: f.id, decision: "allow" });
+          break;
+        }
+        if (f.cmd === "start" || f.cmd === "resume") {
+          const mode = f.mode === "teach" || f.mode === "full" ? f.mode : "act";
+          const args = f.cmd === "start" ? { cmd: "start", mode } : { cmd: "resume" };
+          // Strict: either one hands this computer's mouse and keyboard to the agent,
+          // and a relay that kept the last signed frame must not replay it later.
+          const auth = authorizeControl(this.termId, "autopilot", args, sig(frame), tsOf(frame), { strict: true });
+          if (!auth.ok) {
+            this.refuseControl(auth.message);
+            this.sendAutopilot({ type: "refused", reason: "unsigned" });
+            break;
+          }
+          this.cb.onAutopilot(f.cmd === "start" ? { cmd: "start", mode } : { cmd: "resume" });
+        }
+        break;
+      }
       case "app_update": {
         // A terminal whose owner wired no handler (a harbor's own relay) ignores it
         // before any verification work: there is nothing for a forgery to reach.
@@ -1596,6 +1641,11 @@ export class RelayClient {
   // change (ack) and on controller attach (a re-attaching app resyncs).
   sendNoQuarter(on: boolean): void {
     this.rawSend({ type: "no_quarter", on });
+  }
+
+  /** Autopilot's state, holds and steps, for an app watching this desktop tab. */
+  sendAutopilot(event: Record<string, unknown>): void {
+    this.rawSend({ type: "autopilot", event });
   }
 
   // Echo the privacy-filter state up to the controller, same contract as

@@ -95,6 +95,11 @@ export class ModeGate implements PermissionGate {
 
     const denylist = this.deps.denylist ?? [];
     const auto = decideAuto(req, this.deps.getMode(), this.deps.allowlist, denylist);
+    // What an app's standing "don't ask" may answer by itself: exactly what bypass would
+    // have let through, judged here because only this side knows (see PermissionRequest).
+    // Written on the request itself, never on a copy: a headless run finds why it refused
+    // (`explainDenial`) by this very object.
+    req.careful = decideAuto(req, "bypass", [], denylist) !== "allow";
 
     // Remote-driven turn: skip every auto-allow (bypass/allowlist/acceptEdits) and
     // relay the decision to the app. Still respect a hard "deny" (e.g. plan mode)

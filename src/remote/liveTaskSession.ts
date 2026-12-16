@@ -28,6 +28,8 @@ import { expandSpawnCwd } from "./folderBrowse.ts";
 import { RemoteBridge } from "./remoteBridge.ts";
 import { markAgentPrompts, transcriptSnapshot, type SnapshotEntry } from "./transcriptSnapshot.ts";
 import { AttachmentStore, type StoredAttachment } from "../util/attachmentStore.ts";
+import { attachmentsForPrompt } from "../util/attachmentPrompt.ts";
+import type { MentionImage } from "../util/fileMentions.ts";
 import { spawnAccountCredentials, revokeAccountSession } from "../auth/privateer.ts";
 import { createUIContext } from "../ext/headlessUi.ts";
 import { noQuarterActive } from "../permissions/noQuarter.ts";
@@ -126,6 +128,8 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
   // it just received — same contract as the TUI's (extensions/privateer-gate.ts).
   const attachments = new AttachmentStore();
   let sinceLastPrompt: StoredAttachment[] = [];
+  // Pictures sent with messages added to the running turn, by message text.
+  const steeredImages = new Map<string, MentionImage[]>();
 
   // The assistant text of the most recent turn, accumulated from the event stream and
   // reset at the start of each one, so what we keep is the session's CLOSING answer
@@ -183,9 +187,18 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
     // A message sent while a turn runs steers it (delivered before the next model call)
     // rather than being dropped — the driver must be able to correct course mid-turn.
     if (turnActive) {
-      try { await session.steer(text); }
-      catch (e) { bridge.sendNotice(`Not sent — ${(e as Error).message || "this can't be added to a running turn"}.`); }
-      return;
+      const atts = sinceLastPrompt;
+      sinceLastPrompt = [];
+      const { note, images } = await attachmentsForPrompt(atts, { steer: true });
+      if (turnActive) {
+        if (images.length) steeredImages.set(text + note, images);
+        try { await session.steer(text + note, images.length ? images : undefined); }
+        catch (e) { bridge.sendNotice(`Not sent — ${(e as Error).message || "this can't be added to a running turn"}.`); }
+        return;
+      }
+      // The turn ended while the files were being read: this is a turn of its own.
+      sinceLastPrompt = [...atts, ...sinceLastPrompt];
+      if (stopped) return;
     }
     turnActive = true;
     try { deps.child?.report({ running: true }); } catch { /* the fleet's problem */ }
@@ -200,18 +213,17 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
       // providers/account.ts's `before_agent_start` net, which pi's prompt() throws
       // past on its own `hasConfiguredAuth` precheck.
       if (modelSpec.startsWith("privateer/")) await ensureAccountArmed(undefined);
-      // Fold any files the app sent since the last prompt into a reference note, so the
-      // model knows they exist and can save_attachment them to disk.
+      // Files the app sent since the last prompt go with this one (attachmentPrompt.ts).
       const atts = sinceLastPrompt;
       sinceLastPrompt = [];
-      const note = atts.length
-        ? `\n\n[Files attached from the app: ${atts.map((a) => `#${a.n} ${a.name} (${a.mediaType})`).join(", ")}. ` +
-          `Use the save_attachment tool with the ref number to write one to disk.]`
-        : "";
-      await session.prompt(text + note);
+      const { note, images } = await attachmentsForPrompt(atts);
+      await session.prompt(text + note, images.length ? { images } : undefined);
       // A steer that arrived after the agent's last check would otherwise sit unread.
       for (let q = session.clearQueue?.(); q && q.steering.length + q.followUp.length > 0; q = session.clearQueue?.()) {
-        await session.prompt([...q.steering, ...q.followUp].join("\n\n"));
+        // clearQueue hands back text only, so put the pictures back with their messages.
+        const unread = [...q.steering, ...q.followUp];
+        const late = unread.flatMap((m: string) => steeredImages.get(m) ?? []);
+        await session.prompt(unread.join("\n\n"), late.length ? { images: late } : undefined);
       }
     } catch (e) {
       turnErrored = true;
@@ -219,6 +231,7 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
       deps.log(`live task ${termId} turn error: ${failure}`);
     } finally {
       turnActive = false;
+      steeredImages.clear();
       try { deps.child?.report({ running: false, answer: lastAnswer.trim(), failed: !!failure }); } catch { /* the fleet's problem */ }
       bridge.settleTurn(failure);
     }

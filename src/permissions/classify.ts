@@ -511,6 +511,16 @@ export function classifyToolCall(
       detail: "display sizes and which OS permissions are granted — reads no pixels and moves nothing",
     };
   }
+  // Draws under Copilot's own bar: reads nothing, changes nothing, and only while the
+  // person has Copilot on (tools/computer.ts).
+  if (name === "copilot_panel") {
+    return { tool: toolName, kind: "read", title: "Show a panel under Copilot's bar", detail: str(obj.title) || "touches nothing on this computer" };
+  }
+  // Privateer's own screens, model and voice, by name. The app holds it to the rules its own
+  // pickers follow and asks about a less private or dearer model itself.
+  if (name === "copilot_app") {
+    return { tool: toolName, kind: "read", title: "Get around Privateer", detail: [str(obj.do), str(obj.name)].filter(Boolean).join(": ") || "touches nothing on this computer" };
+  }
   if (name === "screen_capture") {
     const display = str(obj.display);
     return {
@@ -523,10 +533,47 @@ export function classifyToolCall(
     };
   }
   if (name === "computer_control") {
+    // A batch is approved as one prompt (outside Autopilot), so the prompt lists every
+    // step in words — approving "several actions" without seeing them is approving
+    // nothing. Each item is described by this same branch.
+    if (Array.isArray(obj.actions)) {
+      const steps = (obj.actions as unknown[]).map((item, i) => {
+        const r = classifyToolCall(toolName, item ?? {}, scope);
+        return `${i + 1}. ${r?.title ?? "Screen action"}: ${r?.detail ?? ""}`;
+      });
+      return {
+        tool: toolName,
+        kind: "computer",
+        title: `${steps.length} screen actions in a row`,
+        detail: steps.join("\n"),
+      };
+    }
     const action = str(obj.action);
-    const at = obj.x != null && obj.y != null ? ` at ${str(obj.x)},${str(obj.y)}` : "";
+    const target = obj.label ? ` on ${JSON.stringify(str(obj.label))}` : obj.element != null ? ` on element ${str(obj.element)}` : "";
+    const at = obj.x != null && obj.y != null ? ` at ${str(obj.x)},${str(obj.y)}` : target;
     const where = str(obj.display) ? ` on display ${str(obj.display)}` : "";
     switch (action) {
+      case "highlight":
+        return { tool: toolName, kind: "computer", title: "Point something out on screen", detail: `draws a circle${at}${str(obj.text) ? ` captioned ${JSON.stringify(str(obj.text))}` : ""} — clicks nothing` };
+      case "open":
+        return { tool: toolName, kind: "computer", title: "Open something on this computer", detail: str(obj.text) || "(none)" };
+      case "menu":
+        return { tool: toolName, kind: "computer", title: "Choose a menu command", detail: `${str(obj.text) || "(none)"} — in whichever app is in front` };
+      case "window":
+        return str(obj.to)
+          ? { tool: toolName, kind: "computer", title: "Arrange windows", detail: `${str(obj.to)} — ${str(obj.text) || "the window in front"}` }
+          : { tool: toolName, kind: "computer", title: "List the open windows", detail: "app names and window titles are sent to the model" };
+      case "fill":
+        return { tool: toolName, kind: "computer", title: "Fill in a field", detail: `replaces what is in the field${at || " that has focus"} with: ${JSON.stringify(str(obj.text))}` };
+      case "browser": {
+        const what = str(obj.text);
+        const to = str(obj.to) || "go";
+        if (to === "read") return { tool: toolName, kind: "computer", title: "Read the web page in front", detail: `all of its text${what ? ` about ${JSON.stringify(what)}` : ""}, what is scrolled out of view included, is sent to the model` };
+        if (to === "tab" && !what) return { tool: toolName, kind: "computer", title: "List the open tabs", detail: "the titles of the browser's tabs are sent to the model" };
+        return { tool: toolName, kind: "computer", title: "Use the browser", detail: `${to.replace(/_/g, " ")}${what ? ` — ${what}` : ""}` };
+      }
+      case "clear":
+        return { tool: toolName, kind: "computer", title: "Clear the on-screen highlights", detail: "touches nothing" };
       case "type":
         return {
           tool: toolName,
@@ -547,7 +594,7 @@ export function classifyToolCall(
           tool: toolName,
           kind: "computer",
           title: "Wait",
-          detail: `${str(obj.ms) || "0"}ms — touches nothing`,
+          detail: `${obj.text ? `until ${JSON.stringify(str(obj.text))} is on screen` : `${str(obj.ms) || "0"}ms`} — touches nothing`,
         };
       case "drag":
         return {

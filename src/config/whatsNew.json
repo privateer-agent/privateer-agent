@@ -1,7 +1,15 @@
 {
   "$comment": "The banner's What's New list, newest first: the two to four things a returning user should notice, not a changelog. `reviewedFor` is the release this list was last looked at for. A release can't ship until it equals package.json's version (scripts/check-whats-new.mjs, run by `npm test` and by release.yml before anything builds), so every release, patches included, is a deliberate look at this list. If nothing new is worth a line, bumping `reviewedFor` alone is the answer. `since` is the release an entry arrived in. `cmd` is shown in the accent colour.",
-  "reviewedFor": "1.0.1",
+  "reviewedFor": "1.1.0",
   "items": [
+    {
+      "text": "Pictures you attach from the app now reach the model, not just their file name",
+      "since": "1.1.0"
+    },
+    {
+      "text": "Screen control finds buttons and fields by name and reads web pages, so it works faster with fewer screenshots",
+      "since": "1.1.0"
+    },
     {
       "text": "/login is now a menu: sign in to your Privateer account, use a subscription you already have, or add your own API key",
       "cmd": "/login",
@@ -10,16 +18,6 @@
     {
       "text": "Outside agents: Antigravity CLI replaces Gemini CLI, Hermes Agent joins the presets, and an OpenClaw gateway waiting on an approval now says so in the app",
       "since": "1.0.1"
-    },
-    {
-      "text": "/usage shows the session's context, cache, tokens and estimated cost; /usage on keeps it in the footer",
-      "cmd": "/usage",
-      "since": "1.0.0"
-    },
-    {
-      "text": "Keys added with /login keys now live in your system's credential store (macOS Keychain, Linux Secret Service, Windows DPAPI), not a plain file",
-      "cmd": "/login keys",
-      "since": "1.0.0"
     }
   ]
 }

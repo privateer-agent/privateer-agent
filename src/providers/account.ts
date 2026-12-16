@@ -143,7 +143,7 @@ function seedModel(id: string) {
     // Honest modalities. This was hardcoded to text for the whole catalog, which made
     // Pi strip every image from every account request — including the ones `read`
     // attaches when the user points at a screenshot. See providers/vision.ts.
-    input: visionInput(id),
+    input: accountSeesImages(id) ? ["text" as const, "image" as const] : visionInput(id),
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     // The model's real window when the server published one, else the fallback.
     // This is not cosmetic: pi sizes each turn's answer budget as
@@ -341,13 +341,15 @@ function catalogCachePath(): string {
 // one does is size a budget against last week's number, and the live fetch corrects it
 // moments later. (The v1 `ids` key is still written, so an older build reading this file
 // sees exactly what it expects.)
-function saveCachedCatalog(infos: AccountModelInfo[]): void {
+function saveCachedCatalog(infos: AccountModelInfo[], agentDefault?: string): void {
   try {
     mkdirSync(globalDir(), { recursive: true });
     const kept = infos.slice(0, CATALOG_CACHE_MAX);
     const windows: Record<string, number> = {};
     const maxOutputs: Record<string, number> = {};
+    const images: string[] = [];
     for (const info of kept) {
+      if (info.imageInput) images.push(info.id);
       if (info.contextWindow !== undefined) windows[info.id] = info.contextWindow;
       if (info.maxOutputTokens !== undefined) maxOutputs[info.id] = info.maxOutputTokens;
     }
@@ -359,6 +361,9 @@ function saveCachedCatalog(infos: AccountModelInfo[]): void {
       // Same reasoning as `windows`: a capability needed at launch. Absent in older
       // files, which then fall back per model.
       maxOutputs,
+      images,
+      // The deployment's default for agents, read at the next start (defaultModel.ts).
+      ...(agentDefault ? { agentDefault } : {}),
     };
     writeFileSync(catalogCachePath(), JSON.stringify(payload) + "\n", "utf8");
     forgetCachedContextWindows();
@@ -371,19 +376,21 @@ function saveCachedCatalog(infos: AccountModelInfo[]): void {
 // the catalog on every registration, and the catalog re-registers whenever the shim
 // state changes — re-reading and re-parsing a 284-entry file each time would turn a
 // cheap lookup into hundreds of syscalls on the launch path.
-let cachedCapabilities: { windows: Map<string, number>; maxOutputs: Map<string, number> } | null = null;
+type CachedCapabilities = { windows: Map<string, number>; maxOutputs: Map<string, number>; images: Set<string> };
+let cachedCapabilities: CachedCapabilities | null = null;
 
-function cachedCapabilityMaps(): { windows: Map<string, number>; maxOutputs: Map<string, number> } {
+function cachedCapabilityMaps(): CachedCapabilities {
   if (cachedCapabilities) return cachedCapabilities;
-  cachedCapabilities = { windows: new Map(), maxOutputs: new Map() };
+  cachedCapabilities = { windows: new Map(), maxOutputs: new Map(), images: new Set() };
   try {
     const path = catalogCachePath();
     if (existsSync(path)) {
-      const parsed = JSON.parse(readFileSync(path, "utf8")) as { windows?: unknown; maxOutputs?: unknown };
+      const parsed = JSON.parse(readFileSync(path, "utf8")) as { windows?: unknown; maxOutputs?: unknown; images?: unknown };
       // A v1 file has no `windows` (and an older v2 no `maxOutputs`); every id then
       // falls back, exactly as before. Re-validated on read: the file is input too.
       readCapability(parsed.windows, validContextWindow, cachedCapabilities.windows);
       readCapability(parsed.maxOutputs, validMaxOutputTokens, cachedCapabilities.maxOutputs);
+      if (Array.isArray(parsed.images)) for (const id of parsed.images.slice(0, CATALOG_CACHE_MAX)) if (typeof id === "string") cachedCapabilities.images.add(id);
     }
   } catch {
     /* absent, unreadable, or garbage — every model just uses the fallbacks */
@@ -475,6 +482,9 @@ export interface AccountModelInfo {
   // The server's published per-turn output cap, already clamped to the proxy's
   // ceiling. Absent means unknown — seedModel falls back to DEFAULT_MAX_OUTPUT_TOKENS.
   maxOutputTokens?: number;
+  // The server says it takes pictures. Absent means unsaid, not no: an older server never
+  // says, and providers/vision.ts then goes by the id.
+  imageInput?: boolean;
 }
 
 // The set of tier strings pi-privacy defines (posture/tiers.ts). We only trust a
@@ -526,6 +536,13 @@ const accountMaxOutputMap = new Map<string, number>();
 
 export function accountMaxOutputTokens(id: string): number | undefined {
   return accountMaxOutputMap.get(id) ?? cachedCapabilityMaps().maxOutputs.get(id);
+}
+
+const accountImageSet = new Set<string>();
+
+/** Does the server's catalogue say this model takes pictures? */
+export function accountSeesImages(id: string): boolean {
+  return accountImageSet.has(id) || cachedCapabilityMaps().images.has(id);
 }
 
 // List prices per token, keyed by modelId, plus the factor terminal turns are billed
@@ -590,8 +607,10 @@ export async function fetchAccountCatalog(): Promise<AccountModelInfo[]> {
           ratePerInputToken?: unknown;
           ratePerOutputToken?: unknown;
           cachedRatePerInputToken?: unknown;
+          imageInput?: unknown;
         }[];
         billing?: { agentCliMarkup?: unknown };
+        agentDefault?: unknown;
       };
       const markup = data.billing?.agentCliMarkup;
       accountCliMarkupFactor = typeof markup === "number" && Number.isFinite(markup) && markup >= 1 ? markup : null;
@@ -615,6 +634,7 @@ export async function fetchAccountCatalog(): Promise<AccountModelInfo[]> {
                 // "unknown", and validContextWindow collapses them to undefined.
                 contextWindow: validContextWindow(m.contextLength),
                 maxOutputTokens: validMaxOutputTokens(m.maxCompletionTokens),
+                ...(m.imageInput === true ? { imageInput: true } : {}),
               }
             : null,
         )
@@ -623,7 +643,7 @@ export async function fetchAccountCatalog(): Promise<AccountModelInfo[]> {
       // seed ids on disk and read back as though it were the catalog. Both the cache and
       // the returned list are the server's UNFILTERED offer; servability is decided at
       // registration (accountProviderConfig), which re-evaluates it every time.
-      if (parsed.length) saveCachedCatalog(parsed);
+      if (parsed.length) saveCachedCatalog(parsed, typeof data.agentDefault === "string" ? data.agentDefault : undefined);
       infos = parsed.length ? parsed : fallback();
     }
   } catch {
@@ -632,7 +652,9 @@ export async function fetchAccountCatalog(): Promise<AccountModelInfo[]> {
   accountTierMap.clear();
   accountWindowMap.clear();
   accountMaxOutputMap.clear();
+  accountImageSet.clear();
   for (const info of infos) {
+    if (info.imageInput) accountImageSet.add(info.id);
     accountTierMap.set(info.id, info.tier);
     if (info.contextWindow !== undefined) accountWindowMap.set(info.id, info.contextWindow);
     if (info.maxOutputTokens !== undefined) accountMaxOutputMap.set(info.id, info.maxOutputTokens);

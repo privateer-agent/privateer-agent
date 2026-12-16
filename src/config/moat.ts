@@ -72,6 +72,11 @@ export interface MoatOptions {
   /** This session's gate — its cwd, its approver. Never shared between sessions. */
   gate: GateController;
   /**
+   * This session's Autopilot controller (computer/autopilot.ts), from a host that can
+   * draw its overlay and hear its Stop. Only consulted where screen control is armed.
+   */
+  autopilot?: import("../computer/autopilot.ts").AutopilotController;
+  /**
    * send_file_to_client / save_attachment bound to THIS session's bridge. Only a path that
    * owns a relay passes these; the shipped gate extension registers its own pair against
    * its module-level bridge and stands them down inside the daemon, so a live spawn's own
@@ -412,7 +417,11 @@ export async function buildMoat(opts: MoatOptions): Promise<ExtensionFactory[]> 
       // function already is. See computer/preview.ts for what module state would cost.
       const preview = new ComputerPreviewSink();
       opts.gate.computerPreview = preview;
-      factories.push(makeComputerTools(preview));
+      // Autopilot, when the host offers it (the desktop does, per window session). The
+      // same object goes to the gate — which stops prompting per action while it is
+      // armed — and to the tools, which hold the consequential actions instead.
+      if (opts.autopilot) opts.gate.autopilot = opts.autopilot;
+      factories.push(makeComputerTools(preview, opts.autopilot));
     }
   }
 

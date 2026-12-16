@@ -40,7 +40,8 @@
  * picture into silent disagreement and every click would be off by the reduction factor.
  */
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 
 // ─── Frames ──────────────────────────────────────────────────────────────────
 // stdout carries protocol frames ONLY; diagnostics go to stderr, or the client's line
@@ -206,8 +207,19 @@ function grants() {
     // No Linux equivalent of macOS secure input: nothing tells a client that a password
     // field has focus. Reported false rather than guessed.
     secureInput: false,
-    frontmostPid: frontmostPid(),
+    ...front(),
   };
+}
+
+/** The app in front: its pid, and the process name that stands in for a bundle id here. */
+function front() {
+  const pid = frontmostPid();
+  if (!pid) return {};
+  try {
+    return { frontmostPid: pid, frontmostBundleId: readFileSync(`/proc/${pid}/comm`, 'utf8').trim() };
+  } catch {
+    return { frontmostPid: pid };
+  }
 }
 
 /**
@@ -284,10 +296,13 @@ function captureRaw(display) {
  * (The plan's aspect already matches the display's, so nothing is distorted; `!` only
  * removes ImageMagick's rounding.)
  */
-function resizeTo(png, w, h) {
+function resizeTo(png, w, h, jpegQuality = 0) {
   const mk = magick();
   if (!mk) return null;
-  const r = run(mk[0], [...mk.slice(1), 'png:-', '-resize', `${w}x${h}!`, 'png:-'], { input: png });
+  // Autopilot asks for JPEG: it looks after every batch of actions, and a PNG of a
+  // busy screen is several times the bytes for the model to read.
+  const out = jpegQuality > 0 ? ['-quality', String(jpegQuality), 'jpg:-'] : ['png:-'];
+  const r = run(mk[0], [...mk.slice(1), 'png:-', '-resize', `${w}x${h}!`, ...out], { input: png });
   return r.status === 0 ? r.stdout : null;
 }
 
@@ -317,10 +332,41 @@ function ydo(args) {
   }
 }
 
+/** Where the pointer is, global desktop pixels; null when it cannot be read (Wayland). */
+function cursor() {
+  if (isWayland || !have('xdotool')) return null;
+  const r = run('xdotool', ['getmouselocation', '--shell']);
+  if (r.status !== 0) return null;
+  const x = /X=(-?\d+)/.exec(String(r.stdout));
+  const y = /Y=(-?\d+)/.exec(String(r.stdout));
+  return x && y ? { x: Number(x[1]), y: Number(y[1]) } : null;
+}
+
+/**
+ * Autopilot's visible glide: ease from where the pointer is to (gx, gy) so a person can
+ * follow it. Each step is a process spawn, so it takes fewer, longer steps than the
+ * macOS and Windows helpers (about 30 a second). Wayland cannot read the pointer, so
+ * there it simply jumps, as before.
+ */
+function glide(gx, gy, ms) {
+  if (!(ms > 0)) return;
+  const from = cursor();
+  if (!from) return;
+  const steps = Math.max(2, Math.min(24, Math.round(ms / 33)));
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const e = t < 0.5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2;
+    xdo(['mousemove', String(Math.round(from.x + (gx - from.x) * e)), String(Math.round(from.y + (gy - from.y) * e))]);
+    Atomics.wait(pause, 0, 0, Math.max(1, Math.round(ms / steps)));
+  }
+}
+
 function pointer(req, display) {
   const gx = display.originX + Number(req.x || 0);
   const gy = display.originY + Number(req.y || 0);
   const button = BUTTON[req.button] || 1;
+  if (Number(req.glideMs) > 0) glide(gx, gy, Math.min(1500, Number(req.glideMs)));
 
   if (isWayland) {
     ydo(['mousemove', '--absolute', '-x', String(gx), '-y', String(gy)]);
@@ -431,6 +477,105 @@ function keyAction(req) {
   return xdo(['key', '--clearmodifiers', combo]);
 }
 
+// ─── Input watching (Autopilot) ──────────────────────────────────────────────
+//
+// While Autopilot runs, the person's own mouse or keyboard must pause it and Esc twice
+// must stop it. On X11 `xinput test-xi2 --root` streams every raw input event with the
+// SLAVE device it came from — and everything xdotool sends comes from the XTEST
+// devices, so those are the agent's own and anything else is a person. That is the
+// whole trick; it needs no privileges.
+//
+// Wayland has no such thing (no client may watch global input — a security property),
+// and ydotool's events are indistinguishable from a real device, so watching is
+// reported "off" there and the person stops Autopilot from its bar or the shortcut.
+
+/** Device ids xdotool's events arrive from. */
+function xtestIds() {
+  const ids = new Set();
+  for (const name of ['Virtual core XTEST pointer', 'Virtual core XTEST keyboard']) {
+    const r = run('xinput', ['list', '--id-only', name]);
+    const n = Number(String(r.stdout || '').trim());
+    if (r.status === 0 && Number.isFinite(n) && n > 0) ids.add(n);
+  }
+  return ids;
+}
+
+/** X keycode of Escape (9 on every evdev keymap; asked for when xmodmap is there). */
+function escapeKeycode() {
+  if (!have('xmodmap')) return 9;
+  const r = run('xmodmap', ['-pke']);
+  const m = /keycode\s+(\d+)\s*=\s*Escape\b/.exec(String(r.stdout || ''));
+  return m ? Number(m[1]) : 9;
+}
+
+/**
+ * Parse `xinput test-xi2` output into person-made input. Exported shape for the test:
+ * feed it chunks, it calls `on(kind)` with pointer | click | scroll | key | escape.
+ * Raw events print a header ("EVENT type 17 (RawMotion)") then indented fields, of
+ * which "device: <master> (<source>)" and "detail: <n>" matter.
+ */
+export function makeXi2Parser(ownIds, escCode, on) {
+  let buf = '';
+  let ev = null;
+  const flush = () => {
+    if (!ev || ev.source == null || ownIds.has(ev.source)) { ev = null; return; }
+    switch (ev.type) {
+      case 17: on('pointer'); break;                         // RawMotion
+      case 15:                                               // RawButtonPress
+        on(ev.detail >= 4 && ev.detail <= 7 ? 'scroll' : 'click');
+        break;
+      case 13: on(ev.detail === escCode ? 'escape' : 'key'); break; // RawKeyPress
+      default: break;
+    }
+    ev = null;
+  };
+  return (chunk) => {
+    buf += chunk;
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      const head = /^EVENT type (\d+)/.exec(line);
+      if (head) { flush(); ev = { type: Number(head[1]), source: null, detail: null }; continue; }
+      if (!ev) continue;
+      const dev = /^\s+device:\s*\d+\s*\((\d+)\)/.exec(line);
+      if (dev) { ev.source = Number(dev[1]); continue; }
+      const det = /^\s+detail:\s*(\d+)/.exec(line);
+      if (det) { ev.detail = Number(det[1]); continue; }
+      if (!line.trim()) flush();
+    }
+  };
+}
+
+let watcher = null;
+const lastSent = new Map();
+
+function watch(on) {
+  if (!on) {
+    if (watcher) { try { watcher.kill(); } catch { /* gone */ } }
+    watcher = null;
+    return 'off';
+  }
+  if (watcher) return 'xinput';
+  if (isWayland || !have('xinput')) return 'off';
+  const own = xtestIds();
+  if (!own.size) return 'off'; // can't tell ours from theirs: better off than wrong
+  const esc = escapeKeycode();
+  const child = spawn('xinput', ['test-xi2', '--root'], { stdio: ['ignore', 'pipe', 'ignore'] });
+  const feed = makeXi2Parser(own, esc, (kind) => {
+    if (kind === 'escape') return emit({ event: 'escape' });
+    const now = Date.now();
+    if (now - (lastSent.get(kind) ?? 0) < 200) return; // a moving mouse is hundreds a second
+    lastSent.set(kind, now);
+    emit({ event: 'input', kind });
+  });
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', feed);
+  child.on('exit', () => { if (watcher === child) watcher = null; });
+  watcher = child;
+  return 'xinput';
+}
+
 // ─── Dispatch ────────────────────────────────────────────────────────────────
 
 function handle(req) {
@@ -442,6 +587,26 @@ function handle(req) {
     case 'grants':
       return ok(id, { grants: grants() });
 
+    case 'hello': {
+      // Beyond the version-1 protocol. "exclude" is not here: X11 and Wayland have no
+      // way to leave a window out of a screenshot.
+      const features = ['jpeg'];
+      if (!isWayland && have('xdotool')) features.push('glide', 'pointer_at');
+      if (!isWayland && have('xinput')) features.push('watch');
+      return ok(id, { version: 2, features });
+    }
+
+    case 'watch':
+      return ok(id, { watch: watch(!!req.on) });
+
+    case 'pointer_at': {
+      const c = cursor();
+      if (!c) return fail(id, 'the pointer position cannot be read here');
+      const d = displays().find((x) => c.x >= x.originX && c.x < x.originX + x.width && c.y >= x.originY && c.y < x.originY + x.height);
+      if (!d) return fail(id, 'the pointer is on no display');
+      return ok(id, { display: d.id, x: c.x - d.originX, y: c.y - d.originY });
+    }
+
     case 'capture': {
       const reason = missingReason();
       if (reason && !screenTool()) return fail(id, reason);
@@ -452,7 +617,8 @@ function handle(req) {
       if (!raw || !raw.length) return fail(id, 'the display could not be captured');
       const w = Number(req.targetWidth) || display.width;
       const h = Number(req.targetHeight) || display.height;
-      const scaled = resizeTo(raw, w, h);
+      const jpeg = req.format === 'jpeg' ? Math.max(30, Math.min(95, Math.round((Number(req.quality) || 0.8) * 100))) : 0;
+      const scaled = resizeTo(raw, w, h, jpeg);
       // Refused rather than answered with the native frame — see the header.
       if (!scaled || !scaled.length) return fail(id, 'the capture could not be resized to the requested size');
 
@@ -460,7 +626,7 @@ function handle(req) {
       // grab deliberately: a separate capture would be a different moment, so someone
       // could be approving a click against a screen the model never saw. Best-effort —
       // the model's frame is already good and the dialog falls back to text.
-      const out = { mimeType: 'image/png', data: scaled.toString('base64'), width: w, height: h };
+      const out = { mimeType: jpeg ? 'image/jpeg' : 'image/png', data: scaled.toString('base64'), width: w, height: h };
       const pw = Number(req.previewWidth) || 0;
       const ph = Number(req.previewHeight) || 0;
       if (pw > 0 && ph > 0) {
@@ -492,9 +658,12 @@ function handle(req) {
 // ─── Entry ───────────────────────────────────────────────────────────────────
 
 const argv = process.argv.slice(2);
+// Imported (by the parser test) rather than run: do nothing.
+const isMain = import.meta.url === `file://${process.argv[1]}` || /privateer-computer\.mjs$/.test(process.argv[1] ?? '');
+if (!isMain) { /* library use */ } else {
 
 if (argv.includes('--version')) {
-  process.stdout.write('privateer-computer 1\n');
+  process.stdout.write('privateer-computer 2\n');
   process.exit(0);
 }
 
@@ -533,4 +702,5 @@ process.stdin.on('data', (chunk) => {
     }
   }
 });
-process.stdin.on('end', () => process.exit(0));
+process.stdin.on('end', () => { watch(false); process.exit(0); });
+}

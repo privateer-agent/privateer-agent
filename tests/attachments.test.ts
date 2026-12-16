@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { AttachmentStore } from "../src/util/attachmentStore.ts";
+import { attachmentsForPrompt, MAX_STEER_IMAGE_BYTES } from "../src/util/attachmentPrompt.ts";
 import { makeSaveAttachmentTool } from "../src/tools/saveAttachment.ts";
 import { RemoteBridge } from "../src/remote/remoteBridge.ts";
 
@@ -163,5 +164,38 @@ test("relay file tools factory registers both directions against the given bridg
   assert.match(res.content[0].text, /Sent pv-relayfile-test\.txt/);
   assert.equal((sent as any)?.name, "pv-relayfile-test.txt");
   rmSync(path, { force: true });
+  store.cleanup();
+});
+
+// The app's files used to reach the model as a note and nothing else, so a dropped
+// screenshot was only ever a filename.
+test("attachmentsForPrompt sends pictures as images and names every file", async () => {
+  const store = new AttachmentStore();
+  const files = [
+    store.register({ name: "shot.png", mediaType: "image/png", base64: b64("PNG") }),
+    store.register({ name: "notes.txt", mediaType: "text/plain", base64: b64("hi") }),
+    store.register({ name: "photo.heic", mediaType: "image/heic", base64: b64("HEIC") }),
+    store.register({ name: "gone.png", mediaType: "image/png", path: "/nonexistent/gone.png" }),
+    store.register({ name: "pic.jpg", mediaType: "image/jpg", base64: b64("JPG") }),
+  ];
+  const { note, images } = await attachmentsForPrompt(files);
+  assert.deepEqual(images, [
+    { type: "image", data: b64("PNG"), mimeType: "image/png" },
+    { type: "image", data: b64("JPG"), mimeType: "image/jpeg" },
+  ]);
+  // The app recognises its own prompt in a snapshot by this prefix.
+  assert.ok(note.startsWith("\n\n[Files attached from the app: #1 shot.png (image/png), #2 notes.txt"));
+  assert.match(note, /Included in this message as images, in order: #1, #5\./);
+  store.cleanup();
+});
+
+test("attachmentsForPrompt: nothing attached adds nothing; a steer takes smaller images", async () => {
+  assert.deepEqual(await attachmentsForPrompt([]), { note: "", images: [] });
+  const store = new AttachmentStore();
+  const big = store.register({ name: "big.png", mediaType: "image/png", base64: Buffer.alloc(MAX_STEER_IMAGE_BYTES + 1).toString("base64") });
+  assert.equal((await attachmentsForPrompt([big])).images.length, 1);
+  const steer = await attachmentsForPrompt([big], { steer: true });
+  assert.equal(steer.images.length, 0);
+  assert.doesNotMatch(steer.note, /Included in this message/);
   store.cleanup();
 });

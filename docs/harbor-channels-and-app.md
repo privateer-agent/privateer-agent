@@ -292,6 +292,13 @@ signature answers exactly one pending ask). Their safe directions — `no_quarte
 and a deny — stay unsigned, and any decision other than an exact `"allow"` is a deny.
 `privacy` with `off: true` (drops the PII scan, redaction and exfiltration guards) is
 signed and strict too; `off: false` is not.
+`autopilot` (2026-12-15, desktop tabs only) follows the same split: `cmd: "start"`
+(`{cmd, mode}`) and `cmd: "resume"` hand the computer's mouse and keyboard to the agent,
+so they are signed and strict; `cmd: "answer"` with `decision: "allow"` is signed over
+`{cmd, id, decision}` like an approval; `stop` and a deny are unsigned. A start also
+needs the desktop's own "Start Autopilot from my phone" switch (off by default), which
+only the person at that computer can turn on. The tab answers with `{type:"autopilot",
+event}` frames (state, hold, hold-settled, step, refused), never screenshots.
 
 **Prompts, commands and picker answers (2026-12-09).** The app signs `prompt`
 (`{text}`), `command` (`{text}`, strict) and `select_response` (`{id, value}`). A

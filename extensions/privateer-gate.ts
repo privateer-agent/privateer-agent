@@ -27,6 +27,7 @@ import { makeChartTools } from "../src/tools/charts.ts";
 import { makeStoredFileTools } from "../src/tools/storedFiles.ts";
 import { makeSaveAttachmentTool } from "../src/tools/saveAttachment.ts";
 import { AttachmentStore, type StoredAttachment } from "../src/util/attachmentStore.ts";
+import { attachmentsForPrompt } from "../src/util/attachmentPrompt.ts";
 import { resolveMentions, searchFiles } from "../src/util/fileMentions.ts";
 import { makeExtensionsControl } from "../src/remote/extensionsControl.ts";
 import { makeSkillsControl } from "../src/remote/skillsControl.ts";
@@ -395,14 +396,9 @@ let sinceLastPrompt: StoredAttachment[] = [];
 
 const bridge = new RemoteBridge({
   onPrompt: (text) => {
-    // Fold any files the app sent since the last prompt into a reference note so the
-    // model knows they exist and can save_attachment them.
+    // Files the app sent since the last prompt go with this one (attachmentPrompt.ts).
     const atts = sinceLastPrompt;
     sinceLastPrompt = [];
-    const note = atts.length
-      ? `\n\n[Files attached from the app: ${atts.map((a) => `#${a.n} ${a.name} (${a.mediaType})`).join(", ")}. ` +
-        `Use the save_attachment tool with the ref number to write one to disk.]`
-      : "";
     // Chained, not guarded: expanding mentions reads files, so two prompts sent close
     // together would otherwise reach Pi out of order or both find it idle.
     remoteSend = remoteSend.then(async () => {
@@ -417,8 +413,11 @@ const bridge = new RemoteBridge({
         if (mentions.skipped.length) {
           relay?.sendNotice(`Couldn't attach: ${mentions.skipped.join(", ")} (must be a file inside ${cwd})`);
         }
-        const body = mentions.text + note;
-        if (piBusy()) {
+        const steering = piBusy();
+        const attached = await attachmentsForPrompt(atts, { steer: steering });
+        const body = mentions.text + attached.note;
+        const images = [...mentions.images, ...attached.images];
+        if (steering) {
           unreadSteers.push(body);
           relay?.sendNotice("Added to the running turn — the agent reads it before its next step.");
         }
@@ -432,9 +431,9 @@ const bridge = new RemoteBridge({
         // streaming, so an idle session still starts a fresh turn.
         // Images ride as content parts — pi's sendUserMessage takes the same
         // {type:"image",data,mimeType} shape resolveMentions already emits, so a
-        // mentioned screenshot reaches the model as a real attachment, not a path.
+        // mentioned or attached screenshot reaches the model as a real attachment, not a path.
         piRef?.sendUserMessage?.(
-          mentions.images.length ? [{ type: "text", text: body }, ...mentions.images] : body,
+          images.length ? [{ type: "text", text: body }, ...images] : body,
           { deliverAs: "steer" },
         ); // drive a turn in Pi's TUI
       } catch (e) {

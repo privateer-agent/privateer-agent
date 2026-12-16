@@ -49,8 +49,26 @@ const HELPER_BIN = process.platform === "win32" ? "privateer-computer.exe" : "pr
 
 /** A helper call that hasn't answered in this long is treated as wedged. Generous: a capture on a large display is real work. */
 const CALL_TIMEOUT_MS = 20_000;
-/** How long a failed spawn is remembered before we try again. */
+/**
+ * How long a helper that can't run is remembered before we try again. Only for one that
+ * never answered, or keeps dying: a helper that was working and then died is simply
+ * started again, because refusing for half a minute turned one lost process into
+ * "screen control is broken" for the person watching.
+ */
 const PROBE_COOLDOWN_MS = 30_000;
+/** This many deaths inside DEATH_WINDOW_MS is a helper that can't stay up, not bad luck. */
+const MAX_DEATHS = 4;
+const DEATH_WINDOW_MS = 60_000;
+
+/**
+ * Ops that only read, so asking again in a fresh process is always safe. `pointer` and
+ * `key` are absent on purpose: the helper may have clicked before it died, and a second
+ * click is a second action on someone's computer.
+ */
+const READ_ONLY_OPS: ReadonlySet<string> = new Set(["displays", "grants", "hello", "capture", "elements", "inspect", "pointer_at", "windows", "tabs", "page"]);
+
+/** The helper process went away with this call unanswered. */
+class HelperGone extends Error {}
 
 // ─── Wire protocol ───────────────────────────────────────────────────────────
 // Requests carry an `id` the reply echoes; nothing here assumes replies arrive in
@@ -72,6 +90,11 @@ export interface CaptureRequest {
    */
   previewWidth?: number;
   previewHeight?: number;
+  /** "jpeg" for Autopilot's frequent frames; PNG otherwise. Helper feature "jpeg". */
+  format?: "png" | "jpeg";
+  quality?: number;
+  /** Windows to leave out of the frame (the overlay's own). Helper feature "exclude". */
+  excludeWindows?: number[];
 }
 
 export type PointerAction = "move" | "click" | "double_click" | "down" | "up" | "drag" | "scroll";
@@ -96,6 +119,8 @@ export interface PointerRequest {
   button?: MouseButton;
   scrollX?: number;
   scrollY?: number;
+  /** Glide the pointer to the target over this long, so a person can follow it. Helper feature "glide". */
+  glideMs?: number;
 }
 
 export interface KeyRequest {
@@ -110,9 +135,141 @@ export interface KeyRequest {
 export type HelperRequest =
   | { op: "displays" }
   | { op: "grants" }
+  | { op: "hello" }
+  | { op: "elements"; display: string; max?: number; budgetMs?: number; texts?: boolean }
+  | { op: "open"; app?: string; url?: string; path?: string; browser?: boolean }
+  | { op: "tabs" }
+  | { op: "tab"; name: string }
+  | { op: "page" }
+  | { op: "aside"; pids: number[] }
+  | { op: "reveal"; name: string }
+  | { op: "follow"; on: boolean; skip?: number[] }
+  | { op: "menu"; path: string[]; press?: boolean }
+  | { op: "windows" }
+  | { op: "window"; name?: string; to: string; skip?: number[] }
+  | { op: "inspect"; display?: string; x?: number; y?: number; focused?: boolean }
+  | { op: "watch"; on: boolean }
+  | { op: "pointer_at"; display: string }
   | CaptureRequest
   | PointerRequest
   | KeyRequest;
+
+/** What a helper can do beyond protocol v1. An old helper answers `hello` with "unknown op". */
+export type HelperFeature = "jpeg" | "exclude" | "glide" | "elements" | "inspect" | "watch" | "pointer_at" | "texts" | "open" | "menu" | "paths" | "aside" | "reveal" | "follow" | "windows" | "browser";
+
+/** One open window. x, y, w, h are display-local DEVICE pixels. */
+export interface WindowInfo {
+  pid: number;
+  app: string;
+  title: string;
+  display?: string;
+  x?: number;
+  y?: number;
+  w: number;
+  h: number;
+  minimized?: boolean;
+  /** Its app is hidden, or it is on another desktop. */
+  hidden?: boolean;
+  fullscreen?: boolean;
+  /** The app stopped short of the place asked for (a smallest size, whole rows of text). */
+  limited?: boolean;
+}
+
+/** One clickable thing in the frontmost window, in display-local DEVICE pixels. */
+export interface ScreenElement {
+  role: string;
+  label?: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  secure?: boolean;
+  disabled?: boolean;
+  focused?: boolean;
+  /** What a field holds or a control is set to. Feature "texts"; never a password's. */
+  value?: string;
+  /** In the dialog that is open, as against whatever is behind it. Feature "browser". */
+  dialog?: boolean;
+  /** One of the browser's own controls, not the page's. Feature "browser". */
+  bar?: boolean;
+  /** Where a link goes, shortened. Feature "browser". */
+  url?: string;
+}
+
+/** The browser window in front. Titles and addresses are DATA from web pages. */
+export interface BrowserState {
+  url?: string;
+  title?: string;
+  /** The page says it is still arriving. Absent when it doesn't say. */
+  loading?: boolean;
+  tabs: Array<{ title: string; active?: boolean; x?: number; y?: number; w?: number; h?: number }>;
+  moreTabs?: number;
+}
+
+/** A whole page as lines of text, what is scrolled out of view included. */
+export interface PageText {
+  lines: string[];
+  url?: string;
+  title?: string;
+  loading?: boolean;
+  truncated?: boolean;
+  app?: { pid?: number; bundleId?: string; name?: string };
+}
+
+/** Words on screen that are not a control, in display-local DEVICE pixels. */
+export interface ScreenText {
+  text: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface ElementsResult {
+  elements: ScreenElement[];
+  /** Present when asked for, from a helper with the "texts" feature. */
+  texts?: ScreenText[];
+  app?: { pid?: number; bundleId?: string; name?: string };
+  window?: string;
+  truncated?: boolean;
+  /** Other apps that are open, by name. */
+  others?: string[];
+  /** The display the front window is on. Feature "browser". */
+  display?: string;
+  /** When a browser is in front. Feature "browser". */
+  browser?: BrowserState;
+  /** A dialog or sheet is open, by its name ("" when it has none). Feature "browser". */
+  dialog?: string;
+}
+
+/** What to open: an app by name, an address, a folder or document, or whichever browser is in use. */
+export type OpenTarget = { app: string } | { url: string } | { path: string } | { browser: true };
+
+/** Unsolicited lines from a helper that is watching input. */
+export type HelperEvent =
+  | { event: "input"; kind: string }
+  | { event: "escape" }
+  | ({ event: "window" } & FollowedWindow)
+  | { event: "window"; gone: true };
+
+/** The window being followed, in global POINTS (the space the host places its own windows in). */
+export interface FollowedWindow {
+  /** Which window. Not `id`: that is what marks a line as the answer to a request. */
+  win: number;
+  pid?: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  /** On this Space, and not all but hidden behind something else. */
+  shown: boolean;
+  /**
+   * What lies in front of it (and of the glow round it), as [x, y, w, h] in the same points,
+   * never overlapping. The host's overlay is above every app, so it cuts these out of the
+   * outline. Absent from an older helper.
+   */
+  covers?: [number, number, number, number][];
+}
 
 /** What the OS currently permits. Every field is a fact about this machine, not a preference. */
 export interface Grants {
@@ -128,6 +285,8 @@ export interface Grants {
   secureInput: boolean;
   /** pid of the frontmost application, for the self-click interlock in tools/computer.ts. */
   frontmostPid?: number;
+  frontmostBundleId?: string;
+  frontmostName?: string;
 }
 
 export interface CaptureResult {
@@ -289,17 +448,36 @@ interface Pending {
 }
 
 /**
- * One helper connection. Created per session (tools/computer.ts holds it in a closure,
- * never at module scope — the desktop runs several sessions in ONE process and a shared
- * helper would let one window's coordinate state answer another window's click).
+ * The one helper PROCESS of this agent process, shared by every session in it.
+ *
+ * WHY SHARED, when everything else here is per session: one process per tab would be
+ * one input watcher per tab for the same mouse, and on macOS the helpers would queue
+ * for the screen (only one process of the helper may be connected to the capture
+ * service at a time; PrivateerComputer.swift holds that line across processes, since
+ * the app, the harbor and a terminal each have their own). The PROCESS holds nothing that belongs to a session
+ * (displays and the input watcher are facts about the machine); everything that does —
+ * the capture plans, the coordinate space, the element numbers — stays in each
+ * session's own ComputerHelper and tools closure, as before.
  */
-export class ComputerHelper {
+class HelperConnection {
   private child: ChildProcessWithoutNullStreams | undefined;
   private pending = new Map<number, Pending>();
   private nextId = 1;
   private buffer = "";
   private lastFailureAt = 0;
   private lastFailure = "";
+  /** Whether the current process has answered anything yet. */
+  private served = false;
+  private deaths: number[] = [];
+  private features: Promise<Set<HelperFeature>> | undefined;
+  private eventListeners = new Set<(ev: HelperEvent) => void>();
+  wantWatch = false;
+
+  /** Hear the helper's unsolicited events (input watching). */
+  onEvent(fn: (ev: HelperEvent) => void): () => void {
+    this.eventListeners.add(fn);
+    return () => this.eventListeners.delete(fn);
+  }
 
   /** Whether a helper can be reached right now, and if not, why — in a sentence a user can act on. */
   availability(): Availability {
@@ -322,30 +500,57 @@ export class ComputerHelper {
     });
     this.child = child;
     this.buffer = "";
+    this.served = false;
+    // Writing to a helper that has just died raises EPIPE here, and an unhandled stream
+    // error would take the whole agent process down. `exit` is what reports the death.
+    child.stdin.on("error", () => {});
+    // A helper that died and was restarted while someone was watching input must
+    // watch again, or Autopilot's "touch the mouse and it stops" quietly stops working.
+    if (this.wantWatch) {
+      const id = this.nextId++;
+      child.stdin.write(`${JSON.stringify({ id, op: "watch", on: true })}\n`);
+    }
 
     child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => this.onData(chunk));
+    child.stdout.on("data", (chunk: string) => {
+      if (this.child === child) this.onData(chunk);
+    });
     // The helper's stderr is diagnostics, never a reply. Kept off the model's context
     // on purpose: it carries window titles and application names from whatever is on
     // screen, which is exactly the untrusted text we don't want reaching a planner.
-    child.stderr.resume();
+    if (process.env.PRIVATEER_COMPUTER_DEBUG === "1") child.stderr.pipe(process.stderr);
+    else child.stderr.resume();
 
-    const fail = (message: string) => {
-      this.lastFailure = message;
-      this.lastFailureAt = Date.now();
-      this.child = undefined;
-      for (const [, p] of this.pending) {
-        clearTimeout(p.timer);
-        p.reject(new Error(message));
-      }
-      this.pending.clear();
-    };
-
-    child.on("error", (err) => fail(`The screen-control helper could not start: ${err.message}`));
-    child.on("exit", (code, signal) =>
-      fail(`The screen-control helper stopped (${signal ?? `exit ${code}`}).`),
-    );
+    child.on("error", (err) => this.lost(child, `The screen-control helper could not start: ${err.message}`));
+    child.on("exit", (code, signal) => this.lost(child, `The screen-control helper stopped (${signal ?? `exit ${code}`}).`));
     return child;
+  }
+
+  /** `child` is gone (or given up on): fail what it owed, and decide whether to wait before the next one. */
+  private lost(child: ChildProcessWithoutNullStreams, message: string): void {
+    if (this.child !== child) return; // an older process, already replaced or disposed
+    const now = Date.now();
+    this.deaths = this.deaths.filter((t) => now - t < DEATH_WINDOW_MS);
+    this.deaths.push(now);
+    if (!this.served || this.deaths.length >= MAX_DEATHS) {
+      this.lastFailure = message;
+      this.lastFailureAt = now;
+    } else {
+      this.lastFailure = "";
+    }
+    this.features = undefined;
+    this.child = undefined;
+    const owed = [...this.pending.values()];
+    this.pending.clear();
+    for (const p of owed) {
+      clearTimeout(p.timer);
+      p.reject(new HelperGone(message));
+    }
+    // Someone is relying on the input watch (Copilot: touch the mouse to take over,
+    // Esc twice to stop). Bring the helper back now rather than at the agent's next
+    // action — an idle session would otherwise sit unwatched. Bounded, so a helper
+    // that dies on start can't loop.
+    if (this.wantWatch) this.reviveWatch();
   }
 
   private onData(chunk: string): void {
@@ -361,6 +566,17 @@ export class ComputerHelper {
       } catch {
         continue; // a helper that writes noise to stdout must not wedge every caller
       }
+      this.served = true;
+      if (msg && msg.id == null && typeof msg.event === "string") {
+        for (const fn of this.eventListeners) {
+          try {
+            fn(msg as HelperEvent);
+          } catch {
+            /* a listener's failure is its own */
+          }
+        }
+        continue;
+      }
       const p = this.pending.get(msg?.id);
       if (!p) continue;
       this.pending.delete(msg.id);
@@ -370,13 +586,28 @@ export class ComputerHelper {
     }
   }
 
-  private call<T>(req: HelperRequest): Promise<T> {
+  /** Ask the helper. A read-only request the process died on is asked once more, of a fresh one. */
+  async call<T>(req: HelperRequest): Promise<T> {
+    try {
+      return await this.send<T>(req);
+    } catch (err) {
+      if (!(err instanceof HelperGone) || !READ_ONLY_OPS.has(req.op) || !this.availability().available) throw err;
+      return this.send<T>(req);
+    }
+  }
+
+  private send<T>(req: HelperRequest): Promise<T> {
     const child = this.start();
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`The screen-control helper did not answer ${req.op} in ${CALL_TIMEOUT_MS / 1000}s.`));
+        const message = `The screen-control helper did not answer ${req.op} in ${CALL_TIMEOUT_MS / 1000}s.`;
+        reject(new Error(message));
+        // It answers one request at a time, so a stuck one blocks every later call as
+        // well. Give up on the process, not just the request: the next call gets a new one.
+        this.lost(child, message);
+        child.kill("SIGKILL");
       }, CALL_TIMEOUT_MS);
       this.pending.set(id, { resolve, reject, timer });
       child.stdin.write(`${JSON.stringify({ id, ...req })}\n`);
@@ -393,15 +624,126 @@ export class ComputerHelper {
     return r.grants ?? { screen: false, input: false, secureInput: false };
   }
 
+  /** What this helper supports beyond v1. Asked once per helper process. */
+  async supports(feature: HelperFeature): Promise<boolean> {
+    if (!this.features) {
+      this.features = this.call<{ features?: string[] }>({ op: "hello" })
+        .then((r) => new Set((r.features ?? []) as HelperFeature[]))
+        .catch(() => new Set<HelperFeature>());
+    }
+    return (await this.features).has(feature);
+  }
+
   /** Capture `plan`'s display, downscaled by the helper to exactly the plan's agent-space size. */
-  async capture(plan: CapturePlan, preview?: { width: number; height: number }): Promise<CaptureResult> {
+  async capture(
+    plan: CapturePlan,
+    preview?: { width: number; height: number },
+    extra?: { format?: "png" | "jpeg"; quality?: number; excludeWindows?: number[] },
+  ): Promise<CaptureResult> {
     return this.call<CaptureResult>({
       op: "capture",
       display: plan.displayId,
       targetWidth: plan.width,
       targetHeight: plan.height,
       ...(preview ? { previewWidth: preview.width, previewHeight: preview.height } : {}),
+      ...(extra?.format ? { format: extra.format } : {}),
+      ...(extra?.quality ? { quality: extra.quality } : {}),
+      ...(extra?.excludeWindows?.length ? { excludeWindows: extra.excludeWindows } : {}),
     });
+  }
+
+  /** The clickable things in the frontmost window. Labels are DATA from other apps. */
+  async elements(display: string, max = 150, budgetMs = 400, texts = false): Promise<ElementsResult> {
+    const r = await this.call<ElementsResult>({ op: "elements", display, max, budgetMs, ...(texts ? { texts } : {}) });
+    return { ...r, elements: r.elements ?? [] };
+  }
+
+  /** Open an app by name, or an http(s) address, and wait until it is in front. */
+  async open(what: OpenTarget): Promise<{ app?: { pid?: number; name?: string; bundleId?: string } }> {
+    return this.call({ op: "open", ...what });
+  }
+
+  /** If one of these processes is in front, bring back the app the person was in before it. */
+  async aside(pids: number[]): Promise<void> {
+    await this.call({ op: "aside", pids });
+  }
+
+  /** Scroll something of this name into view. False when there is no such thing, or it can't be. */
+  async reveal(name: string): Promise<boolean> {
+    return (await this.call<{ found?: boolean }>({ op: "reveal", name })).found === true;
+  }
+
+  /**
+   * Follow the front window wherever it goes, as "window" events; `on: false` lets go.
+   * With one of `skip` in front, whatever was being followed stays.
+   */
+  async follow(on: boolean, skip: number[] = []): Promise<void> {
+    await this.call(on ? { op: "follow", on, skip } : { op: "follow", on });
+  }
+
+  /** Find a menu command in the front app by its path; `press` runs it. */
+  async menu(path: string[], press: boolean): Promise<Record<string, any>> {
+    const r = await this.call<{ target?: Record<string, any> }>({ op: "menu", path, press });
+    return r.target ?? {};
+  }
+
+  /** Every open window, front first. */
+  async windows(): Promise<WindowInfo[]> {
+    return (await this.call<{ windows?: WindowInfo[] }>({ op: "windows" })).windows ?? [];
+  }
+
+  /**
+   * Move, size, show or put away a window, by its app's name or words of its title. Without
+   * a name it is the window in front, leaving out those of `skip`.
+   */
+  async placeWindow(name: string | undefined, to: string, skip: number[]): Promise<{ window?: WindowInfo; hid?: number }> {
+    return this.call({ op: "window", ...(name ? { name } : {}), to, skip });
+  }
+
+  /** Every tab of the browser in use, across its windows. */
+  async tabs(): Promise<{ app?: { name?: string }; tabs: Array<{ title: string; window: number; active?: boolean }> }> {
+    const r = await this.call<{ app?: { name?: string }; tabs?: Array<{ title: string; window: number; active?: boolean }> }>({ op: "tabs" });
+    return { app: r.app, tabs: r.tabs ?? [] };
+  }
+
+  /** Go to the tab whose title has these words, in whichever window it is. Resolves its title. */
+  async tab(name: string): Promise<string> {
+    return (await this.call<{ title?: string }>({ op: "tab", name })).title ?? name;
+  }
+
+  /** The page in front, read whole. Nothing on screen moves. */
+  async page(): Promise<PageText> {
+    const r = await this.call<PageText>({ op: "page" });
+    return { ...r, lines: r.lines ?? [] };
+  }
+
+  /** What is under a point (display-local device px), or what has keyboard focus. */
+  async inspect(where: { display: string; x: number; y: number } | { focused: true }): Promise<Record<string, any>> {
+    const r = await this.call<{ target?: Record<string, any> }>({ op: "inspect", ...where });
+    return r.target ?? {};
+  }
+
+  private revivals: number[] = [];
+  private reviveWatch(): void {
+    const now = Date.now();
+    this.revivals = this.revivals.filter((t) => now - t < 60_000);
+    if (this.revivals.length >= 3) return;
+    this.revivals.push(now);
+    setTimeout(() => {
+      if (!this.wantWatch || (this.child && !this.child.killed)) return;
+      try {
+        this.start(); // re-sends the watch itself
+      } catch {
+        /* no helper on this machine any more: availability() says why */
+      }
+    }, 300).unref?.();
+  }
+
+  /** Start or stop watching for a person's own input. Resolves the mode ("tap", "poll", "off"). */
+  async watch(on: boolean): Promise<string> {
+    this.wantWatch = on;
+    const r = await this.call<{ watch?: string }>({ op: "watch", on });
+    return r.watch ?? (on ? "unknown" : "off");
   }
 
   async pointer(req: Omit<PointerRequest, "op">): Promise<void> {
@@ -412,7 +754,7 @@ export class ComputerHelper {
     await this.call({ op: "key", ...req });
   }
 
-  /** Stop the helper. Called when a session ends so a closed window leaves no process holding the screen. */
+  /** Stop the helper process. Only when its last user has gone (see ComputerHelper.dispose). */
   dispose(): void {
     const child = this.child;
     this.child = undefined;
@@ -422,5 +764,120 @@ export class ComputerHelper {
     }
     this.pending.clear();
     child?.kill();
+  }
+}
+
+
+let shared: { conn: HelperConnection; users: number; watchers: number; mode: string } | undefined;
+
+/**
+ * One session's handle on the shared helper process (see HelperConnection for why the
+ * process is shared). Created per session — tools/computer.ts holds it in a closure —
+ * and the API is what it always was; only the process underneath is common.
+ */
+export class ComputerHelper {
+  private readonly conn: HelperConnection;
+  private offs: Array<() => void> = [];
+  private watching = false;
+  private disposed = false;
+
+  constructor() {
+    if (!shared) shared = { conn: new HelperConnection(), users: 0, watchers: 0, mode: "off" };
+    shared.users++;
+    this.conn = shared.conn;
+  }
+
+  onEvent(fn: (ev: HelperEvent) => void): () => void {
+    const off = this.conn.onEvent(fn);
+    this.offs.push(off);
+    return off;
+  }
+
+  availability(): Availability {
+    return this.conn.availability();
+  }
+  supports(feature: HelperFeature): Promise<boolean> {
+    return this.conn.supports(feature);
+  }
+  displays(): Promise<Display[]> {
+    return this.conn.displays();
+  }
+  grants(): Promise<Grants> {
+    return this.conn.grants();
+  }
+  capture(
+    plan: CapturePlan,
+    preview?: { width: number; height: number },
+    extra?: { format?: "png" | "jpeg"; quality?: number; excludeWindows?: number[] },
+  ): Promise<CaptureResult> {
+    return this.conn.capture(plan, preview, extra);
+  }
+  elements(display: string, max?: number, budgetMs?: number, texts?: boolean): Promise<ElementsResult> {
+    return this.conn.elements(display, max, budgetMs, texts);
+  }
+  open(what: OpenTarget) {
+    return this.conn.open(what);
+  }
+  aside(pids: number[]): Promise<void> {
+    return this.conn.aside(pids);
+  }
+  reveal(name: string): Promise<boolean> {
+    return this.conn.reveal(name);
+  }
+  follow(on: boolean, skip?: number[]): Promise<void> {
+    return this.conn.follow(on, skip);
+  }
+  menu(path: string[], press: boolean): Promise<Record<string, any>> {
+    return this.conn.menu(path, press);
+  }
+  windows(): Promise<WindowInfo[]> {
+    return this.conn.windows();
+  }
+  placeWindow(name: string | undefined, to: string, skip: number[]): Promise<{ window?: WindowInfo; hid?: number }> {
+    return this.conn.placeWindow(name, to, skip);
+  }
+  tabs() {
+    return this.conn.tabs();
+  }
+  tab(name: string): Promise<string> {
+    return this.conn.tab(name);
+  }
+  page(): Promise<PageText> {
+    return this.conn.page();
+  }
+  inspect(where: { display: string; x: number; y: number } | { focused: true }): Promise<Record<string, any>> {
+    return this.conn.inspect(where);
+  }
+  pointer(req: Omit<PointerRequest, "op">): Promise<void> {
+    return this.conn.pointer(req);
+  }
+  key(req: Omit<KeyRequest, "op">): Promise<void> {
+    return this.conn.key(req);
+  }
+
+  /** Watch for a person's input. Counted across sessions: the process watches while anyone asks. */
+  async watch(on: boolean): Promise<string> {
+    const s = shared;
+    if (!s || on === this.watching) return s?.mode ?? "off";
+    this.watching = on;
+    s.watchers += on ? 1 : -1;
+    if (on && s.watchers === 1) s.mode = await this.conn.watch(true);
+    else if (!on && s.watchers === 0) s.mode = await this.conn.watch(false);
+    return s.mode;
+  }
+
+  /** This session is done. The process stops when the last session using it is. */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const off of this.offs.splice(0)) off();
+    if (this.watching) void this.watch(false).catch(() => {});
+    const s = shared;
+    if (!s || s.conn !== this.conn) return;
+    s.users--;
+    if (s.users <= 0) {
+      shared = undefined;
+      this.conn.dispose();
+    }
   }
 }

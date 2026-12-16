@@ -110,6 +110,14 @@ export interface GateController {
    * kind has always been.
    */
   computerPreview?: { previewFor(toolName: string, input: unknown): import("../permissions/gate.ts").ApprovalPreview | undefined };
+  /**
+   * This session's Autopilot (computer/autopilot.ts), when the host offers one. While it
+   * is armed, screen actions do not prompt here: the person started the session and is
+   * watching, and the tool itself holds the consequential ones for them
+   * (computer/consequence.ts). Only kind "computer" is affected — a shell command, a
+   * file edit or a fetch during Autopilot is gated exactly as it always is.
+   */
+  autopilot?: { isArmed(): boolean };
 }
 
 export interface GateBlock {
@@ -169,6 +177,17 @@ export async function decideToolCall(
     guardSecretReads: ctrl.hardConfine || ctrl.guardSecretReads,
   });
   if (!req) return undefined; // no gate needed — read-only/in-scope/meta
+
+  // Autopilot: the session's owner armed it and is watching; per-action consent moved
+  // to the start of the session, and the consequential actions are held by the tool.
+  // Never in plan mode, which denies every screen action whatever else is on.
+  // `computer_capabilities` is classed as a read (it looks at no pixels), so the kind
+  // test alone missed it and Autopilot stopped to ask before even checking what it
+  // could do (seen live 2026-12-15).
+  const screenTool = req.kind === "computer" || /(^|[_.:])computer_capabilities$/.test(toolName);
+  if (screenTool && ctrl.autopilot?.isArmed() && ctrl.getMode() !== "plan") {
+    return undefined;
+  }
 
   // Attach the picture a GUI action is actually about. Done HERE rather than in
   // classifyToolCall because the classifier is pure over {toolName, input} and has no

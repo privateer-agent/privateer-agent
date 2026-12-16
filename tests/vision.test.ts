@@ -34,12 +34,26 @@ test("acceptsImages: the models that can see", () => {
     "openai/gpt-4o-mini",
     "openai/gpt-4.1",
     "openai/gpt-5.6-sol",
+    "openai/gpt-6.2-sol",
+    "moonshotai/kimi-k2.6",
+    "moonshotai/kimi-k3",
+    "moonshotai/kimi-k3.1-pro",
     "meta-llama/llama-4-maverick",
     "amazon/nova-pro-v1",
     "amazon/nova-2-lite-v1",
     "x-ai/grok-4.6",
     "mistralai/mistral-small-3.2-24b-instruct",
     "mistralai/mistral-medium-3.1",
+    // Enclave deployments whose provider lists image input, so Copilot sees for itself.
+    "phala/qwen/qwen4-35b-a3b",
+    "phala/qwen/qwen3.8-27b",
+    "phala/moonshotai/kimi-k3.1-pro",
+    "near/Qwen/Qwen3.8-27B",
+    "near/z-ai/glm-5.3-flash",
+    "near/moonshotai/kimi-k3",
+    "tinfoil/kimi-k3-1-pro",
+    "tinfoil/deepseek-v4-1-flash",
+    "tinfoil/inkling-2-small",
   ]) {
     assert.ok(acceptsImages(id), `${id} should accept images`);
   }
@@ -58,11 +72,11 @@ test("acceptsImages: the text-only near-misses", () => {
     "tinfoil/glm-5-2",
     "near/zai-org/GLM-5.1-FP8",
     "qwen/qwen3.8-27b", // Qwen ships vision as a separate VL line
-    "near/Qwen/Qwen3.8-27B",
+    "near/Qwen/Qwen3.6-35B-A3B-FP8", // text-only on this host
     "meta-llama/llama-3.3-70b-instruct",
     "amazon/nova-micro-v1",
     "deepseek/deepseek-v4-pro",
-    "moonshotai/kimi-k3",
+    "moonshotai/kimi-k2", // images arrived with k2.5
     "tinfoil/llama3-3-70b",
   ]) {
     assert.ok(!acceptsImages(id), `${id} should NOT be claimed as multimodal`);

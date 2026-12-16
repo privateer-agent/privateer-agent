@@ -79,6 +79,13 @@ export interface PermissionRequest {
    * screenshot.
    */
   preview?: ApprovalPreview;
+  /**
+   * Set by ModeGate on everything it asks about: true when even `bypass` would ask (a
+   * dangerous command, a destructive or billed tool). An app that answers approvals on a
+   * person's standing say-so (Copilot's "don't ask") may answer only `careful: false`; a
+   * missing value means nobody vouched, and the person is asked.
+   */
+  careful?: boolean;
 }
 
 // Implemented by ModeGate (./modeGate.ts). The extension builds one per tool_call.

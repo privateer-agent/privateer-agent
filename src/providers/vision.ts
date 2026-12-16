@@ -33,6 +33,16 @@
 // vision (`-vl-`, a trailing `v` on a GLM), or when every member of that family has
 // shipped multimodal. Anything uncertain stays out and keeps the old behaviour.
 
+/**
+ * Models that point at a picture on a 0 to 1000 grid whatever its size, and go on doing so
+ * when told to use its pixels. Gemma 4, measured 2026-12-16: on a 1280×720 screen it put
+ * the same target at 750,340 every time, which is right on its grid and 200 pixels off
+ * otherwise. tools/computer.ts speaks the grid to these. Only families seen doing it.
+ */
+export function pointsOnGrid(id: string | undefined): boolean {
+  return /(^|\/)gemma-?\d/i.test(id ?? "");
+}
+
 // Ids arrive in three shapes and all three must match the same rules:
 //   `anthropic/claude-opus-5`            — account catalog, vendor/model
 //   `near/Qwen/Qwen3-VL-30B-A3B-Instruct` — account catalog, tee/vendor/model
@@ -62,10 +72,14 @@ const VISION_PATTERNS: RegExp[] = [
   // near/google/gemma-4-31B-it, phala/google/gemma-4-31b-it and the Phala
   // gemma-4 derivatives.
   /gemma-?[34]/i,
-  // gpt-4o, gpt-4.1 and the whole gpt-5 line. Deliberately NOT `openai/gpt-4`
+  // gpt-4o, gpt-4.1 and the whole gpt-5 and gpt-6 lines. Deliberately NOT `openai/gpt-4`
   // (the original is text-only), not gpt-3.5, and not gpt-oss — the open-weights
   // models are text-only, which is what our own default was until this change.
-  /(^|\/)openai\/gpt-(?:4o|4\.1|5)/i,
+  /(^|\/)openai\/gpt-(?:4o|4\.1|5|6)/i,
+  // Kimi from K2.5 on (OpenRouter's catalogue lists image input for k2.5, k2.6, k2.7-code,
+  // k3 and k3.1-pro; plain k2 is text-only). Anchored to Moonshot's own ids: whether the
+  // enclave deployments of them do is per deployment: see ENCLAVE_SIGHT.
+  /^~?moonshotai\/kimi-(?:k2\.[5-9]|k[3-9]|latest|pro-latest)/i,
   // Llama 4 (maverick, scout) is natively multimodal; 3.x is not.
   /(^|\/)meta-llama\/llama-4-/i,
   // Nova lite/pro/premier take images; nova-micro is text-only.
@@ -76,9 +90,30 @@ const VISION_PATTERNS: RegExp[] = [
   /(^|\/)mistralai\/mistral-(?:small-3\.2|medium-3)/i,
 ];
 
+/**
+ * Enclave deployments that say they take images, from each provider's own live catalogue
+ * (2026-12-16: NEAR `architecture.inputModalities`, Phala `input_modalities`, Tinfoil
+ * `multimodal`). Named one by one, because it is a property of the DEPLOYMENT and not the
+ * model: NEAR serves Qwen3.6-35B-A3B text-only while Phala's Qwen 3.6 reads pictures.
+ *
+ * Until these were here every confidential model but Gemma was blind, so Copilot put each
+ * screenshot through a second model that described it in words. A model missing from this
+ * list is picked up from the server's catalogue (account.ts accountSeesImages).
+ */
+const ENCLAVE_SIGHT: RegExp[] = [
+  /^phala\/(?:phala|qwen)\/qwen(?:3\.[5-9]-(?:27b|35b)|4-35b-a3b)/i,
+  /^phala\/(?:phala|deepseek)\/deepseek-v4\.1-flash/i,
+  /^phala\/(?:moonshotai\/kimi-k3|z-ai\/glm-5\.3-flash)/i,
+  /^near\/qwen\/qwen3\.8-27b/i,
+  /^near\/z-ai\/glm-5\.3-flash/i,
+  /^near\/moonshotai\/kimi-k(?:2\.6|3)/i,
+  /^near\/deepseek-ai\/deepseek-v4\.1-flash/i,
+  /^tinfoil\/(?:kimi-k(?:2-6|3)|deepseek-v4-1-flash|inkling-2-small)/i,
+];
+
 /** Whether `modelId` can be sent an image. See the note above on why it's an allowlist. */
 export function acceptsImages(modelId: string): boolean {
-  return VISION_PATTERNS.some((re) => re.test(modelId));
+  return VISION_PATTERNS.some((re) => re.test(modelId)) || ENCLAVE_SIGHT.some((re) => re.test(modelId));
 }
 
 /**

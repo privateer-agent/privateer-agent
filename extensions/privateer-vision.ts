@@ -10,21 +10,27 @@
 // Descriptions are cached by image hash, so each image costs one delegate call per
 // process, not one per turn.
 
+import { trimScreenHistory } from "../src/computer/screenHistory.ts";
 import { describeImagesInMessages, pickVisionDelegate } from "../src/providers/visionDelegate.ts";
 
 export default function privateerVision(pi: any): void {
   const announced = new Set<string>();
 
   pi.on("context", async (event: any, ctx: any) => {
+    // Old screenshots go first, for every model: they cost a description each here, and
+    // an upload each for a model that can see.
+    const trimmed = trimScreenHistory(event.messages);
+    const current = trimmed ?? event.messages;
+    const unchanged = trimmed ? { messages: trimmed } : undefined;
     const model = ctx?.model;
     const registry = ctx?.modelRegistry;
-    if (!model || !registry) return;
+    if (!model || !registry) return unchanged;
     const delegate = pickVisionDelegate(model, registry);
-    if (!delegate) return;
+    if (!delegate) return unchanged;
 
     const currentSpec = `${model.provider}/${model.id}`;
     const delegateSpec = `${delegate.provider}/${delegate.id}`;
-    const messages = await describeImagesInMessages(event.messages, delegate, registry, {
+    const messages = await describeImagesInMessages(current, delegate, registry, {
       currentSpec,
       signal: ctx.signal,
       onDescribe: () => {
@@ -34,6 +40,6 @@ export default function privateerVision(pi: any): void {
         ctx.ui.notify(`${currentSpec} can't see images — ${delegateSpec} will describe them for it.`, "info");
       },
     });
-    return messages ? { messages } : undefined;
+    return messages ? { messages } : unchanged;
   });
 }
