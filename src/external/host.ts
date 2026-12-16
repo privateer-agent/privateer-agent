@@ -528,7 +528,8 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
       termId,
       name,
       cwd,
-      private: opts.private === true,
+      // Read at each start: the person may have shared this agent since.
+      private: () => relay?.isPrivate() ?? opts.private === true,
       ...(confirmed || filesOnly ? {} : { confirm: (title: string, detail: string) => ui.confirm(title, detail, new AbortController().signal) }),
       // Its send_file_to_app: through this agent's own bridge, to whoever has it open.
       sendFile: (abs: string) => sendFileFromDisk(bridge, abs),

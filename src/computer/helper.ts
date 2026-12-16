@@ -95,6 +95,8 @@ export interface CaptureRequest {
   quality?: number;
   /** Windows to leave out of the frame (the overlay's own). Helper feature "exclude". */
   excludeWindows?: number[];
+  /** Leave out every window of these processes too (Privateer itself, to see what is behind it). */
+  excludePids?: number[];
 }
 
 export type PointerAction = "move" | "click" | "double_click" | "down" | "up" | "drag" | "scroll";
@@ -155,7 +157,7 @@ export type HelperRequest =
   | KeyRequest;
 
 /** What a helper can do beyond protocol v1. An old helper answers `hello` with "unknown op". */
-export type HelperFeature = "jpeg" | "exclude" | "glide" | "elements" | "inspect" | "watch" | "pointer_at" | "texts" | "open" | "menu" | "paths" | "aside" | "reveal" | "follow" | "windows" | "browser";
+export type HelperFeature = "jpeg" | "exclude" | "glide" | "elements" | "inspect" | "watch" | "pointer_at" | "texts" | "open" | "menu" | "paths" | "aside" | "reveal" | "follow" | "windows" | "browser" | "exclude_pids";
 
 /** One open window. x, y, w, h are display-local DEVICE pixels. */
 export interface WindowInfo {
@@ -638,7 +640,7 @@ class HelperConnection {
   async capture(
     plan: CapturePlan,
     preview?: { width: number; height: number },
-    extra?: { format?: "png" | "jpeg"; quality?: number; excludeWindows?: number[] },
+    extra?: { format?: "png" | "jpeg"; quality?: number; excludeWindows?: number[]; excludePids?: number[] },
   ): Promise<CaptureResult> {
     return this.call<CaptureResult>({
       op: "capture",
@@ -649,12 +651,13 @@ class HelperConnection {
       ...(extra?.format ? { format: extra.format } : {}),
       ...(extra?.quality ? { quality: extra.quality } : {}),
       ...(extra?.excludeWindows?.length ? { excludeWindows: extra.excludeWindows } : {}),
+      ...(extra?.excludePids?.length ? { excludePids: extra.excludePids } : {}),
     });
   }
 
-  /** The clickable things in the frontmost window. Labels are DATA from other apps. */
-  async elements(display: string, max = 150, budgetMs = 400, texts = false): Promise<ElementsResult> {
-    const r = await this.call<ElementsResult>({ op: "elements", display, max, budgetMs, ...(texts ? { texts } : {}) });
+  /** The clickable things in the frontmost window, or in `pid`'s. Labels are DATA from other apps. */
+  async elements(display: string, max = 150, budgetMs = 400, texts = false, pid?: number): Promise<ElementsResult> {
+    const r = await this.call<ElementsResult>({ op: "elements", display, max, budgetMs, ...(texts ? { texts } : {}), ...(pid != null ? { pid } : {}) });
     return { ...r, elements: r.elements ?? [] };
   }
 
@@ -808,12 +811,12 @@ export class ComputerHelper {
   capture(
     plan: CapturePlan,
     preview?: { width: number; height: number },
-    extra?: { format?: "png" | "jpeg"; quality?: number; excludeWindows?: number[] },
+    extra?: { format?: "png" | "jpeg"; quality?: number; excludeWindows?: number[]; excludePids?: number[] },
   ): Promise<CaptureResult> {
     return this.conn.capture(plan, preview, extra);
   }
-  elements(display: string, max?: number, budgetMs?: number, texts?: boolean): Promise<ElementsResult> {
-    return this.conn.elements(display, max, budgetMs, texts);
+  elements(display: string, max?: number, budgetMs?: number, texts?: boolean, pid?: number): Promise<ElementsResult> {
+    return this.conn.elements(display, max, budgetMs, texts, pid);
   }
   open(what: OpenTarget) {
     return this.conn.open(what);

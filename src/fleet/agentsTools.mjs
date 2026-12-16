@@ -32,7 +32,7 @@ export const SEND_FILE_TOOL = "send_file_to_app";
 export const MCP_SERVER_NAME = "privateer_agents";
 
 const START_DESCRIPTION =
-  "Start agents on this computer that the person can open, watch and drive in the Privateer app's agent list: Privateer's own, or an outside coding agent installed here (Claude Code, Codex, Gemini CLI, OpenCode, …) through `harness`. Use this, not your own subagents or a shell command, when asked to start, spin up or hand work to agents, or to run one \"controlled by\" or \"in\" Privateer. Each gets a self-contained task (it sees none of this chat; if the person gave none, say it should wait for their instructions) and works in your folder unless given one. They keep running after you finish.";
+  "Start agents on this computer that the person can open, watch and drive in the Privateer app's agent list: Privateer's own, or an outside coding agent installed here (Claude Code, Codex, Gemini CLI, OpenCode, …) through `harness`. Use this, not your own subagents or a shell command, when asked to start, spin up or hand work to agents, or to run one \"controlled by\" or \"in\" Privateer. Each gets a self-contained task (it sees none of this chat) and works in your folder unless given one. They keep running after you finish.";
 
 /**
  * The tools, MCP-shaped (name, description, inputSchema). `harnesses` lists what this
@@ -78,7 +78,7 @@ function fleetTools(harnesses) {
                         items: {
               type: "object",
               properties: {
-                task: { type: "string", description: "Its first message, complete on its own." },
+                task: { type: "string", description: "Its first message, complete on its own. The person gave no task: exactly \"Wait for my instructions.\"; never make one up." },
                 title: { type: "string", description: "Short name for the agent list." },
                 harness: { type: "string", description: `Default "privateer". When the person names another agent, that one, by id or name (e.g. "claude-code").${known}` },
                 folder: { type: "string", description: "Absolute, ~/… or relative to yours." },

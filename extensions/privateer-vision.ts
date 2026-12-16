@@ -10,7 +10,7 @@
 // Descriptions are cached by image hash, so each image costs one delegate call per
 // process, not one per turn.
 
-import { trimScreenHistory } from "../src/computer/screenHistory.ts";
+import { looksTaken, trimScreenHistory } from "../src/computer/screenHistory.ts";
 import { describeImagesInMessages, pickVisionDelegate } from "../src/providers/visionDelegate.ts";
 
 export default function privateerVision(pi: any): void {
@@ -19,7 +19,9 @@ export default function privateerVision(pi: any): void {
   pi.on("context", async (event: any, ctx: any) => {
     // Old screenshots go first, for every model: they cost a description each here, and
     // an upload each for a model that can see.
-    const trimmed = trimScreenHistory(event.messages);
+    const kept = trimScreenHistory(event.messages);
+    // Then the screen Copilot attached to what they said becomes a look already taken.
+    const trimmed = looksTaken(kept ?? event.messages) ?? kept;
     const current = trimmed ?? event.messages;
     const unchanged = trimmed ? { messages: trimmed } : undefined;
     const model = ctx?.model;

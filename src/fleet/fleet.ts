@@ -27,7 +27,9 @@
 //   • Started agents get no fleet tool of their own: one level, so an agent can't start
 //     agents that start agents.
 //   • Bounded: MAX_PER_CALL per call, MAX_LIVE running per parent.
-//   • A private parent (the desktop started it for itself) starts private agents.
+//   • A private parent (the desktop started it for itself) starts private agents, and a
+//     shared one shared agents: read at each start, because the person can share the
+//     parent later and drive it from a phone, which never lists a private agent.
 
 import { randomBytes } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
@@ -113,7 +115,8 @@ export interface FleetParent {
   /** "Claude Code", "Privateer", … */
   name: string;
   cwd: string;
-  private: boolean;
+  /** Only this computer sees it. A function when that can change while it runs (Share). */
+  private: boolean | (() => boolean);
   /**
    * Set for a parent whose own gate doesn't stop our tool calls (ACP agents): asked
    * before any start. Resolve true only on an explicit yes.
@@ -257,6 +260,14 @@ export class AgentFleet {
     this.parents.delete(token);
   }
 
+  /** A parent that can't be asked (a desktop window, over the socket) was shared or unshared. */
+  setPrivate(token: string, isPrivate: boolean): boolean {
+    const parent = this.parents.get(token);
+    if (!parent) return false;
+    parent.private = isPrivate;
+    return true;
+  }
+
   private async outside(): Promise<FleetHarness[]> {
     try { return await this.deps.harnesses(); } catch { return []; }
   }
@@ -354,7 +365,7 @@ export class AgentFleet {
           ...(item.title ? { title: item.title } : {}),
           ...(item.model ? { model: item.model } : {}),
           cwd,
-          private: parent.private,
+          private: typeof parent.private === "function" ? parent.private() : parent.private,
           parentName: parent.name,
           report: (r) => {
             const c = parent.children.find((x) => x.ref === ref);

@@ -54,14 +54,18 @@ import {
 import { AutopilotStopped, autopilotInstructions, MODE_NAMES, modeRule, type AppRequest, type AutopilotController, type AutopilotMode } from "../computer/autopilot.ts";
 import { assessAction, DECLARABLE_INTENTS, type TargetInfo } from "../computer/consequence.ts";
 import { tipFor } from "../computer/knowhow.ts";
+import { GLANCE_TYPE } from "../computer/screenHistory.ts";
 import { asList, buildPanel, PanelError, sayAnswer } from "../computer/panel.ts";
 import type { ComputerPreviewSink } from "../computer/preview.ts";
 import { acceptsImages, pointsOnGrid } from "../providers/vision.ts";
 import { pickVisionDelegate } from "../providers/visionDelegate.ts";
 import { computerControlDisarmedHint } from "../config/computerControl.ts";
+import { redactText } from "../util/redact.ts";
 
 /** Autopilot's frames: smaller than the per-action default, because it looks after every batch. */
 const AUTOPILOT_MAX_EDGE = 1280;
+/** The longest a person's request waits for the screen that goes with it. */
+const GLANCE_MS = 2500;
 /** Small UI text still reads at this quality, in about 30% fewer bytes than 0.78. */
 const AUTOPILOT_JPEG = 0.62;
 /**
@@ -331,10 +335,11 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
   }
 
   /** The front window's controls and words, or undefined where this helper can't read them. */
-  async function read(displayId: string): Promise<ElementsResult | undefined> {
+  async function read(displayId: string, pid?: number): Promise<ElementsResult | undefined> {
     if (!(await helper.supports("elements"))) return undefined;
     try {
-      return await helper.elements(displayId, MAX_ELEMENTS, undefined, await helper.supports("texts"));
+      const r = await helper.elements(displayId, MAX_ELEMENTS, undefined, await helper.supports("texts"), pid);
+      return pid != null && r.app?.pid !== pid ? undefined : r; // it quit meanwhile
     } catch {
       return undefined; // no list: the picture alone still works
     }
@@ -436,6 +441,8 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
     words?: boolean;
     /** This is the look after a batch: let the screen settle first, and don't resend what hasn't changed. */
     after?: { expectChange: boolean };
+    /** Privateer's own window is in front: leave it out, and read this app behind it instead. */
+    behind?: number;
   }
 
   /**
@@ -480,7 +487,7 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
     };
 
     if (opts.words && (await helper.supports("texts"))) {
-      const r = opts.after ? (await settled(display.id, opts.after.expectChange)).read : await read(display.id);
+      const r = opts.after ? (await settled(display.id, opts.after.expectChange)).read : await read(display.id, opts.behind);
       if (r?.texts && isReadable(r)) {
         remember(r);
         sent.delete(display.id);
@@ -496,6 +503,7 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
         format: jpeg ? "jpeg" : undefined,
         quality: jpeg ? AUTOPILOT_JPEG : undefined,
         excludeWindows: exclude,
+        excludePids: opts.behind != null ? ownPids() : undefined,
       });
     let shot: CaptureResult;
     let r: ElementsResult | undefined;
@@ -504,7 +512,7 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
       shot = s.shot!;
       r = s.read;
     } else {
-      [shot, r] = await Promise.all([shoot(), opts.elements ? read(display.id) : undefined]);
+      [shot, r] = await Promise.all([shoot(), opts.elements ? read(display.id, opts.behind) : undefined]);
     }
     if (!opts.elements) r = undefined;
     // THE contract, checked rather than trusted. Agent space is DEFINED as the size
@@ -549,6 +557,66 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
     }
     if (list) blocks.push({ type: "text" as const, text: shown?.list === list ? "The clickable elements are the same as in the last list, with the same numbers." : list });
     return blocks;
+  }
+
+  /**
+   * The screen at the moment the person speaks, to ride with what they said.
+   *
+   * It used to be the model's choice to look, with the prompt telling it when to. The
+   * default model often didn't: with three receipts on screen it answered "I don't see any
+   * receipts" and asked for them to be attached, in 4 of 8 filmed sessions, the last of them
+   * after the prompt said to look straight away. So it is no longer a choice.
+   *
+   * Unlike screen_capture this never moves anything: if Privateer's window is in front (they
+   * just typed into it) the picture leaves it out and the app behind it is read. Undefined
+   * means there is nothing to show, and the model is told to look for itself as before.
+   */
+  async function glance(ctx: any): Promise<any[] | undefined> {
+    modelOf(ctx);
+    const sight = sightOf(ctx);
+    if (sight.kind === "blind" || !helper.availability().available) return undefined;
+    const grants = await helper.grants();
+    if (!grants.screen) return undefined;
+    let behind: number | undefined;
+    let display: Display | undefined;
+    if (grants.frontmostPid != null && ownPids().includes(grants.frontmostPid)) {
+      if (!(await helper.supports("exclude_pids")) || !(await helper.supports("windows"))) return undefined;
+      const next = (await helper.windows()).find((w) => !ownPids().includes(w.pid) && !w.minimized && !w.hidden);
+      if (!next) return undefined;
+      behind = next.pid;
+      display = resolveDisplay(await listDisplays(), next.display);
+    } else display = await workDisplay();
+    if (!display) return undefined;
+    const blocks = await look(display, AUTOPILOT_MAX_EDGE, { elements: true, words: sight.kind === "described", behind });
+    const about = [
+      "The user's screen as it was when they said that. Copilot attached it; they didn't write it.",
+      ...(behind != null ? ["Privateer's own window is in front of this and was left out. It gets out of the way by itself when you act."] : []),
+      ...(sight.kind === "described" && blocks.some((b) => b.type === "image") ? [DESCRIBED_NOTE(sight.by)] : []),
+    ].join(" ");
+    // Not a tool result, so the gate's redaction (ext/permissionGate.ts) doesn't see it.
+    return [{ type: "text" as const, text: about }, ...blocks].map((b) => (b.type === "text" ? { ...b, text: redactText(b.text) } : b));
+  }
+
+  /** `glance`, but never worth keeping them waiting for, or failing their request over. */
+  async function glanceInTime(ctx: any): Promise<any[] | undefined> {
+    let late = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const looking = glance(ctx).then(
+      // What was looked at but never shown must not be called "the same as the last screenshot".
+      (b) => (late ? void sent.clear() : b),
+      () => undefined,
+    );
+    const limit = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => {
+        late = true;
+        resolve(undefined);
+      }, GLANCE_MS);
+    });
+    try {
+      return await Promise.race([looking, limit]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   const computerCapabilitiesToolDefinition = {
@@ -1622,11 +1690,18 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
       pi.on?.("model_select", () => {
         if (autopilot.isArmed()) thinkFast(pi as any, true);
       });
-      pi.on?.("before_agent_start", (event: any) => {
+      pi.on?.("before_agent_start", async (event: any, ctx: any) => {
         if (!autopilot.isArmed() || typeof event?.systemPrompt !== "string") return;
         toldMode = autopilot.mode;
         thinkFast(pi as any, true);
-        return { systemPrompt: `${event.systemPrompt}\n\n${autopilotInstructions(autopilot.mode, autopilot.startedFrom)}` };
+        // Only for something they said: a resend or a recovery note of ours has its screen already.
+        const screen = event.messageType === "custom" ? undefined : await glanceInTime(ctx);
+        // Stopped while we looked: the screen is no longer ours to show.
+        if (!autopilot.isArmed()) return;
+        return {
+          systemPrompt: `${event.systemPrompt}\n\n${autopilotInstructions(autopilot.mode, autopilot.startedFrom, !!screen)}`,
+          ...(screen ? { message: { customType: GLANCE_TYPE, content: screen, display: false } } : {}),
+        };
       });
     }
   };

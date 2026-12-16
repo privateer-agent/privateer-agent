@@ -111,6 +111,11 @@ test("parseTaskSpec: keeps only well-typed fields (absent/mistyped dropped)", ()
   );
   // A mistyped tools (not an array of strings) is dropped, not passed through.
   assert.deepEqual(parseTaskSpec({ prompt: "p", tools: ["read", 3] as unknown as string[] }), { prompt: "p" });
+  // Nobody will attach (a cloud chat's spawn): carried, and never part of what is signed.
+  const detached = parseTaskSpec({ prompt: "p", detached: true });
+  assert.equal(detached.detached, true);
+  assert.equal("detached" in taskControlArgs(detached), false);
+  assert.deepEqual(parseTaskSpec({ prompt: "p", detached: "yes" }), { prompt: "p" });
   // A frame the parser must round-trip through taskControlArgs identically to what the
   // app signed (prompt-only case).
   const spec = parseTaskSpec({ prompt: "only prompt" });

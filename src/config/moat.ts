@@ -128,6 +128,9 @@ export interface MoatOptions {
    * the harbor on first use, private to this machine); other kinds don't have them.
    */
   agents?: import("../fleet/tools.ts").AgentsAccess;
+  /** A desktop window's own answer to "only this computer?", asked at each start: false
+   *  once the person shared it, so the agents it starts show on their phone too. */
+  agentsPrivate?: () => boolean;
 }
 
 /**
@@ -344,7 +347,7 @@ export async function buildMoat(opts: MoatOptions): Promise<ExtensionFactory[]> 
     factories.push(privateerSpawnSkills);
   }
 
-  const agents = opts.agents ?? (opts.kind === "desktop" ? { register: { name: "Privateer", cwd: () => opts.gate.cwd, private: true } } : undefined);
+  const agents = opts.agents ?? (opts.kind === "desktop" ? { register: { name: "Privateer", cwd: () => opts.gate.cwd, private: opts.agentsPrivate ?? (() => true) } } : undefined);
   if (agents) {
     const { makeAgentsTools } = await import("../fleet/tools.ts");
     factories.push(makeAgentsTools(agents));

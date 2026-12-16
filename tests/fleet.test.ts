@@ -50,6 +50,25 @@ test("start: three Privateer agents in the parent's folder, private like the par
   assert.match(res.text, /agent list/);
 });
 
+test("start: a parent shared after it started hands that on to the agents it starts next", async () => {
+  // Started on the desktop (private), then shared and driven from a phone, which never
+  // lists a private agent: "spawn 3 Claude Code agents" there has to show three.
+  const f = fakeFleet();
+  let shared = false;
+  const own = f.fleet.registerParent({ termId: "task-0", name: "Privateer", cwd: dir, private: () => !shared });
+  await f.fleet.handle(own, "start", { agents: [{ task: "at the desk" }] });
+  shared = true;
+  await f.fleet.handle(own, "start", { agents: [1, 2, 3].map((n) => ({ task: `from the phone ${n}`, harness: "Claude Code" })) });
+  assert.deepEqual(f.started.map((r) => r.private), [true, false, false, false]);
+  assert.ok(f.started.slice(1).every((r) => r.harness === "claude-code"));
+  // A desktop window says so over the socket.
+  const tab = f.fleet.registerParent({ termId: "local", name: "Privateer", cwd: dir, private: true });
+  assert.equal(f.fleet.setPrivate(tab, false), true);
+  await f.fleet.handle(tab, "start", { agents: [{ task: "x" }] });
+  assert.equal(f.started.at(-1)!.private, false);
+  assert.equal(f.fleet.setPrivate("forged", false), false);
+});
+
 test("start: an outside harness, another folder, and nothing starts when one entry is bad", async () => {
   const f = fakeFleet();
   const token = f.fleet.registerParent({ termId: "task-0", name: "Privateer", cwd: dir, private: false });

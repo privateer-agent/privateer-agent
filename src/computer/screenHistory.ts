@@ -23,6 +23,10 @@ export const KEEP_PICTURES = 2;
 export const KEEP_OUTLINES = 3;
 
 const TOOLS = new Set(["screen_capture", "computer_control"]);
+/** The screen that rides with each thing the person says to Copilot (tools/computer.ts `glance`). */
+export const GLANCE_TYPE = "copilot-screen";
+const holdsScreen = (msg: any): boolean =>
+  (msg?.role === "toolResult" && TOOLS.has(msg.toolName)) || (msg?.role === "custom" && msg.customType === GLANCE_TYPE);
 export const GONE = "[An older view of the screen was here. Only the newest are kept; capture again if you need to look.]";
 
 type Block = { type?: string; text?: string };
@@ -35,7 +39,7 @@ export function trimScreenHistory(messages: any[]): any[] | undefined {
   const drop = new Set<Block>();
   for (let m = messages.length - 1; m >= 0; m--) {
     const msg = messages[m];
-    if (msg?.role !== "toolResult" || !TOOLS.has(msg.toolName) || !Array.isArray(msg.content)) continue;
+    if (!holdsScreen(msg) || !Array.isArray(msg.content)) continue;
     let shotNote: Block | undefined;
     for (const b of msg.content as Block[]) {
       if (b?.type === "text" && b.text?.startsWith(SHOT_HEAD)) shotNote = b;
@@ -56,11 +60,40 @@ export function trimScreenHistory(messages: any[]): any[] | undefined {
   }
   if (!drop.size) return undefined;
   return messages.map((msg) => {
-    if (msg?.role !== "toolResult" || !Array.isArray(msg.content) || !msg.content.some((b: Block) => drop.has(b))) return msg;
+    if (!holdsScreen(msg) || !Array.isArray(msg.content) || !msg.content.some((b: Block) => drop.has(b))) return msg;
     const lost = msg.content.some((b: Block) => drop.has(b) && (b.type === "image" || b.text?.startsWith(OUTLINE_HEAD)));
     const content = msg.content.filter((b: Block) => !drop.has(b));
     // Never an empty result: some providers refuse one.
     if (lost || !content.length) content.push({ type: "text", text: GONE });
     return { ...msg, content };
+  });
+}
+
+/**
+ * Each attached screen, as the model is sent it: a look it has already taken. The session
+ * keeps the plain message; only the per-request copy is written this way.
+ *
+ * Sent as a message it read like part of the request, and Gemma 4 answered a numbered list
+ * of controls with actions written out as text instead of calling the tool: 7 of 8 tries
+ * (2026-12-16), against 0 of 3 like this. The default model was right either way.
+ */
+export function looksTaken(messages: any[]): any[] | undefined {
+  if (!messages.some((m) => m?.role === "custom" && m.customType === GLANCE_TYPE)) return undefined;
+  return messages.flatMap((m, i) => {
+    if (m?.role !== "custom" || m.customType !== GLANCE_TYPE) return [m];
+    const id = `look_${i}_${m.timestamp ?? 0}`;
+    const none = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    return [
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id, name: "screen_capture", arguments: {} }],
+        // No model wrote this, so it must never be taken for the current one's own words.
+        api: "copilot", provider: "copilot", model: "copilot",
+        usage: { ...none, totalTokens: 0, cost: { ...none, total: 0 } },
+        stopReason: "toolUse",
+        timestamp: m.timestamp,
+      },
+      { role: "toolResult", toolCallId: id, toolName: "screen_capture", content: m.content, isError: false, timestamp: m.timestamp },
+    ];
   });
 }

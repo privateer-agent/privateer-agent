@@ -75,10 +75,12 @@ export function parseTaskSpec(frame: {
   tools?: unknown;
   agent?: unknown;
   private?: unknown;
+  detached?: unknown;
 }): TaskSpec {
   const spec: TaskSpec = { prompt: typeof frame.prompt === "string" ? frame.prompt : "" };
   if (typeof frame.agent === "string" && frame.agent) spec.agent = frame.agent;
   if (frame.private === true) spec.private = true;
+  if (frame.detached === true) spec.detached = true;
   if (typeof frame.cwd === "string") spec.cwd = frame.cwd;
   if (typeof frame.model === "string") spec.model = frame.model;
   if (typeof frame.title === "string") spec.title = frame.title;
@@ -162,6 +164,13 @@ export interface TaskSpec {
   // only, until the user shares it. Deliberately NOT signed (taskControlArgs leaves it
   // out): it can only narrow who sees the agent, and an older harbor ignores it.
   private?: boolean;
+  // task_spawn only: the app started this from a chat that won't attach ("spawn 3 claude
+  // code agents" asked of a cloud model), so it runs like an agent another agent started
+  // (LiveTaskDeps.child): its task at once, approvals held for whoever opens it, not
+  // reaped for nobody opening it. Echoed on task_spawned, so the app knows an older
+  // harbor ignored it and attaches itself. Not signed, like private: the signed task is
+  // what runs either way, and every approval still waits for the person.
+  detached?: boolean;
 }
 
 /** What the app may ask Autopilot to do over the relay (see onAutopilot). */
@@ -1477,8 +1486,9 @@ export class RelayClient {
   // Tell the app that a live task session was stood up on `termId` (label for display),
   // so it can open a controller connection to that terminal and drive it. Fire-and-forget
   // over the harbor's management relay.
-  sendTaskSpawned(termId: string, label: string): void {
-    this.rawSend({ type: "task_spawned", termId, label });
+  // `detached`: it is already at work with nobody attached (TaskSpec.detached).
+  sendTaskSpawned(termId: string, label: string, detached = false): void {
+    this.rawSend({ type: "task_spawned", termId, label, ...(detached ? { detached: true } : {}) });
   }
 
   // Tell the app a live task spawn FAILED (reply to task_spawn), with a short reason, so the

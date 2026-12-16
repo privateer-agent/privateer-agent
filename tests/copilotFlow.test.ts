@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HELPER_PATH_ENV } from "../src/computer/helper.ts";
 import { findByName, fingerprint, isReadable, stillThere } from "../src/computer/reading.ts";
-import { GONE, KEEP_PICTURES, trimScreenHistory } from "../src/computer/screenHistory.ts";
+import { GLANCE_TYPE, GONE, KEEP_PICTURES, looksTaken, trimScreenHistory } from "../src/computer/screenHistory.ts";
 import { AutopilotController } from "../src/computer/autopilot.ts";
 import { assessAction } from "../src/computer/consequence.ts";
 import { makeComputerTools } from "../src/tools/computer.ts";
@@ -38,12 +38,13 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   const r = JSON.parse(line); log(r);
   const ok = (o) => process.stdout.write(JSON.stringify({ id: r.id, ok: true, ...o }) + "\\n");
   const no = (error) => process.stdout.write(JSON.stringify({ id: r.id, ok: false, error }) + "\\n");
-  if (r.op === "hello") return ok({ version: 3, features: ["jpeg", "exclude", "glide", "elements", "inspect", "watch", "texts", "open", "menu", "paths", "aside", "reveal", "follow", ...(process.env.FAKE_NO_WINDOWS ? [] : ["windows"])] });
+  if (r.op === "hello") return ok({ version: 3, features: ["jpeg", "exclude", "glide", "elements", "inspect", "watch", "texts", "open", "menu", "paths", "aside", "reveal", "follow", ...(process.env.FAKE_NO_WINDOWS ? [] : ["windows"]), ...(process.env.FAKE_OLD ? [] : ["exclude_pids"])] });
   if (r.op === "follow") { ok({ following: r.on }); if (r.on) process.stdout.write(JSON.stringify({ event: "window", win: 7, pid: 4242, x: 10, y: 20, w: 800, h: 600, shown: true }) + "\\n"); return; }
   if (r.op === "displays") return ok({ displays: [{ id: "1", label: "D", width: 1280, height: 720, scale: 1, originX: 0, originY: 0, primary: true }] });
   if (r.op === "grants") return ok({ grants: { screen: true, input: true, secureInput: false, frontmostPid: covering ? Number(process.env.FAKE_COVERING) : 4242 } });
   if (r.op === "aside") { covering = false; return ok({ aside: true }); }
   if (r.op === "reveal") { shown = screen === "list" && r.name === "Archive"; return ok({ found: shown }); }
+  if (r.op === "capture" && process.env.FAKE_SLOW) return setTimeout(() => ok({ mimeType: "image/jpeg", data: "LATE", width: r.targetWidth, height: r.targetHeight }), 2800);
   if (r.op === "capture") return ok({ mimeType: "image/jpeg", data: "PIC-" + screen + "-" + text, width: r.targetWidth, height: r.targetHeight });
   if (r.op === "elements") return ok({ elements: now(), window: screen, app: app(), ...(r.texts ? { texts: screen === "saved" ? [{ text: "All changes saved to this computer", x: 10, y: 60, w: 300, h: 16 }] : [{ text: "Welcome to the pretend notes app, which has some words in it", x: 10, y: 600, w: 300, h: 16 }] } : {}) });
   if (r.op === "inspect") { const e = r.focused ? now().find((x) => x.focused) : hit(r.x, r.y); return ok({ target: { ...(e ? { role: e.role, label: e.label } : {}), app: app() } }); }
@@ -64,7 +65,7 @@ const READS = {
   modelRegistry: { getAvailable: () => [SEES.model], find: () => SEES.model, hasConfiguredAuth: () => true },
 };
 
-async function withApp(fn: (use: (args: any, ctx?: any) => Promise<any>, look: (args: any, ctx?: any) => Promise<any>, ap: AutopilotController, log: () => any[]) => Promise<void>) {
+async function withApp(fn: (use: (args: any, ctx?: any) => Promise<any>, look: (args: any, ctx?: any) => Promise<any>, ap: AutopilotController, log: () => any[], say: (event?: any, ctx?: any) => Promise<any>) => Promise<void>) {
   const dir = mkdtempSync(join(tmpdir(), "pv-copilot-"));
   writeFileSync(join(dir, "fake.mjs"), FAKE);
   writeFileSync(join(dir, "log"), "");
@@ -73,7 +74,8 @@ async function withApp(fn: (use: (args: any, ctx?: any) => Promise<any>, look: (
   const ap = new AutopilotController();
   const tools: Record<string, any> = {};
   const reg = makeComputerTools(undefined, ap);
-  reg({ registerTool: (d: any) => (tools[d.name] = d), on: () => {} });
+  const on: Record<string, (event: any, ctx: any) => any> = {};
+  reg({ registerTool: (d: any) => (tools[d.name] = d), on: (name: string, fn: any) => (on[name] = fn) });
   ap.arm({ mode: "act", glideMs: 0, reviewSeconds: 1 });
   try {
     await fn(
@@ -81,6 +83,7 @@ async function withApp(fn: (use: (args: any, ctx?: any) => Promise<any>, look: (
       (args, ctx = SEES) => tools.screen_capture.execute("s", args, undefined, undefined, ctx),
       ap,
       () => readFileSync(join(dir, "log"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)),
+      async (event = {}, ctx = SEES) => on.before_agent_start({ messageType: "user", prompt: "fill in my expenses from these receipts", systemPrompt: "BASE", ...event }, ctx),
     );
   } finally {
     reg.dispose();
@@ -247,6 +250,94 @@ test("old screens leave the request, the newest stay, and the originals are unto
   assert.equal(blocks.filter((b: any) => b.text === GONE).length, 4);
   assert.equal(msgs[0].content.length, 4);
   assert.equal(trimScreenHistory([other, msgs[0]]), undefined);
+});
+
+// ─── The screen that comes with what the person says ────────────────────────
+
+test("what they say to Copilot comes with the screen, so the model can't answer without it", () =>
+  withApp(async (_use, _look, ap, _log, say) => {
+    const r = await say();
+    assert.equal(r.message.customType, GLANCE_TYPE);
+    assert.equal(r.message.display, false, "it is not a line in the chat");
+    assert.equal(r.message.content.filter((b: any) => b.type === "image").length, 1);
+    assert.match(said(r.message), /they didn't write it/);
+    assert.match(said(r.message), /Clickable elements on display 1/);
+    assert.match(r.systemPrompt, /You can see their screen/);
+    assert.doesNotMatch(r.systemPrompt, /call screen_capture straight away/);
+    ap.stop("button");
+    assert.equal(await say(), undefined, "Copilot off: nothing is looked at");
+  }));
+
+test("a control in that screen can be used at once", () =>
+  withApp(async (use, _look, _ap, _log, say) => {
+    await use({ actions: [{ action: "open", text: "Notes" }] });
+    await say();
+    assert.match(said(await use({ action: "click", element: 1 })), /New Note/);
+  }));
+
+test("Privateer in front: the screen behind it is shown, and no window is moved for a look", () =>
+  withEnv({ FAKE_COVERING: String(process.pid) }, () =>
+    withApp(async (_use, _look, ap, log, say) => {
+      const seen: string[] = [];
+      ap.on((ev) => seen.push(ev.type));
+      const r = await say();
+      assert.match(said(r.message), /Privateer's own window is in front of this and was left out/);
+      const ops = log();
+      assert.ok(ops.find((l) => l.op === "capture")!.excludePids.includes(process.pid));
+      assert.equal(ops.find((l) => l.op === "elements")!.pid, 4242);
+      assert.ok(!ops.some((l) => l.op === "aside"), "nothing steps aside");
+      assert.ok(!seen.includes("covering"));
+    })));
+
+test("nothing to show: the model is told to look for itself, as before", async () => {
+  await withEnv({ FAKE_COVERING: String(process.pid), FAKE_OLD: "1" }, () =>
+    withApp(async (_use, _look, _ap, log, say) => {
+      const r = await say();
+      assert.equal(r.message, undefined);
+      assert.match(r.systemPrompt, /call screen_capture straight away/);
+      assert.ok(!log().some((l) => l.op === "capture"), "Privateer's own chat is never the picture");
+    }));
+  await withApp(async (_use, _look, _ap, log, say) => {
+    assert.equal((await say({}, { model: { provider: "p", id: "words", input: ["text"] } })).message, undefined, "no eyes at all");
+    assert.equal((await say({ messageType: "custom" })).message, undefined, "not something they said");
+    assert.ok(!log().some((l) => l.op === "capture"));
+  });
+});
+
+test("a text-only model gets the window in words with it", () =>
+  withApp(async (use, _look, _ap, _log, say) => {
+    await use({ actions: [{ action: "open", text: "Notes" }] }, READS);
+    const r = await say({}, READS);
+    assert.ok(!r.message.content.some((b: any) => b.type === "image"));
+    assert.match(said(r.message), /Welcome to the pretend notes app/);
+  }));
+
+test("a screen that is slow to come doesn't hold up the request, and isn't taken as seen", () =>
+  withEnv({ FAKE_SLOW: "1" }, () =>
+    withApp(async (_use, _look, _ap, _log, say) => {
+      const t = Date.now();
+      assert.equal((await say()).message, undefined);
+      assert.ok(Date.now() - t < 2750);
+    })));
+
+test("older screens that came with a request leave it like the others", () => {
+  const msg = (i: number) => ({ role: "custom", customType: GLANCE_TYPE, content: [{ type: "text", text: "The user's screen" }, { type: "text", text: "Screenshot of display 1 …" }, { type: "image", data: `g${i}` }] });
+  const out = trimScreenHistory([msg(0), msg(1), msg(2), msg(3)])!;
+  assert.deepEqual(out.flatMap((m) => m.content).filter((b: any) => b.type === "image").map((b: any) => b.data), ["g2", "g3"]);
+  assert.equal(trimScreenHistory([{ role: "custom", customType: "other", content: [{ type: "image", data: "a" }, { type: "image", data: "b" }, { type: "image", data: "c" }] }]), undefined);
+});
+
+test("the attached screen reaches the model as a look already taken, and the session keeps its own", () => {
+  const screen = { role: "custom", customType: GLANCE_TYPE, content: [{ type: "image", data: "g" }], display: false, timestamp: 5 };
+  const ask = { role: "user", content: [{ type: "text", text: "fill it in" }] };
+  const out = looksTaken([ask, screen, { ...screen, timestamp: 5 }])!;
+  assert.deepEqual(out.map((m) => m.role), ["user", "assistant", "toolResult", "assistant", "toolResult"]);
+  assert.equal(out[1].content[0].name, "screen_capture");
+  assert.equal(out[1].content[0].id, out[2].toolCallId);
+  assert.notEqual(out[2].toolCallId, out[4].toolCallId, "each look has its own answer");
+  assert.equal(out[2].content, screen.content);
+  assert.equal(screen.role, "custom");
+  assert.equal(looksTaken([ask]), undefined);
 });
 
 // ─── "Don't ask" ────────────────────────────────────────────────────────────

@@ -120,7 +120,8 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
 
   let attachTimer: ReturnType<typeof setTimeout> | undefined;
   // The "Privateer agents" token, when this agent has the tools (deps.fleet).
-  const fleetToken = deps.fleet?.register({ termId, name: "Privateer", cwd, private: deps.private === true });
+  // Private is read at each start: the person may have shared this agent since.
+  const fleetToken = deps.fleet?.register({ termId, name: "Privateer", cwd, private: () => relay?.isPrivate() ?? deps.private === true });
   let lifeTimer: ReturnType<typeof setTimeout> | undefined;
 
   // Files the app sends down mid-session, keyed by the "#n" ref save_attachment writes

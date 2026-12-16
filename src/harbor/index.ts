@@ -255,6 +255,11 @@ function routineSource(routine: Routine): OutboxSource {
   };
 }
 
+// An app spawn nobody is about to attach to (TaskSpec.detached) runs as a started agent
+// does, reporting to no one: the person opens it from the app's list when they like.
+const detachedChild = (spec: TaskSpec): { report: ChildRequest["report"] } | undefined =>
+  spec.detached ? { report: () => {} } : undefined;
+
 // Canonical control-envelope args for a task_submit / task_spawn signature. MUST match
 // the app's signer (client/services/accountSign.ts) byte-for-byte: the SAME key set with
 // undefined → null, so the recursive-key-sorted JSON both sides sign is identical. A
@@ -1292,8 +1297,8 @@ export class Harbor {
     if (spec.agent) return this.spawnExternal(spec);
     void (async () => {
       try {
-        const handle = await this.createLiveTask(spec);
-        this.relay?.sendTaskSpawned(handle.termId, handle.label);
+        const handle = await this.createLiveTask(spec, detachedChild(spec));
+        this.relay?.sendTaskSpawned(handle.termId, handle.label, spec.detached === true);
         log(`live task spawned: ${handle.termId} (${handle.label})`);
       } catch (e) {
         const reason = (e as Error).message;
@@ -1354,8 +1359,8 @@ export class Harbor {
     const def = resolveAgent(spec.agent ?? "");
     void (async () => {
       try {
-        const session = await this.createExternal(spec);
-        this.relay?.sendTaskSpawned(session.termId, session.label);
+        const session = await this.createExternal(spec, detachedChild(spec));
+        this.relay?.sendTaskSpawned(session.termId, session.label, spec.detached === true);
         log(`outside agent spawned: ${session.termId} (${session.label})`);
       } catch (e) {
         const reason = (e as Error).message;
@@ -1696,6 +1701,11 @@ export class Harbor {
           const name = typeof a.name === "string" && a.name ? a.name.slice(0, 40) : "Privateer";
           const token = this.fleet.registerParent({ termId: "local", name, cwd, private: a.private !== false });
           return { ok: true, data: { token } };
+        }
+        // A desktop window was shared with the person's other devices, or unshared.
+        if (req.op === "visibility") {
+          const ok = this.fleet.setPrivate(typeof req.token === "string" ? req.token : "", (req.args as { private?: unknown } | undefined)?.private !== false);
+          return { ok };
         }
         const res = await this.fleet.handle(typeof req.token === "string" ? req.token : "", req.op, req.args);
         return { ok: res.ok, text: res.text, data: res.data };
