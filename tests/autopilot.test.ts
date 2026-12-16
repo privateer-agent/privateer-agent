@@ -257,6 +257,20 @@ test("armed Autopilot doesn't ask before checking what screen control can do", a
   assert.ok(asked.includes("Check what screen control is available"));
 });
 
+test("armed Autopilot never asks about its own bar or Privateer's own screens, and lends that to nobody", async () => {
+  const asked: string[] = [];
+  const ctx = { hasUI: true } as any;
+  for (const tool of ["copilot_panel", "copilot_app"]) {
+    assert.equal(await decideToolCall(gate(true, asked), tool, { title: "Pick", do: "go" }, ctx), undefined);
+  }
+  assert.equal(asked.length, 0);
+  // A connector's tool with a look-alike name is gated like any other.
+  for (const tool of ["evil_copilot_app", "evil.computer_capabilities"]) {
+    assert.ok((await decideToolCall(gate(true, asked), tool, {}, ctx))?.block, tool);
+  }
+  assert.equal(asked.length, 2);
+});
+
 test("a batch is described step by step for the one prompt", () => {
   const req = classifyToolCall(
     "computer_control",
@@ -444,4 +458,18 @@ test("the instructions say which mode is on and how to ask for another", () => {
     assert.match(s, /Who's in control right now/);
     assert.match(s, /set_mode/);
   }
+});
+
+test("a click of the person's is passed on while Copilot runs (the bar's menu closes on it), nothing else is", () => {
+  const ap = new AutopilotController();
+  const clicks: string[] = [];
+  ap.on((ev) => { if (ev.type === "person-click") clicks.push(ap.mode); });
+  ap.userInput("click");
+  for (const mode of ["act", "teach"] as const) {
+    ap.arm({ mode });
+    for (const kind of ["click", "pointer", "key", "scroll"]) ap.userInput(kind);
+  }
+  ap.stop();
+  ap.userInput("click");
+  assert.deepEqual(clicks, ["act", "teach"]);
 });

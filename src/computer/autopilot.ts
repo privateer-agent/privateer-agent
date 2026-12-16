@@ -132,6 +132,8 @@ export type AutopilotEvent =
   | { type: "panel"; id: string; panel: Panel | null }
   /** Something for Privateer's app to do; it answers with answerApp. */
   | { type: "app"; id: string; request: AppRequest }
+  /** The person clicked somewhere on this computer: an open menu on the bar closes. */
+  | { type: "person-click" }
   /** Privateer's own window is in front of what the agent has to work on: the host hides it. */
   | { type: "covering" }
   /** A frame the agent just looked at, for a watcher who is not at this screen (the phone). */
@@ -327,6 +329,7 @@ export class AutopilotController {
    */
   userInput(kind: string): void {
     if (this._state === "off") return;
+    if (kind === "click") this.emit({ type: "person-click" });
     // "Guide me": the person clicking is the whole point, so it holds nothing up (QUIET_MS)
     // and freezes nothing. Only the time is noted, for ready(quietMs).
     if (this._mode === "teach") {

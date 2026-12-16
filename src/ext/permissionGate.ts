@@ -140,6 +140,9 @@ export const REMOTE_UNSAFE_TOOLS: ReadonlySet<string> = new Set([
   "intercom",
 ]);
 
+/** Copilot's tools that look at no pixels and move nothing, so `kind` alone misses them. */
+const COPILOT_OWN_TOOLS: ReadonlySet<string> = new Set(["computer_capabilities", "copilot_panel", "copilot_app"]);
+
 export const isRemoteUnsafeTool = (toolName: string): boolean => REMOTE_UNSAFE_TOOLS.has(toolName);
 
 // THE decision path. Classify → policy → decision, fail-closed on any error.
@@ -184,7 +187,10 @@ export async function decideToolCall(
   // `computer_capabilities` is classed as a read (it looks at no pixels), so the kind
   // test alone missed it and Autopilot stopped to ask before even checking what it
   // could do (seen live 2026-12-15).
-  const screenTool = req.kind === "computer" || /(^|[_.:])computer_capabilities$/.test(toolName);
+  // The same goes for Copilot's own bar and Privateer's own screens: they touch nothing on
+  // the computer, and asking about each was a dialog that meant nothing. By exact name, so
+  // a connector's tool can't borrow the exemption.
+  const screenTool = req.kind === "computer" || COPILOT_OWN_TOOLS.has(toolName);
   if (screenTool && ctrl.autopilot?.isArmed() && ctrl.getMode() !== "plan") {
     return undefined;
   }
