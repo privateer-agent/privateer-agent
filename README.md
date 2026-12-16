@@ -28,7 +28,7 @@
   <a href="#see-what-it-does">See what it does</a> ·
   <a href="#works-with">Works with</a> ·
   <a href="#guides">Guides</a> ·
-  <a href="brand/readme/tour.mp4">Watch the 2-minute tour</a>
+  <a href="https://cdn.jsdelivr.net/gh/privateer-agent/privateer-agent@v1.1.2/brand/readme/tour.mp4">Watch the 2-minute tour</a>
 </p>
 
 ## Start in a minute
