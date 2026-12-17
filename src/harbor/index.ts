@@ -9,6 +9,7 @@ import {
   createAgentSessionServices,
   createAgentSessionFromServices,
   SessionManager,
+  SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { agentDir, configPath } from "../config/paths.ts";
 import { agentVersion } from "../config/version.ts";
@@ -31,6 +32,7 @@ import { AgentFleet, PRIVATEER_HARNESS, type ChildRequest, type SpawnedChild, ty
 import { makeRoutinesControl } from "../remote/routinesControl.ts";
 import { makeChannelsControl } from "../remote/channelsControl.ts";
 import { makeMcpControl, mergeSealedMcpSecrets } from "../remote/mcpControl.ts";
+import { makeSkillsControl } from "../remote/skillsControl.ts";
 import { makeWorkflowsControl } from "../remote/workflowsControl.ts";
 import { runWorkflow as executeWorkflow, type RunnerDeps, type AgentRunSpec, type AgentRunResult, type ScriptRunResult } from "../workflows/runner.ts";
 import type { Workflow, Step } from "../workflows/schema.ts";
@@ -371,6 +373,15 @@ export class Harbor {
   // (relay). Tokens ride in a SEALED box (applyMcpSave) — the relay never sees them.
   private readonly mcp = makeMcpControl();
 
+  // App-facing skill management over the harbor's relay. The user's skills are one
+  // folder per machine (<agentDir>/skills), so the app can file them without an open
+  // terminal: that is how a setup moved from another assistant lands (the app's
+  // "Move from Grok Bot"). Settings are read fresh, so a path added since is seen.
+  private skillControl() {
+    const cwd = harborDefaultCwd();
+    return makeSkillsControl({ cwd, agentDir: agentDir(), settingsManager: SettingsManager.create(cwd, agentDir()) });
+  }
+
   // App-facing workflow management (list/get/save/remove/run) over the harbor's relay.
   // Run-now is injected here since only the harbor owns the runner + its seams. A
   // workflow can carry a `script` step (RCE if forged), so every mutation is
@@ -570,6 +581,14 @@ export class Harbor {
         onMcpSave: (draft, sealedSecrets, sig, ts) => this.pushMcp(this.applyMcpSave(draft, sealedSecrets, sig, ts)),
         onMcpSetEnabled: (name, enabled, sig, ts) => this.pushMcp(this.guardControl("mcp_set_enabled", { name, enabled }, sig, ts, () => this.mcp.setEnabled(name, enabled).message)),
         onMcpRemove: (name, sig, ts) => this.pushMcp(this.guardControl("mcp_remove", { name }, sig, ts, () => this.mcp.remove(name).message)),
+        // Skills from the app. A skill is an instruction every later session here loads by
+        // itself, so each change is account-signed (H2) like a routine. Listing is not.
+        onSkillsList: () => this.pushSkills(),
+        onSkillCreate: ({ name, description, instructions }, sig, ts) =>
+          void this.changeSkill("skills_create", { name, description, instructions }, sig, ts, "Saved", (c) => c.createSkill({ name, description, instructions })),
+        onSkillDelete: (name, sig, ts) => void this.changeSkill("skills_delete", { name }, sig, ts, "Deleted", (c) => c.deleteSkill(name)),
+        onSkillSetEnabled: (name, enabled, sig, ts) =>
+          void this.changeSkill("skills_set_enabled", { name, enabled }, sig, ts, enabled ? "Enabled" : "Disabled", (c) => c.setEnabled(name, enabled)),
         // Workflow management from the app. Each MUTATION is account-signed (H2) — a forged
         // workflows_save plants a `script` step that bypasses the permission gate (RCE),
         // and workflows_run executes the graph — so all three are verified (guardControl,
@@ -667,6 +686,26 @@ export class Harbor {
   // manager). `message` is a one-line result from the last mutation, if any.
   private pushChannels(message?: string): void {
     this.relay?.sendChannels({ items: this.channels.list(), message });
+  }
+
+  private pushSkills(message?: string): void {
+    this.relay?.sendSkills({ items: this.skillControl().listSkills(), message });
+  }
+
+  // needsRestart stays unset: no session is open on this relay, and the next one loads it.
+  private async changeSkill(
+    action: string,
+    args: Record<string, unknown>,
+    sig: string | undefined,
+    ts: number | undefined,
+    done: string,
+    op: (control: ReturnType<typeof makeSkillsControl>) => Promise<{ ok: boolean; message?: string }>,
+  ): Promise<void> {
+    const auth = authorizeControl(routineRelayId(), action, args, sig, ts, { strict: controlRequiresFreshTs(action) });
+    if (!auth.ok) return this.pushSkills(auth.message);
+    this.markActivity();
+    const res = await op(this.skillControl());
+    this.pushSkills(res.ok ? `${done} "${String(args.name)}".` : res.message);
   }
 
   private pushMcp(message?: string): void {
