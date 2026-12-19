@@ -108,3 +108,16 @@ test("markAgentPrompts: each sent prompt marks one entry, the oldest it fits", (
   assert.deepEqual(markAgentPrompts(entries, ["go"]).map((e) => e.from ?? null), ["agent", null]);
   assert.deepEqual(markAgentPrompts(entries, []).map((e) => e.from ?? null), [null, null]);
 });
+
+test("a prompt sent while the turn ran is marked midTurn; one after the answer is not", () => {
+  const out = transcriptSnapshot([
+    msg({ role: "user", content: "long job" }),
+    msg({ role: "assistant", content: [{ type: "toolCall", id: "c1", name: "bash", arguments: {} }], stopReason: "toolUse" }),
+    msg({ role: "toolResult", toolCallId: "c1", toolName: "bash", content: [{ type: "text", text: "ok" }], isError: false }),
+    msg({ role: "user", content: "what are you doing?" }),
+    msg({ role: "assistant", content: [{ type: "text", text: "Building." }], stopReason: "stop" }),
+    msg({ role: "user", content: "thanks" }),
+  ]);
+  assert.deepEqual(out.filter((e) => e.kind === "you").map((e) => [e.text, e.midTurn ?? false]),
+    [["long job", false], ["what are you doing?", true], ["thanks", false]]);
+});

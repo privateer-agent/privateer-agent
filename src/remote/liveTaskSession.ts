@@ -25,6 +25,7 @@ import { rememberAccountCredential, persistAccountCredential, dropPersistedAccou
 import { modelRegistryOf } from "../providers/piAuthStore.ts";
 import { RelayClient, type TaskSpec } from "./relayClient.ts";
 import { expandSpawnCwd } from "./folderBrowse.ts";
+import { MAX_UNWATCHED_TURN_MS, SpawnLifetime } from "./spawnLifetime.ts";
 import { RemoteBridge } from "./remoteBridge.ts";
 import { markAgentPrompts, transcriptSnapshot, type SnapshotEntry } from "./transcriptSnapshot.ts";
 import { AttachmentStore, type StoredAttachment } from "../util/attachmentStore.ts";
@@ -71,13 +72,10 @@ export interface LiveTaskDeps {
   // waiting for someone to attach, approvals are held for whoever does, nobody attaching
   // doesn't reap it, and it reports how it's doing.
   child?: { report(r: ChildReport): void };
+  // When it may be stopped without being asked to (spawnLifetime.ts).
+  limits: { openGraceMs: number; idleMs: number; holdMs: number };
 }
 
-// How long to keep a spawned session alive with NO controller ever attaching, and the
-// hard ceiling on any one session's lifetime (a driven session left open is reaped so an
-// abandoned spawn can't run the account meter or hold resources forever).
-const ATTACH_GRACE_MS = 180_000; // 3 min to attach after spawn
-const MAX_LIFETIME_MS = 30 * 60_000; // 30 min absolute cap
 // How long to wait for the spawned terminal to actually register on the relay before we give
 // up and report the spawn as failed. `start()` resolves before the socket opens, so without
 // this confirmation the harbor would announce a terminal the app can never attach to.
@@ -106,7 +104,6 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
   };
   let session: any;
   let turnActive = false;
-  let attached = false;
   let initialPromptSent = false;
   // What another agent told this one (deps.child: its task, then message_agent), so the
   // snapshot can mark those prompts and the app keep them out of its chat.
@@ -118,11 +115,19 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
   // Set once the session exists (below); a `/model` before then has nothing to switch.
   let switchModel: (spec: string) => Promise<void> = async () => {};
 
-  let attachTimer: ReturnType<typeof setTimeout> | undefined;
   // The "Privateer agents" token, when this agent has the tools (deps.fleet).
   // Private is read at each start: the person may have shared this agent since.
   const fleetToken = deps.fleet?.register({ termId, name: "Privateer", cwd, private: () => relay?.isPrivate() ?? deps.private === true });
-  let lifeTimer: ReturnType<typeof setTimeout> | undefined;
+  const lifetime = new SpawnLifetime({
+    running: () => turnActive,
+    ...(deps.child ? {} : { openGraceMs: deps.limits.openGraceMs }),
+    idleMs: deps.limits.idleMs,
+    maxUnwatchedTurnMs: MAX_UNWATCHED_TURN_MS,
+    stop: (why) => {
+      deps.log(`live task ${termId} ${why === "never-opened" ? "was never opened" : why === "idle" ? "sat unused with nobody attached" : "ran too long with nobody watching"}, stopping it`);
+      void stop();
+    },
+  });
 
   // Files the app sends down mid-session, keyed by the "#n" ref save_attachment writes
   // back out. `sinceLastPrompt` is drained into the next prompt so the model is told what
@@ -161,8 +166,7 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
         deps.log(`live task ${termId} result delivery failed: ${(e as Error).message}`);
       }
     }
-    if (attachTimer) clearTimeout(attachTimer);
-    if (lifeTimer) clearTimeout(lifeTimer);
+    lifetime.dispose();
     try { relay?.stop(); } catch { /* already stopped */ }
     if (session) {
       try { await session.abort?.(); } catch { /* nothing in flight */ }
@@ -185,6 +189,7 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
 
   const runTurn = async (text: string): Promise<void> => {
     if (stopped) return;
+    lifetime.worked();
     // A message sent while a turn runs steers it (delivered before the next model call)
     // rather than being dropped — the driver must be able to correct course mid-turn.
     if (turnActive) {
@@ -251,7 +256,7 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
     },
     // A turn the app drove finished after the app went away (closed, killed, or its
     // socket reaped while the phone slept). Deliver it NOW rather than at stop(): the
-    // session can sit unreaped for up to MAX_LIFETIME_MS, and until then the answer
+    // session can sit for hours (spawnLifetime.ts), and until then the answer
     // existed only in a feed nobody was attached to. Cleared afterwards so stop()
     // doesn't file the same answer a second time.
     onUnwatchedResult: ({ prompt, content }) => {
@@ -270,8 +275,7 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
       }
     },
     onControllerAttached: () => {
-      attached = true;
-      if (attachTimer) { clearTimeout(attachTimer); attachTimer = undefined; }
+      lifetime.attached();
       // The session's transcript, so an app back from sleep catches up (transcriptSnapshot.ts).
       {
         let entries: SnapshotEntry[] = [];
@@ -282,7 +286,7 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
       // session's working directory was either named by the driver in the spawn form
       // or defaulted to the harbor's own, and they have no other way to see which.
       // Every file this agent touches is under it.
-      relay?.sendContext({ model: modelSpec, cwd, version: agentVersion() });
+      relay?.sendContext({ model: modelSpec, cwd, version: agentVersion(), keepsRunning: true });
       // `/model` is what tells the app it can switch this agent without replacing it.
       relay?.sendCommands([{ name: "/model", description: "Switch the model" }]);
       // Deliver the spawn's initial prompt exactly once, THROUGH the bridge's own prompt
@@ -295,16 +299,21 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
     // Our socket dropped and came back: resync an app that stayed attached (it isn't
     // re-announced, and missed what was sent meanwhile). Not the attach handler: who is
     // attached and the initial prompt are left alone.
+    onControllerDetached: () => lifetime.detached(),
     onRelayReconnected: () => {
+      lifetime.presenceUnknown();
       let entries: SnapshotEntry[] = [];
       try { entries = markAgentPrompts(transcriptSnapshot(session?.sessionManager?.getBranch?.() ?? []), fromAgent); } catch { /* no session yet */ }
       relay?.sendSnapshot(entries, { full: entries.length > 0, running: turnActive });
-      relay?.sendContext({ model: modelSpec, cwd, version: agentVersion() });
+      relay?.sendContext({ model: modelSpec, cwd, version: agentVersion(), keepsRunning: true });
     },
     onAttachment: (file) => sinceLastPrompt.push(attachments.register(file)),
     onTerminate: () => void stop(),
     onStatus: (t) => deps.log(`live task ${termId}: ${t}`),
-    ...(deps.child ? { holdApprovals: { onWaiting: (waiting: boolean) => deps.child?.report({ waiting }) } } : {}),
+    // No keyboard here: a question asked while the app is closed waits for the person
+    // instead of being answered "no".
+    holdApprovals: { holdMs: deps.limits.holdMs, onWaiting: (waiting: boolean) => deps.child?.report({ waiting }) },
+    holdQuestionsMs: deps.limits.holdMs,
   });
 
   const gate: GateController = {
@@ -380,7 +389,7 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
   // waits for the context frame to name the new spec; a failure says why in a notice.
   switchModel = async (want: string): Promise<void> => {
     if (stopped || !session) return;
-    if (want === modelSpec) { relay?.sendContext({ model: modelSpec, cwd, version: agentVersion() }); return; }
+    if (want === modelSpec) { relay?.sendContext({ model: modelSpec, cwd, version: agentVersion(), keepsRunning: true }); return; }
     if (turnActive) { bridge.sendNotice("Stop or finish the current turn before switching the model."); return; }
     const { provider, modelId } = deps.parseSpec(want);
     try {
@@ -391,7 +400,7 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
       await session.setModel(model);
       modelSpec = want;
       deps.log(`live task ${termId} model → ${want}`);
-      relay?.sendContext({ model: modelSpec, cwd, version: agentVersion() });
+      relay?.sendContext({ model: modelSpec, cwd, version: agentVersion(), keepsRunning: true });
       bridge.sendNotice(`model → ${want}`);
     } catch (e) {
       bridge.sendNotice(`Couldn't switch model: ${(e as Error).message}`);
@@ -466,19 +475,16 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
   // so the harbor reports task_spawn_error instead of pointing the app at a dead terminal.
   await relay.awaitRegistered(REGISTER_TIMEOUT_MS);
 
-  // Reap if nobody ever attaches, and cap the absolute lifetime regardless. One another
-  // agent started works before anyone opens it: its task goes in now, through the
-  // bridge so it counts as a driven turn.
+  // One another agent started works before anyone opens it: its task goes in now, through
+  // the bridge so it counts as a driven turn.
   if (deps.child) {
     if (spec.prompt && spec.prompt.trim() && !initialPromptSent) {
       initialPromptSent = true;
       fromAgent.push(spec.prompt);
       bridge.callbacks.onPrompt(spec.prompt);
     }
-  } else {
-    attachTimer = setTimeout(() => { if (!attached) void stop(); }, ATTACH_GRACE_MS);
   }
-  lifeTimer = setTimeout(() => void stop(), MAX_LIFETIME_MS);
+  lifetime.start();
   } catch (err) {
     await stop(); // revoke the account child session + close the relay before propagating
     throw err;

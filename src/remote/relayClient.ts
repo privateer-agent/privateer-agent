@@ -15,6 +15,8 @@
  * Framework-agnostic: nothing here imports React. The App owns an instance via
  * a ref and wires the callbacks to its turn loop.
  */
+import { parseCopilotOpen } from "./copilotOpen.ts";
+import type { CopilotOpenRequest, CopilotOpenResult } from "../harbor/desktopLink.ts";
 import WebSocket from "ws";
 import { randomUUID } from "node:crypto";
 import { homeCollapsed } from "../util/homePath.ts";
@@ -39,7 +41,7 @@ import {
 import { parseChartResult, type ChartOpRequest, type ChartOpResult } from "./chartOps.ts";
 import { openStoredFilesFrame, type StoredFilesRequest, type StoredFilesResult } from "./storedFiles.ts";
 import { openJsonFromApp, STORED_FILES_SEAL_INFO } from "../crypto/terminalUnseal.ts";
-import { hostPromptWatch, type HostPromptState } from "./hostPrompt.ts";
+import { hostPromptWatch, type HostPromptOutcome, type HostPromptState } from "./hostPrompt.ts";
 
 // Display label for THIS running terminal. Deliberately NON-PII: we do NOT send
 // username@hostname or the working-directory name to the server/controller (the
@@ -178,6 +180,8 @@ export type AutopilotCommand =
   | { cmd: "start"; mode: "act" | "teach" | "full" }
   | { cmd: "stop" }
   | { cmd: "resume" }
+  /** "Bypass permissions" for Copilot, remembered on that computer. */
+  | { cmd: "trust"; on: boolean }
   | { cmd: "answer"; id: string; decision: "allow" | "deny" };
 
 export interface RelayCallbacks {
@@ -205,6 +209,10 @@ export interface RelayCallbacks {
   // Dangerous/destructive actions still relay — they sit above bypass locally too.
   // `on: true` reaches here only once handle() has verified the account's signature.
   onNoQuarter?: (on: boolean) => void;
+  // The app's "bypass permissions" switch for the outside agent this terminal is
+  // (external/bypass.ts): kept on this computer, for that agent only. `on: true` reaches
+  // here only once handle() has verified the account's signature over it and its agent.
+  onAgentBypass?: (on: boolean) => void;
   // The app asked the DESKTOP APP this terminal runs in to check for, download, or
   // install an update of itself. Only a desktop tab wires this; a CLI terminal or
   // a harbor leaves it unset and the frame is ignored. Reaches here only once
@@ -330,6 +338,12 @@ export interface RelayCallbacks {
   // Unsigned on purpose: it runs nothing; a person at the computer presses Sign in.
   // Answered with sendHarnessSignInAck. Harbor-owned.
   onHarnessSignInRequest?: (kind: string) => void;
+  // The app asked this computer for an agent with Copilot on (remote/copilotOpen.ts).
+  // Effectful like `autopilot start`, so the harbor verifies it strictly, and so does the
+  // desktop app that opens it. Answered with sendCopilotOpened under `id`. Harbor-owned.
+  onCopilotOpen?: (id: string, request: CopilotOpenRequest) => void;
+  // The app asked whether it could (also pushed on attach and on every change).
+  onCopilotStatus?: () => void;
   // The app opened the channels manager — reply with the current channel config
   // (a sendChannels frame). Owned by the harbor, so these only fire on its relay.
   onChannelsList?: () => void;
@@ -1010,6 +1024,23 @@ export class RelayClient {
         this.cb.onApprovalResponse(frame.id, "allow");
         break;
       }
+      // The person's answer to the macOS dialog on this machine's screen (hostPrompt.ts).
+      // Signed whichever button it is: macOS remembers a refusal as well as a yes, so
+      // neither is the relay's to give. Strict, and bound to that one window.
+      case "host_prompt_answer": {
+        const button = (frame as { button?: unknown }).button;
+        if (typeof frame.id !== "string" || !frame.id || typeof button !== "string" || !button) break;
+        const id = frame.id;
+        const auth = authorizeControl(this.termId, "host_prompt_answer", { id, button }, sig(frame), tsOf(frame), { strict: true });
+        if (!auth.ok) {
+          this.refuseControl(auth.message);
+          this.sendHostPromptResult(id, "failed");
+          break;
+        }
+        const watch = this.hostPromptOff ? hostPromptWatch() : null;
+        void (watch ? watch.answer(id, button) : Promise.resolve<HostPromptOutcome>("gone")).then((o) => this.sendHostPromptResult(id, o));
+        break;
+      }
       case "no_quarter": {
         if (frame.on !== true) {
           this.cb.onNoQuarter?.(false);
@@ -1029,6 +1060,24 @@ export class RelayClient {
         this.cb.onNoQuarter?.(true);
         break;
       }
+      case "agent_bypass": {
+        // Only an outside agent's terminal has one; its id is part of the termId.
+        const kind = /^ext-([a-z0-9-]{1,24})-[0-9a-f]{8}-/.exec(this.termId)?.[1];
+        if (!this.cb.onAgentBypass || !kind) break;
+        if (frame.on !== true) {
+          this.cb.onAgentBypass(false);
+          break;
+        }
+        // Strict, like no_quarter: a kept `on` must not be replayed after the person
+        // turned it off.
+        const auth = authorizeControl(this.termId, "agent_bypass", { on: true, kind }, sig(frame), tsOf(frame), { strict: true });
+        if (!auth.ok) {
+          this.refuseControl(auth.message);
+          break;
+        }
+        this.cb.onAgentBypass(true);
+        break;
+      }
       case "autopilot": {
         if (!this.cb.onAutopilot) break;
         const f = frame as { cmd?: unknown; mode?: unknown; id?: unknown; decision?: unknown };
@@ -1044,6 +1093,14 @@ export class RelayClient {
             break;
           }
           this.cb.onAutopilot({ cmd: "answer", id: f.id, decision: "allow" });
+          break;
+        }
+        if (f.cmd === "trust") {
+          // "Bypass permissions" for Copilot. Off is safe from anyone; on is signed.
+          if ((f as { on?: unknown }).on !== true) { this.cb.onAutopilot({ cmd: "trust", on: false }); break; }
+          const auth = authorizeControl(this.termId, "autopilot", { cmd: "trust", on: true }, sig(frame), tsOf(frame), { strict: true });
+          if (!auth.ok) { this.refuseControl(auth.message); break; }
+          this.cb.onAutopilot({ cmd: "trust", on: true });
           break;
         }
         if (f.cmd === "start" || f.cmd === "resume") {
@@ -1292,6 +1349,12 @@ export class RelayClient {
         break;
       case "harness_sign_in_request":
         if (typeof frame.kind === "string" && /^[a-z0-9][a-z0-9-]{0,23}$/.test(frame.kind)) this.cb.onHarnessSignInRequest?.(frame.kind);
+        break;
+      case "copilot_open":
+        if (typeof frame.id === "string" && frame.id) this.cb.onCopilotOpen?.(frame.id.slice(0, 64), parseCopilotOpen(frame));
+        break;
+      case "copilot_status":
+        this.cb.onCopilotStatus?.();
         break;
       case "channels_save":
         if (frame.draft && typeof frame.draft === "object") {
@@ -1572,7 +1635,7 @@ export class RelayClient {
   // over. Both absent = the old notice-only snapshot, which the app keeps treating as
   // such.
   sendSnapshot(
-    entries: { kind: string; text: string; tool?: SnapshotTool; from?: "agent" }[],
+    entries: { kind: string; text: string; tool?: SnapshotTool; from?: "agent"; midTurn?: boolean }[],
     meta?: { full?: boolean; running?: boolean },
   ): void {
     // Shaped (clipped, secret-filtered) lazily: only the entries the pick below walks
@@ -1603,6 +1666,8 @@ export class RelayClient {
             text: safe(String(e.text ?? ""), e.kind === "reasoning" ? 1500 : 4000),
             // Another agent's prompt to this one; the app keeps it out of its chat.
             ...(e.kind === "you" && e.from === "agent" ? { from: "agent" } : {}),
+            // Joined a turn already running: not the end of the turn before it.
+            ...(e.kind === "you" && e.midTurn ? { midTurn: true } : {}),
           };
       shapedOf.set(e, out);
       return out;
@@ -1682,8 +1747,11 @@ export class RelayClient {
   // phone, which is the entire point of this transport.) It is home-collapsed (`~/…`)
   // on the way out, so the banner reads like the CLI's own and the OS username still
   // never crosses the relay.
-  sendContext(ctx: { model?: string; version?: string; cwd?: string; terminalPub?: string; terminalPqPub?: string; terminalPqBind?: string; app?: unknown; external?: { kind: string; name: string; dataUse?: string } }): void {
+  sendContext(ctx: { model?: string; version?: string; cwd?: string; terminalPub?: string; terminalPqPub?: string; terminalPqBind?: string; app?: unknown; external?: { kind: string; name: string; dataUse?: string; bypass?: boolean }; keepsRunning?: boolean }): void {
     const frame: Record<string, unknown> = { type: "context" };
+    // This agent isn't stopped at a fixed age (spawnLifetime.ts). Without it the app takes
+    // it for one from before 1.3.0 and replaces it ahead of the old 30-minute stop.
+    if (ctx.keepsRunning === true) frame.keepsRunning = true;
     // This terminal is ANOTHER vendor's agent driven through Privateer (external/host.ts),
     // so the app must badge it: its model calls leave under that agent's own settings,
     // outside every privacy guarantee Privateer makes. Rebuilt from two short strings so
@@ -1693,6 +1761,9 @@ export class RelayClient {
       // Its provider may train on what is sent (external/googlePlan.ts): a known code only,
       // the app holds the words.
       if (ctx.external.dataUse === "google-ai-ultra") (frame.external as Record<string, unknown>).dataUse = ctx.external.dataUse;
+      // Whether it works without asking here. Sent either way: its presence is how the app
+      // knows this computer takes `agent_bypass`.
+      if (typeof ctx.external.bypass === "boolean") (frame.external as Record<string, unknown>).bypass = ctx.external.bypass;
     }
     if (typeof ctx.model === "string" && ctx.model) frame.model = ctx.model;
     if (typeof ctx.version === "string" && ctx.version) frame.version = ctx.version;
@@ -1763,7 +1834,8 @@ export class RelayClient {
   // ── host prompt ─────────────────────────────────────────────────────────────
   // Watch this Mac for a system prompt (a TCC consent, a keychain or password sheet…)
   // while a phone is attached, and tell it when one comes up and goes away: whatever
-  // the phone asked for may be blocked on it, and only someone at the Mac can answer.
+  // the phone asked for may be blocked on it. A privacy question can be answered from
+  // the phone too, where this process has Accessibility (host_prompt_answer).
   // See hostPrompt.ts for what is watched and why it can't say whose prompt it is.
   private syncHostPromptWatch(): void {
     const want = this.controllerHere && !this.closed;
@@ -1783,10 +1855,20 @@ export class RelayClient {
     if (s) this.sendHostPrompt(s);
   }
 
-  // `kind` is a category, never the prompt's text: the watcher can't read window
-  // titles without Screen Recording, and the relay needn't learn more than "waiting".
+  // `ask` (the dialog's words and buttons) goes only with a question the phone may
+  // answer; the rest stay a category. Like an approval's, the words cross the relay.
   sendHostPrompt(state: HostPromptState): void {
-    this.rawSend(state ? { type: "host_prompt", active: true, kind: state } : { type: "host_prompt", active: false });
+    if (!state) { this.rawSend({ type: "host_prompt", active: false }); return; }
+    const { kind, ask, needsAccess } = state;
+    this.rawSend({
+      type: "host_prompt", active: true, kind,
+      ...(ask ? { ask: { ...ask, text: redactSecrets(ask.text), ...(ask.detail ? { detail: redactSecrets(ask.detail) } : {}) } } : {}),
+      ...(needsAccess ? { needsAccess } : {}),
+    });
+  }
+
+  private sendHostPromptResult(id: string, outcome: HostPromptOutcome): void {
+    this.rawSend({ type: "host_prompt_result", id: id.slice(0, 20), outcome });
   }
 
   // A one-line notice for the app's feed (e.g. "model → …", "unknown command").
@@ -1857,6 +1939,19 @@ export class RelayClient {
   // the next time it opens).
   sendHarnessSignInAck(kind: string, filed: boolean, desktop: boolean): void {
     this.rawSend({ type: "harness_sign_in_ack", kind: kind.slice(0, 24), filed: filed === true, desktop: desktop === true });
+  }
+
+  // Whether Copilot can be started on this computer from the app: the Privateer desktop
+  // app is open there, and its two switches. Three yes/no facts, nothing else.
+  sendCopilotStatus(a: { app: boolean; allowed: boolean; screenControl: boolean }): void {
+    this.rawSend({ type: "copilot_status", app: a.app === true, allowed: a.allowed === true, screenControl: a.screenControl === true });
+  }
+
+  // How a copilot_open went: the desktop agent to attach to, or why not (a code).
+  sendCopilotOpened(id: string, r: CopilotOpenResult): void {
+    this.rawSend(r.ok
+      ? { type: "copilot_opened", id, ok: true, termId: r.termId, label: safe(r.label ?? "", 120) }
+      : { type: "copilot_opened", id, ok: false, reason: r.reason ?? "failed" });
   }
 
   // Answer the app's folder picker (a dirs_list frame): the folders inside one folder,

@@ -443,7 +443,8 @@ export class ClaudeCodeDriver implements ExternalDriver, SwitchableDriver {
       }
       case "assistant": {
         const m = rec.message;
-        if (typeof m?.model === "string" && m.model && m.model !== "<synthetic>") this._model = m.model;
+        // The main conversation's only: a subagent on a smaller model is not a switch.
+        if (!rec.parent_tool_use_id && typeof m?.model === "string" && m.model && m.model !== "<synthetic>") this._model = m.model;
         const content = Array.isArray(m?.content) ? m.content : [];
         for (const block of content) {
           if (block?.type === "tool_use" && typeof block.id === "string") {

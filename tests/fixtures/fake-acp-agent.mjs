@@ -13,6 +13,7 @@
 //   slow           waits for session/cancel, then ends "cancelled"
 //   slow-perm      asks permission, then the client cancels while it waits
 //   fsprobe        asks the client for fs/read_text_file (it must refuse)
+//   work:<ms>      a tool call that takes that long, then "finished work"
 //   fail           the prompt fails with a JSON-RPC error
 //   crash          exits mid-turn
 //   env            reports which of a few variables it can see
@@ -83,6 +84,12 @@ async function prompt(id, text) {
     if (decision === "allow-once") update({ sessionUpdate: "tool_call_update", toolCallId: "call_1", status: "completed", content: [{ type: "content", content: { type: "text", text: `ran ${command}` } }] });
     else update({ sessionUpdate: "tool_call_update", toolCallId: "call_1", status: "failed", rawOutput: { error: "denied" } });
     say(`decision=${decision}`);
+    done("end_turn");
+  } else if (text.startsWith("work:")) {
+    update({ sessionUpdate: "tool_call", toolCallId: "work_1", title: "exec", kind: "other", status: "in_progress", rawInput: {} });
+    await sleep(Number(text.slice(5)) || 1000);
+    update({ sessionUpdate: "tool_call_update", toolCallId: "work_1", status: "completed", content: [] });
+    say("finished work");
     done("end_turn");
   } else if (text === "always-only") {
     const decision = decisionOf(await permission(ALL.filter((o) => o.kind !== "allow_once")));

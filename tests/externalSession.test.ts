@@ -121,3 +121,12 @@ test("stopProcessTree: already exited resolves at once", async () => {
   await new Promise((r) => child.once("exit", r));
   await stopProcessTree(child, { graceMs: 5000, ownGroup: false });
 });
+
+test("a prompt that joined a running turn says so in the transcript", () => {
+  const tr = new ExternalTranscript();
+  tr.addPrompt("long job");
+  tr.addPrompt("what are you doing?", undefined, true);
+  tr.addPrompt("heads-up from another agent", "agent", true);
+  assert.deepEqual(tr.snapshot().map((e) => [e.text, e.midTurn ?? false, e.from ?? null]),
+    [["long job", false, null], ["what are you doing?", true, null], ["heads-up from another agent", true, "agent"]]);
+});

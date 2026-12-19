@@ -50,11 +50,12 @@ export class ExternalTranscript {
   private open: SnapshotEntry | null = null;
 
   /** A prompt the person sent (their own words, without the attachment note), or
-   *  `from: "agent"` the one another agent sent (transcriptSnapshot markAgentPrompts). */
-  addPrompt(text: string, from?: "agent"): void {
+   *  `from: "agent"` the one another agent sent (transcriptSnapshot markAgentPrompts).
+   *  `midTurn`: the agent was already working, so this joined that turn. */
+  addPrompt(text: string, from?: "agent", midTurn = false): void {
     const t = text.trim();
     if (!t) return;
-    this.push({ kind: "you", text: clip(t, MAX_TEXT), ...(from ? { from } : {}) });
+    this.push({ kind: "you", text: clip(t, MAX_TEXT), ...(from ? { from } : {}), ...(midTurn ? { midTurn: true } : {}) });
   }
 
   /** Something the session said that isn't the agent's own output. */

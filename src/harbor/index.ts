@@ -64,9 +64,12 @@ import { resolveMcpTools, isToolOfServer } from "../mcp/toolNames.ts";
 import { deliver, type RelayPusher, type CloudPusher } from "../routines/delivery.ts";
 import { ResultMedia, type StagedMedia } from "../routines/resultMedia.ts";
 import { withBrief } from "../routines/resultBrief.ts";
+import { spawnLimits } from "../remote/spawnLifetime.ts";
 import { ATTACH_RESULT_TOOL } from "../tools/attachResult.ts";
 import { postOutbox as sealToOutbox, ensureOutboxPub, type OutboxSource } from "../outbox/cloudOutbox.ts";
 import { redactText, collectSecrets } from "../util/redact.ts";
+import { DesktopLink, type CopilotOpenRequest } from "./desktopLink.ts";
+import { COPILOT_OPEN, copilotOpenArgs } from "../remote/copilotOpen.ts";
 import { startIpcServer, sendToHarbor, describeRelay, formatDuration, HarborAlreadyRunningError, type IpcRequest, type IpcResponse, type RelayStatus } from "./ipc.ts";
 import { createAccountLease } from "./accountLease.ts";
 import { closeSession } from "./closeSession.ts";
@@ -420,7 +423,7 @@ export class Harbor {
     // routineRelayId(), so a second would collide on the relay and double-fire
     // routines. Doing this first means a rejected second instance never publishes a
     // relay key, connects, or fires a tick.
-    this.server = await startIpcServer((req) => this.handleIpc(req));
+    this.server = await startIpcServer((req, gone) => this.handleIpc(req, gone));
     // Hosted only: publish our relay pubkey for the host to bind into the SEV-SNP
     // report. Before syncRelay() so the key exists by the time we're reachable.
     publishRelayPub();
@@ -443,6 +446,7 @@ export class Harbor {
   // which do not die with us, running.
   stop(): Promise<void> {
     if (this.timer) clearInterval(this.timer);
+    this.desktop.close(); // its held-open wait would keep the socket server up
     this.server?.close();
     this.relay?.stop();
     // Tear down any live spawned sessions (each revokes its own account session).
@@ -571,6 +575,8 @@ export class Harbor {
         onChannelsList: () => this.pushChannels(),
         onOutsideAgentsList: () => this.pushOutsideAgents(),
         onHarnessSignInRequest: (kind) => this.fileHarnessSignIn(kind),
+        onCopilotOpen: (id, request) => void this.openCopilot(id, request),
+        onCopilotStatus: () => this.pushCopilot(),
         onChannelsSave: (draft, sealedSecrets, sig, ts) => this.pushChannels(this.applyChannelSave(draft, sealedSecrets, sig, ts)),
         onChannelsRemove: (platform, sig, ts) => this.pushChannels(this.guardControl("channels_remove", { platform }, sig, ts, () => this.channels.remove(platform as any).message)),
         // MCP connector management from the app. `save` has its own signed verify (it
@@ -674,6 +680,31 @@ export class Harbor {
       log(`sign-in asked for ${def.name} from the app (${r.filed ? "filed" : "couldn't file"}; desktop app ${r.desktop ? "open" : "not open"})`);
       this.relay?.sendHarnessSignInAck(def.kind, r.filed, r.desktop);
     })().catch(() => this.relay?.sendHarnessSignInAck(kind, false, false));
+  }
+
+  // Copilot on this computer, asked for from the phone. It lives in the Privateer desktop
+  // app (its bar, its stop controls, the screen helper's grants), so the app opens the
+  // agent and this only passes the signed request on (desktopLink.ts).
+  private readonly desktop = new DesktopLink(() => this.pushCopilot());
+
+  // Whether a phone can start Copilot here, for its start list. Never on hosted Harbor.
+  private pushCopilot(): void {
+    if (isHosted() || !this.controllerAttached) return;
+    this.relay?.sendCopilotStatus(this.desktop.availability());
+  }
+
+  private async openCopilot(id: string, request: CopilotOpenRequest): Promise<void> {
+    if (isHosted()) { this.relay?.sendCopilotOpened(id, { ok: false, reason: "failed" }); return; }
+    const auth = authorizeControl(routineRelayId(), COPILOT_OPEN, copilotOpenArgs(request), request.sig, request.ts, { strict: true });
+    if (!auth.ok) {
+      log(`refused a Copilot start from the app: ${auth.message ?? "unsigned"}`);
+      this.relay?.sendCopilotOpened(id, { ok: false, reason: "unsigned" });
+      return;
+    }
+    this.markActivity();
+    const r = await this.desktop.open(request);
+    log(`Copilot asked for from the app: ${r.ok ? `started (${r.termId})` : r.reason}`);
+    this.relay?.sendCopilotOpened(id, r);
   }
 
   // Push the current routines list to an attached controller (its routines
@@ -855,6 +886,8 @@ export class Harbor {
     this.pushWorkflows();
     // …and the outside agents this machine can start (the harbor menu, the spawn sheet).
     this.pushOutsideAgents();
+    // …and whether Copilot can be started here (only with the desktop app open).
+    this.pushCopilot();
     const pending = drainPendingRelay();
     if (pending.length === 0) return;
     log(`controller attached — flushing ${pending.length} pending routine result(s)`);
@@ -1363,6 +1396,7 @@ export class Harbor {
       log,
       account: this.account,
       ...(child ? { child } : { fleet: this.fleetRegistrar }),
+      limits: spawnLimits(isHosted()),
       onClosed: (id) => this.liveTasks.delete(id),
       // A live spawn's feed lives only in the attached app; when the session ends
       // (closed, reaped, or timed out) its answer would otherwise be gone. Seal the
@@ -1437,9 +1471,8 @@ export class Harbor {
       initialPrompt: spec.prompt,
       // A child gets the registrar too, for send_file_to_app alone (host.ts).
       fleet: this.fleetRegistrar,
-      ...(child
-        ? { child, idleReapMs: 2 * 60 * 60_000 }
-        : { attachGraceMs: 180_000, idleReapMs: 30 * 60_000 }),
+      ...(child ? { child } : {}),
+      limits: spawnLimits(isHosted()),
       log: (line) => log(`external ${kind}: ${line.replace(/\x1b\[[0-9;]*m/g, "")}`),
       onClosed: (id) => this.liveTasks.delete(id),
       onResult: ({ title: t, status, content, model, termId }) => {
@@ -1696,7 +1729,7 @@ export class Harbor {
     upsertRoutine({ ...current, ...patch });
   }
 
-  private async handleIpc(req: IpcRequest): Promise<IpcResponse> {
+  private async handleIpc(req: IpcRequest, gone?: AbortSignal): Promise<IpcResponse> {
     switch (req.cmd) {
       case "status":
         return {
@@ -1748,6 +1781,11 @@ export class Harbor {
         }
         const res = await this.fleet.handle(typeof req.token === "string" ? req.token : "", req.op, req.args);
         return { ok: res.ok, text: res.text, data: res.data };
+      }
+      case "desktop": {
+        if (req.op === "answer") return { ok: this.desktop.answer(req.id, req.result) };
+        const got = await this.desktop.wait(req.state, gone);
+        return { ok: true, ...(got ? { data: got } : {}) };
       }
       case "run-now": {
         const r = findRoutine(loadRoutines(), req.idOrName);

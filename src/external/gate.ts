@@ -3,7 +3,8 @@
 // The same decideToolCall our own sessions run, so an outside agent gets no softer
 // posture than ours: reads inside the folder pass silently (credential files excepted),
 // writes / shell / network / anything outside the folder go to the person driving, and
-// dangerous commands are asked even when the app's no-quarter switch is up. Every call
+// dangerous commands too, unless the person turned asking off for this agent (bypass.ts)
+// or for this session (the app's no-quarter switch): then every call passes. Every call
 // is treated as remote (there is no keyboard user at the host to ask). With the relay
 // down the bridge's remoteAsk answers "deny" at once; with the relay up but nobody
 // attached it keeps the request for whoever attaches (and pushes the phone), and
@@ -12,7 +13,7 @@
 // has no timeout of its own.
 
 import { decideToolCall, isRemoteUnsafeTool, type GateController } from "../ext/permissionGate.ts";
-import { noQuarterActive } from "../permissions/noQuarter.ts";
+import { noQuarterAtLaunch } from "../permissions/noQuarter.ts";
 import type { PermissionRequest } from "../permissions/gate.ts";
 import type { AskOutcome } from "../permissions/modeGate.ts";
 
@@ -20,6 +21,8 @@ export interface ExternalGateDeps {
   cwd: string;
   remoteAsk: (req: PermissionRequest, signal?: AbortSignal) => Promise<AskOutcome>;
   getNoQuarter: () => boolean;
+  /** This agent's "bypass permissions" on this computer (bypass.ts), read at each call. */
+  getBypass?: () => boolean;
   /**
    * Folders outside cwd whose reads pass like reads inside it (the host's own folder of
    * files the app sent). Held by reference: the host may add to it later.
@@ -50,8 +53,10 @@ export function makeExternalApprover(deps: ExternalGateDeps): (toolName: string,
     guardSecretReads: true,
     localAsk: async () => "deny",
     getRemote: () => true,
-    getNoQuarter: deps.getNoQuarter,
-    getSkipAllPermissions: noQuarterActive,
+    getNoQuarter: () => deps.getNoQuarter() || deps.getBypass?.() === true,
+    // Launched with --no-quarter, only: the harbor runs other agents in this process, and
+    // a flag raised in one of their sessions says nothing about this one.
+    getSkipAllPermissions: noQuarterAtLaunch,
     remoteAsk: deps.remoteAsk,
     approvalTimeoutMs: deps.approvalTimeoutMs ?? APPROVAL_BACKSTOP_MS,
     blockedWhenRemote: isRemoteUnsafeTool,

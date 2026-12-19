@@ -42,15 +42,27 @@
 import { NO_QUARTER_PRIVACY_MARK, privacyDisabled, setPrivacyDisabled } from "../config/privacyDisabled.ts";
 
 const ENV = "PRIVATEER_NO_QUARTER";
+/** Set while the flag is up because someone raised it in a running session, not at launch. */
+const LIVE_MARK = "PRIVATEER_NO_QUARTER_LIVE";
 
 /** True while the gate is fully lowered for this session. Read live, never cached. */
 export function noQuarterActive(): boolean {
   return process.env[ENV] === "1";
 }
 
+/**
+ * True only when this PROCESS was launched with `--no-quarter`. A harbor runs many agents
+ * in one process, so a flag raised inside one of their sessions is that session's word, not
+ * an answer for the outside agents beside it (external/gate.ts).
+ */
+export function noQuarterAtLaunch(): boolean {
+  return noQuarterActive() && process.env[LIVE_MARK] !== "1";
+}
+
 /** Set the state — in the env, so every copy of this module and every child agrees. Returns the new state. */
 export function setNoQuarter(on: boolean): boolean {
   if (on) {
+    if (!noQuarterActive()) process.env[LIVE_MARK] = "1";
     process.env[ENV] = "1";
     if (!privacyDisabled()) {
       setPrivacyDisabled(true);
@@ -58,6 +70,7 @@ export function setNoQuarter(on: boolean): boolean {
     }
   } else {
     delete process.env[ENV];
+    delete process.env[LIVE_MARK];
     if (process.env[NO_QUARTER_PRIVACY_MARK] === "1") setPrivacyDisabled(false); // clears the mark
   }
   return on;

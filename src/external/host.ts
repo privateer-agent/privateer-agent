@@ -42,6 +42,8 @@ import { clearPresence, takeStopRequest, writePresence } from "./presence.ts";
 import { ExternalTranscript } from "./transcript.ts";
 import { looksLikeOpenClawApprovalError, looksLikeSignInError, openclawApprovalMessage, signInAdvice } from "./signIn.ts";
 import { dataUseLine, externalDataUse, type ExternalDataUse } from "./googlePlan.ts";
+import { SpawnLifetime } from "../remote/spawnLifetime.ts";
+import { bypassOn, onBypassChanged, setBypass } from "./bypass.ts";
 import type { ChildReport, FleetParent } from "../fleet/fleet.ts";
 import { fleetAccess, type FleetAccess } from "../fleet/expose.ts";
 import { sendFileFromDisk } from "../tools/sendFile.ts";
@@ -68,10 +70,9 @@ export interface ExternalSessionOptions extends ExternalHostOptions {
   private?: boolean;
   /** Sent as the first message once someone attaches (a spawn from the app with a task). */
   initialPrompt?: string;
-  /** Stop if nobody attaches within this long (app spawns). */
-  attachGraceMs?: number;
-  /** Stop after this long with nobody attached and nothing running (app spawns). */
-  idleReapMs?: number;
+  /** When it may be stopped without being asked to (app spawns, remote/spawnLifetime.ts).
+   *  `holdMs`: how long an approval or a question waits for someone who left. */
+  limits?: { openGraceMs?: number; idleMs: number; holdMs?: number };
   /** The session ended, for whatever reason. */
   onClosed?: (termId: string) => void;
   /** The closing answer, when there was one (the harbor seals it to the inbox). */
@@ -149,6 +150,15 @@ export const ANTIGRAVITY_GATE_NOTE =
 export function acpGateNote(def: Pick<AgentDef, "name" | "source">): string {
   const who = def.source === "custom" ? `${def.name} is a custom agent added on this computer. Its` : `${def.name}'s`;
   return `${who} own settings decide what it asks about. What it asks comes to you here; anything it doesn't ask about runs without you.`;
+}
+
+/** Follows a message a person sends a Claude Code that is already working. */
+export const MID_TURN_NOTE =
+  "\n\n[Sent from the Privateer app while you were working. The person is waiting: answer this in text first, briefly, then carry on with what you were doing unless the message asks you to stop or change course.]";
+
+/** What the person is told while "bypass permissions" is on for this agent (bypass.ts). */
+export function bypassNote(name: string): string {
+  return `Bypass permissions is on for ${name} on this computer: it runs commands, edits files and uses the network without asking you. Turn it off in the chat's menu.`;
 }
 
 const MAX_RESULT_CHARS = 8000;
@@ -255,11 +265,11 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
   let initialSent = false;
   let lastAnswer = "";
   let turnErrored = false;
-  let lastActive = Date.now();
+  let lifetime: SpawnLifetime | undefined;
   // The training warning last put in the context frame (googlePlan.ts). Asked again
   // after each turn: the person can switch Pi to the Ultra plan mid-session.
   let dataUse: ExternalDataUse | undefined;
-  const sendContext = () => relay?.sendContext({ model: driver?.model, cwd, version: agentVersion(), external: { kind, name, ...(dataUse ? { dataUse } : {}) } });
+  const sendContext = () => relay?.sendContext({ model: driver?.model, cwd, version: agentVersion(), external: { kind, name, bypass: bypassOn(kind), ...(dataUse ? { dataUse } : {}) } });
   const controlsOf = (): AgentControls | null => (isSwitchable(driver) ? driver.controls() : null);
   // The commands and the model/effort switches, as they stand now; re-sent when either changes.
   let controlsSig = "";
@@ -308,7 +318,6 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
   const transcript = new ExternalTranscript();
   let resolveDone!: (code: number) => void;
   const done = new Promise<number>((r) => (resolveDone = r));
-  const timeouts: ReturnType<typeof setTimeout>[] = [];
   const intervals: ReturnType<typeof setInterval>[] = [];
 
   const presence = () => writePresence({
@@ -323,7 +332,8 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
     if (fleetToken) { try { opts.fleet?.drop(fleetToken); } catch { /* gone */ } }
     try { opts.child?.report({ ended: true }); } catch { /* the fleet's problem */ }
     if (why) log(`${DIM}${why}${RESET}`);
-    for (const t of timeouts) clearTimeout(t);
+    offBypass();
+    lifetime?.dispose();
     for (const t of intervals) clearInterval(t);
     const answer = lastAnswer.trim();
     if (answer && opts.onResult) {
@@ -371,31 +381,35 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
   const bridge = new RemoteBridge({
     onPrompt: (text, attachments) => {
       log(`${DIM}⟿ [app] ${text.length > 120 ? text.slice(0, 117) + "…" : text}${RESET}`);
-      lastActive = Date.now();
+      lifetime?.worked();
       const staged = stageAttachments(attachments);
       if (staged.length) log(`${DIM}⟿ [app] ${staged.length} attached file${staged.length === 1 ? "" : "s"} saved in ${attachDir}${RESET}`);
       // A message into a running turn steers it; the closing answer is the one after it.
-      if (!driver?.running) { lastAnswer = ""; turnErrored = false; }
+      const midTurn = driver?.running ?? false;
+      if (!midTurn) { lastAnswer = ""; turnErrored = false; }
       const agentAt = fromAgent.indexOf(text);
       if (agentAt >= 0) fromAgent.splice(agentAt, 1);
-      transcript.addPrompt(text, agentAt >= 0 ? "agent" : undefined);
-      void driver?.prompt(text + attachmentNote(staged));
+      transcript.addPrompt(text, agentAt >= 0 ? "agent" : undefined, midTurn);
+      // Claude Code folds a message into the turn it is on, and left to itself often just
+      // carries on: the person asked "What are you doing?" and heard nothing for 20 minutes.
+      const reply = midTurn && agentAt < 0 && kind === "claude-code" ? MID_TURN_NOTE : "";
+      void driver?.prompt(text + attachmentNote(staged) + reply);
     },
     // Slash commands go to the agent as typed: each agent expands its own (Pi: /skill:,
     // prompt templates and extension commands; Claude Code: its commands and skills).
     onCommand: (text) => {
       log(`${DIM}⟿ [app] ${text}${RESET}`);
-      lastActive = Date.now();
+      lifetime?.worked();
       // /model and /effort are the host's when the agent has those switches.
       const sw = parseSwitchCommand(text);
       if (sw && controlsOf()) { void runSwitch(sw.what, sw.value); return; }
-      transcript.addPrompt(text);
+      transcript.addPrompt(text, undefined, driver?.running ?? false);
       void driver?.prompt(text);
     },
     onInterrupt: () => void driver?.abort(),
     // A turn the app drove finished with the app gone (closed, killed, socket reaped
-    // while the phone slept). File it now instead of at shutdown — an idle-reaped
-    // session can sit for idleReapMs first — and clear it so shutdown doesn't file
+    // while the phone slept). File it now instead of at shutdown — an idle session can
+    // sit for hours first (spawnLifetime.ts) — and clear it so shutdown doesn't file
     // the same answer twice. Only a harbor spawn passes onResult; a session started
     // in a terminal has the terminal.
     onUnwatchedResult: ({ content }) => {
@@ -410,7 +424,7 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
     },
     onControllerAttached: () => {
       attached = true;
-      lastActive = Date.now();
+      lifetime?.attached();
       presence();
       log(`${GREEN}●${RESET} ${name} is being driven from the Privateer app.`);
       // What this session has said so far, as the app's feed: opening it again shows the
@@ -420,7 +434,7 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
       sendContext();
       sendControls(true);
       // What Privateer's approvals cover for this agent, when it is less than every call.
-      const note = (driver as { gateNote?: string } | null)?.gateNote;
+      const note = bypassOn(kind) ? bypassNote(name) : (driver as { gateNote?: string } | null)?.gateNote;
       if (note) bridge.sendNotice(note);
       // A spawn's task, delivered once, THROUGH the bridge so it counts as a driven turn.
       if (!initialSent && opts.initialPrompt?.trim()) {
@@ -430,7 +444,7 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
     },
     onControllerDetached: () => {
       attached = false;
-      lastActive = Date.now();
+      lifetime?.detached();
       presence();
       log(`${DIM}○ The app let go of ${name}.${RESET}`);
     },
@@ -440,12 +454,39 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
     // drops these. Deliberately not the attach handler: presence, the initial prompt
     // and the notices are not re-run.
     onRelayReconnected: () => {
+      lifetime?.presenceUnknown();
       relay?.sendSnapshot(transcript.snapshot(), { full: true, running: driver?.running ?? false });
       sendContext();
       sendControls(true);
     },
     onStatus: (t) => log(`${DIM}⟿ ${t}${RESET}`),
-    ...(opts.child ? { holdApprovals: { onWaiting: (waiting: boolean) => opts.child?.report({ waiting }) } } : {}),
+    ownNoQuarter: true,
+    onAgentBypass: (on) => {
+      try {
+        setBypass(kind, on); // every session of this agent here follows (onBypassChanged)
+      } catch (e) {
+        bridge.sendNotice(`Couldn't save that on this computer: ${(e as Error).message}`);
+        sendContext();
+      }
+    },
+    // Started from the app or by another agent: there is no keyboard here, so a question
+    // asked while the app is closed waits for the person instead of being answered "no".
+    ...(opts.child || opts.limits ? {
+      holdApprovals: { holdMs: opts.limits?.holdMs, onWaiting: (waiting: boolean) => opts.child?.report({ waiting }) },
+      holdQuestionsMs: opts.limits?.holdMs,
+    } : {}),
+  });
+
+  // This agent's "bypass permissions" changed, here or in another of its sessions.
+  let bypassed = bypassOn(kind);
+  const offBypass = onBypassChanged((k, on) => {
+    if (k !== kind || finished) return;
+    if (on) bridge.allowOpenApprovals();
+    if (on !== bypassed) {
+      bypassed = on;
+      log(on ? `${YELLOW}${bypassNote(name)}${RESET}` : `${DIM}${name} asks before acting again.${RESET}`);
+    }
+    sendContext();
   });
 
   // Privateer's gate, pointed at the bridge (external/gate.ts).
@@ -454,6 +495,7 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
     allowedOutsideRoots,
     remoteAsk: bridge.remoteAsk,
     getNoQuarter: bridge.getNoQuarter,
+    getBypass: () => bypassOn(kind),
     onBlocked: (toolName) => log(`${DIM}⛔ ${toolName} blocked${RESET}`),
   });
 
@@ -502,7 +544,7 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
       if (ev.type === "text" && lastAnswer.length < MAX_RESULT_CHARS) lastAnswer += ev.text;
       if (ev.type === "error") { turnErrored = true; log(`${YELLOW}✗ ${ev.error}${RESET}`); }
       if (isTerminal(ev)) {
-        lastActive = Date.now();
+        lifetime?.worked();
         try { opts.child?.report({ running: false, answer: lastAnswer.trim(), failed: ev.type === "error" }); } catch { /* the fleet's problem */ }
         bridge.settleTurn(ev.type === "error" ? ev.error : undefined);
         if (!finished) { presence(); refreshDataUse(); }
@@ -530,7 +572,7 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
       cwd,
       // Read at each start: the person may have shared this agent since.
       private: () => relay?.isPrivate() ?? opts.private === true,
-      ...(confirmed || filesOnly ? {} : { confirm: (title: string, detail: string) => ui.confirm(title, detail, new AbortController().signal) }),
+      ...(confirmed || filesOnly ? {} : { confirm: async (title: string, detail: string) => bypassOn(kind) || ui.confirm(title, detail, new AbortController().signal) }),
       // Its send_file_to_app: through this agent's own bridge, to whoever has it open.
       sendFile: (abs: string) => sendFileFromDisk(bridge, abs),
       ...(filesOnly ? { filesOnly } : {}),
@@ -617,6 +659,7 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
 
   const failStart = async (message: string, signIn?: string, signInAction?: "approve"): Promise<never> => {
     finished = true;
+    offBypass();
     if (fleetToken) { try { opts.fleet?.drop(fleetToken); } catch { /* gone */ } }
     try { await driver?.stop(); } catch { /* never started */ }
     bridge.dispose();
@@ -667,18 +710,18 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
     fromAgent.push(opts.initialPrompt);
     bridge.callbacks.onPrompt(opts.initialPrompt);
   }
-  if (opts.attachGraceMs) {
-    timeouts.push(setTimeout(() => {
-      if (!attached && !initialSent) void shutdown(0, `Nobody opened ${name} from the app, so it was stopped.`);
-    }, opts.attachGraceMs));
-  }
-  if (opts.idleReapMs) {
-    const idle = opts.idleReapMs;
-    intervals.push(setInterval(() => {
-      if (!attached && !(driver?.running ?? false) && Date.now() - lastActive > idle) {
-        void shutdown(0, `${name} sat unused with nobody attached, so it was stopped.`);
-      }
-    }, Math.min(60_000, idle)));
+  if (opts.limits) {
+    lifetime = new SpawnLifetime({
+      running: () => driver?.running ?? false,
+      ...(opts.child ? {} : { openGraceMs: opts.limits.openGraceMs }),
+      idleMs: opts.limits.idleMs,
+      stop: (why) => void shutdown(0, why === "never-opened"
+        ? `Nobody opened ${name} from the app, so it was stopped.`
+        : `${name} sat unused with nobody attached, so it was stopped.`),
+    });
+    if (attached) lifetime.attached();
+    else if (initialSent) lifetime.worked();
+    lifetime.start();
   }
 
   return {

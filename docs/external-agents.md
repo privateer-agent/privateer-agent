@@ -126,8 +126,19 @@ nobody can drop or swap it in transit (`tests/taskSpawn.test.ts`). The harbor st
   `outside_agents_list`). The chat's harbor menu lists the installed ones; the spawn sheet
   lists all, the missing ones dimmed with their install hint. A harbor older than the frame
   says nothing, and the app offers the four built-ins as before. Not sent by hosted Harbor.
-- **Lifetime.** Stopped if nobody opens it within 3 minutes, or after 30 idle minutes with
-  nobody attached. No fixed cap otherwise. Its closing answer is sealed to the account's
+- **A message into a running turn** joins it (Claude Code folds it in between two steps).
+  The transcript marks it `midTurn`, because the app otherwise reads a prompt as the end of
+  the turn before it and reports "finished without writing a reply" while the agent works.
+  A person's message to a busy Claude Code also carries `MID_TURN_NOTE` (host.ts), which asks
+  for a short answer first: left alone it often carries on without one.
+- **Lifetime** (`src/remote/spawnLifetime.ts`, Privateer agents too). People close the app
+  while an agent works and come back later, so one that was opened or given work is never
+  stopped while a turn runs or someone is attached. It is stopped after 6 hours unused with
+  nobody attached (30 minutes on a hosted Harbor), or after 3 minutes if nobody ever opened
+  it and it was given nothing. Time the computer spent asleep doesn't count. An approval or
+  a question asked while the app is closed waits just as long, with a push, instead of being
+  answered "no". `context.keepsRunning` tells the app not to replace a Privateer agent for
+  its age (before 1.3.0 they were stopped 30 minutes after they started). Its closing answer is sealed to the account's
   outbox, like any spawn's result.
 - **First prompt.** A task given at spawn is sent when the app first attaches. A chat that
   switches to an outside agent does not send it the chat so far: that would hand the

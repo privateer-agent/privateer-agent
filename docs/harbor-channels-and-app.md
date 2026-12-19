@@ -300,6 +300,15 @@ needs the desktop's own "Start Autopilot from my phone" switch (off by default),
 only the person at that computer can turn on. The tab answers with `{type:"autopilot",
 event}` frames (state, hold, hold-settled, step, refused), never screenshots.
 
+`copilot_open {id, mode, cwd?, model?, sig, ts}` (2026-12-17) asks a HARBOR for an agent
+with Copilot on, for a phone that picked the computer and has no agent there. Signed and
+strict like `autopilot start`. The harbor passes it whole to the Privateer desktop app over
+its own socket (`src/harbor/desktopLink.ts`; the app holds a `desktop`/`wait` request open),
+and the app verifies the signature again (`src/remote/copilotOpen.ts`, its own replay
+watermark) before it opens, shares and arms an agent. Answered with `copilot_opened {id, ok,
+termId, label}` or `{id, ok: false, reason}`. `copilot_status {app, allowed, screenControl}`
+says beforehand whether it can work: pushed on attach and on every change, and on request.
+
 **Prompts, commands and picker answers (2026-12-09).** The app signs `prompt`
 (`{text}`), `command` (`{text}`, strict) and `select_response` (`{id, value}`). A
 terminal accepts them unsigned only until the first signed one verifies; that sets

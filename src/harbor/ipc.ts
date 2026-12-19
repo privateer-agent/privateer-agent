@@ -44,7 +44,11 @@ export type IpcRequest =
   // An agent starting, listing, messaging or stopping agents of its own (fleet/fleet.ts).
   // `token` is the one the harbor gave that agent; `register` (no token) is how an agent
   // that isn't one of the harbor's own (a desktop window, a terminal) gets one.
-  | { cmd: "fleet"; token?: string; op: string; args?: unknown };
+  | { cmd: "fleet"; token?: string; op: string; args?: unknown }
+  // The Privateer desktop app on this computer (desktopLink.ts): `wait` is held open until
+  // the phone asks for Copilot (asked with waitOnHarbor, never sendToHarbor), `answer`
+  // says how that went.
+  | { cmd: "desktop"; op: "wait" | "answer"; state?: unknown; id?: unknown; result?: unknown };
 
 /**
  * Why a harbor isn't on the relay, as a code rather than a sentence.
@@ -102,7 +106,8 @@ export interface IpcResponse {
   data?: unknown;
 }
 
-export type IpcHandler = (req: IpcRequest) => Promise<IpcResponse> | IpcResponse;
+/** `gone` fires when the caller's connection closes before it was answered. */
+export type IpcHandler = (req: IpcRequest, gone: AbortSignal) => Promise<IpcResponse> | IpcResponse;
 
 // Probe whether a LIVE process is listening on the socket at `path`. Used as the
 // single-instance test: a successful connect (or a slow-to-answer one) means a real
@@ -136,6 +141,8 @@ export function startIpcServer(handler: IpcHandler): Promise<Server> {
   const build = (): Server =>
     createServer((sock: Socket) => {
       let buf = "";
+      const gone = new AbortController();
+      sock.on("close", () => gone.abort());
       sock.on("data", (chunk) => {
         buf += chunk.toString("utf8");
         const nl = buf.indexOf("\n");
@@ -144,7 +151,7 @@ export function startIpcServer(handler: IpcHandler): Promise<Server> {
         void (async () => {
           let res: IpcResponse;
           try {
-            res = await handler(JSON.parse(line) as IpcRequest);
+            res = await handler(JSON.parse(line) as IpcRequest, gone.signal);
           } catch (err) {
             res = { ok: false, message: err instanceof Error ? err.message : String(err) };
           }
@@ -220,6 +227,37 @@ export function sendToHarbor(req: IpcRequest, timeoutMs = 5_000): Promise<IpcRes
       // ECONNREFUSED means a stale socket file with no listener behind it.
       if (err.code === "ENOENT" || err.code === "ECONNREFUSED") reject(new HarborNotRunningError());
       else reject(err);
+    });
+  });
+}
+
+/**
+ * A request the harbor answers only when it has something to say (`desktop` / `wait`).
+ *
+ * Unlike sendToHarbor it does NOT end its side after writing. Node closes a server's
+ * side as soon as the client's ends, so an answer that comes later than that is thrown
+ * away; and held open both ways, the harbor knows the moment this process is gone.
+ * Resolves null when `signal` aborts; rejects when there is no harbor or it went away.
+ */
+export function waitOnHarbor(req: IpcRequest, signal?: AbortSignal): Promise<IpcResponse | null> {
+  const path = harborSocketPath();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { resolve(null); return; }
+    if (!isWindows && !existsSync(path)) { reject(new HarborNotRunningError()); return; }
+    const sock = createConnection(path);
+    let buf = "";
+    const stop = () => { resolve(null); sock.destroy(); };
+    signal?.addEventListener("abort", stop, { once: true });
+    const done = () => signal?.removeEventListener("abort", stop);
+    sock.on("connect", () => sock.write(JSON.stringify(req) + "\n"));
+    sock.on("data", (chunk) => { buf += chunk.toString("utf8"); });
+    sock.on("end", () => {
+      done();
+      try { resolve(JSON.parse(buf.trim()) as IpcResponse); } catch { reject(new Error("the harbor went away")); }
+    });
+    sock.on("error", (err: NodeJS.ErrnoException) => {
+      done();
+      reject(err.code === "ENOENT" || err.code === "ECONNREFUSED" ? new HarborNotRunningError() : err);
     });
   });
 }

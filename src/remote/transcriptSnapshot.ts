@@ -26,6 +26,12 @@ export interface SnapshotEntry {
   tool?: SnapshotTool;
   // On a `you` entry: another agent said it, not a person (see markAgentPrompts).
   from?: "agent";
+  // On a `you` entry: sent while a turn was already running, so it joined that turn
+  // instead of starting one. A snapshot carries no turn markers and the app reads a
+  // prompt as the end of the turn before it: unmarked, another agent's message to a busy
+  // agent cut the person's own question off from its answer, and the chat said it
+  // "finished without writing a reply" while the work went on (2026-12-17).
+  midTurn?: boolean;
 }
 
 // How much of a tool's output a tool entry's `text` line repeats (the whole is on `tool`).
@@ -57,6 +63,9 @@ function partsText(content: unknown): string {
 export function transcriptSnapshot(entries: readonly any[]): SnapshotEntry[] {
   const out: SnapshotEntry[] = [];
   const toolAt = new Map<string, number>();
+  // The model still owed an answer (the last message was a prompt, a tool's result, or
+  // an answer that called a tool), so a prompt here joined the turn (SnapshotEntry.midTurn).
+  let midTurn = false;
   for (const e of entries) {
     if (e?.type === "compaction") {
       out.length = 0; // what came before is no longer the conversation the agent has
@@ -69,7 +78,8 @@ export function transcriptSnapshot(entries: readonly any[]): SnapshotEntry[] {
     switch (m?.role) {
       case "user": {
         const text = partsText(m.content).trim();
-        if (text) out.push({ kind: "you", text });
+        if (text) out.push({ kind: "you", text, ...(midTurn ? { midTurn: true } : {}) });
+        midTurn = true;
         break;
       }
       case "assistant": {
@@ -87,12 +97,14 @@ export function transcriptSnapshot(entries: readonly any[]): SnapshotEntry[] {
             });
           }
         }
+        midTurn = m.stopReason === "toolUse";
         if (m.stopReason === "error" && typeof m.errorMessage === "string" && m.errorMessage) {
           out.push({ kind: "notice", text: `⚠ ${m.errorMessage}` });
         }
         break;
       }
       case "toolResult": {
+        midTurn = true;
         const at = toolAt.get(String(m.toolCallId));
         const text = partsText(m.content);
         if (at === undefined) break; // a result whose call was compacted away

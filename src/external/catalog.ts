@@ -22,6 +22,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { dirname, join } from "node:path";
 import { globalDir } from "../config/paths.ts";
 import { findOnPath } from "./command.ts";
+import { setBypass } from "./bypass.ts";
 
 export { findOnPath };
 
@@ -204,6 +205,7 @@ export function saveCustomAgent(input: CustomAgentInput, path = customAgentsPath
   const next = replaced ? cur.agents.map((a) => (a.kind === v.def.kind ? v.def : a)) : [...cur.agents, v.def];
   if (next.length > MAX_CUSTOM) return { ok: false, error: `at most ${MAX_CUSTOM} custom agents` };
   writeCustomAgents(next, path);
+  forgetBypass(v.def.kind, path);
   return { ok: true, def: v.def, replaced };
 }
 
@@ -213,7 +215,14 @@ export function removeCustomAgent(id: string, path = customAgentsPath()): boolea
   const next = cur.agents.filter((a) => a.kind !== id.toLowerCase());
   if (next.length === cur.agents.length) return false;
   writeCustomAgents(next, path);
+  forgetBypass(id.toLowerCase(), path);
   return true;
+}
+
+/** "Works without asking" was said about the old command line, not whatever takes its id next. */
+function forgetBypass(kind: string, path: string): void {
+  if (path !== customAgentsPath()) return;
+  try { setBypass(kind, false); } catch { /* not an id it could have been said about */ }
 }
 
 // ── lookup ────────────────────────────────────────────────────────────────────

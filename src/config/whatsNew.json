@@ -1,7 +1,11 @@
 {
   "$comment": "The banner's What's New list, newest first: the two to four things a returning user should notice, not a changelog. `reviewedFor` is the release this list was last looked at for. A release can't ship until it equals package.json's version (scripts/check-whats-new.mjs, run by `npm test` and by release.yml before anything builds), so every release, patches included, is a deliberate look at this list. If nothing new is worth a line, bumping `reviewedFor` alone is the answer. `since` is the release an entry arrived in. `cmd` is shown in the accent colour.",
-  "reviewedFor": "1.2.0",
+  "reviewedFor": "1.3.0",
   "items": [
+    {
+      "text": "Agents you start from the app keep working when you close it, and one waiting on an approval waits for you",
+      "since": "1.3.0"
+    },
     {
       "text": "Ask any chat in the app for agents on this computer (\"spawn 3 Claude Code agents\"): each gets its own session, and starts once you say yes",
       "since": "1.2.0"
@@ -13,11 +17,6 @@
     {
       "text": "Screen control finds buttons and fields by name and reads web pages, so it works faster with fewer screenshots",
       "since": "1.1.0"
-    },
-    {
-      "text": "/login is now a menu: sign in to your Privateer account, use a subscription you already have, or add your own API key",
-      "cmd": "/login",
-      "since": "1.0.1"
     }
   ]
 }

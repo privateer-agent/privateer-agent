@@ -12,7 +12,7 @@
 // an answer.
 
 import { randomUUID } from "node:crypto";
-import { noQuarterActive, setNoQuarter } from "../permissions/noQuarter.ts";
+import { noQuarterActive, noQuarterAtLaunch, setNoQuarter } from "../permissions/noQuarter.ts";
 // Pure env-var accessors (see config/privacyDisabled.ts) — no Pi, no node builtins,
 // so this stays safe to import from the bridge, which boot-ordered code reaches.
 import { onPrivacyDisabledChange, privacyDisabled, setPrivacyDisabled } from "../config/privacyDisabled.ts";
@@ -216,7 +216,8 @@ export interface RemoteBridgeConfig {
   // A file finished transferring down from the app. The owner registers it (e.g. into
   // an AttachmentStore) so the save_attachment tool can persist it.
   onAttachment?: (file: RemoteAttachment) => void;
-  // An agent another agent started (fleet/fleet.ts): it runs before anyone opens it, so
+  // An agent on a Harbor, started from the app or by another agent: nobody is at its
+  // keyboard, and the app is often closed while it works, so
   // an approval asked with nobody attached is HELD (sent when someone attaches, with a
   // content-free push meanwhile) instead of denied, and a controller leaving doesn't deny
   // what is open. Still fail-closed: nothing is ever approved without an answer, and a
@@ -226,6 +227,13 @@ export interface RemoteBridgeConfig {
     // Approvals are waiting (or no longer are), for the agent's status.
     onWaiting?: (waiting: boolean) => void;
   };
+  // An outside agent's bridge: no-quarter raised here is this session's alone, never the
+  // process's, which in a harbor is every other agent's too (and the privacy filter's).
+  ownNoQuarter?: boolean;
+  // The app's "bypass permissions" for this outside agent (external/bypass.ts).
+  onAgentBypass?: (on: boolean) => void;
+  // How long a question outlives the app going away (questionGraceMs when absent).
+  holdQuestionsMs?: number;
 }
 
 const approvalHoldMs = (): number => Number(process.env.PRIVATEER_APPROVAL_HOLD_MS) || 60 * 60_000;
@@ -241,7 +249,7 @@ const approvalTimeoutMs = (): number => Number(process.env.PRIVATEER_APPROVAL_TI
 export class RemoteBridge {
   private relay?: RelayLike;
   private remote = false;
-  private noQuarter = noQuarterActive();
+  private noQuarter = false;
   private readonly pending = new Map<string, (d: AskOutcome) => void>();
   // Every open approval's request, re-sent (same id; the app dedupes) to a controller
   // that attaches and after our own socket reconnects.
@@ -381,6 +389,8 @@ export class RemoteBridge {
     // The outside agents a machine can start are the harbor's to list.
     onOutsideAgentsList: () => {},
     onHarnessSignInRequest: () => {},
+    onCopilotOpen: () => {}, // the harbor's: a terminal has no desktop app to ask
+    onCopilotStatus: () => {},
     onChannelsSave: () => {},
     onChannelsRemove: () => {},
     // MCP connectors, like channels, are managed on the harbor (the host that runs the
@@ -432,9 +442,10 @@ export class RemoteBridge {
       if (resolve) resolve(result);
     },
     onFilesSearch: (id, query) => this.cfg.onFilesSearch?.(id, query),
+    onAgentBypass: (on) => this.cfg.onAgentBypass?.(on),
     onNoQuarter: (on) => {
       this.noQuarter = on;
-      setNoQuarter(on);
+      if (!this.cfg.ownNoQuarter) setNoQuarter(on);
       this.relay?.sendNoQuarter(on); // echo the ack back so the app's toggle syncs
     },
     // The app's privacy switch. It writes the SAME state `/privacy off` writes — the
@@ -452,7 +463,7 @@ export class RemoteBridge {
       if (!changed) this.relay?.sendPrivacy?.(off);
     },
     onControllerAttached: () => {
-      if (this.noQuarter || noQuarterActive()) {
+      if (this.getNoQuarter()) {
         this.relay?.sendNoQuarter(true);
       }
       // Resync the privacy switch the same way, and for a sharper reason: the filter
@@ -508,7 +519,12 @@ export class RemoteBridge {
   // holdApprovals: always remote. There is no keyboard here, and an approval asked while
   // nobody is attached waits for them rather than going to a local prompt that denies.
   getRemote = (): boolean => this.remote || !!this.cfg.holdApprovals;
-  getNoQuarter = (): boolean => this.noQuarter || noQuarterActive();
+  getNoQuarter = (): boolean => this.noQuarter || (this.cfg.ownNoQuarter ? noQuarterAtLaunch() : noQuarterActive());
+
+  /** Allow everything waiting on the person: they just turned asking off. */
+  allowOpenApprovals(): void {
+    for (const settle of [...this.pending.values()]) settle("allow");
+  }
 
   /** True while the privacy filter is disabled for this session (`/privacy off`). */
   getPrivacyDisabled = (): boolean => privacyDisabled();
@@ -939,7 +955,7 @@ export class RemoteBridge {
     this.questionGrace = setTimeout(() => {
       this.questionGrace = undefined;
       for (const q of [...this.pendingSelects.values(), ...this.pendingInputs.values()]) q.resolve(null);
-    }, questionGraceMs());
+    }, this.cfg.holdQuestionsMs ?? questionGraceMs());
     this.questionGrace.unref?.();
   }
 

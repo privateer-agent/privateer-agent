@@ -83,6 +83,7 @@ async function turn(text) {
     out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "hmm" } }, parent_tool_use_id: null, session_id: session });
     // A subagent's prose must not reach the app's transcript.
     out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "SUBAGENT" } }, parent_tool_use_id: "toolu_x", session_id: session });
+    out({ type: "assistant", message: { model: "claude-small-1", role: "assistant", content: [{ type: "text", text: "SUBAGENT" }] }, parent_tool_use_id: "toolu_x", session_id: session });
     streamText("Hi there");
     result();
   } else if (text.startsWith("tool:")) {
