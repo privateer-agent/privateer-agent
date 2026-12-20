@@ -19,15 +19,15 @@ export default function privateerVision(pi: any): void {
   pi.on("context", async (event: any, ctx: any) => {
     // Old screenshots go first, for every model: they cost a description each here, and
     // an upload each for a model that can see.
-    const kept = trimScreenHistory(event.messages);
+    // This is also where the pictures come in: the conversation holds only their numbers.
+    const model = ctx?.model;
+    const registry = ctx?.modelRegistry;
+    const delegate = model && registry ? pickVisionDelegate(model, registry) : undefined;
+    const kept = trimScreenHistory(event.messages, { describe: !!delegate });
     // Then the screen Copilot attached to what they said becomes a look already taken.
     const trimmed = looksTaken(kept ?? event.messages) ?? kept;
     const current = trimmed ?? event.messages;
     const unchanged = trimmed ? { messages: trimmed } : undefined;
-    const model = ctx?.model;
-    const registry = ctx?.modelRegistry;
-    if (!model || !registry) return unchanged;
-    const delegate = pickVisionDelegate(model, registry);
     if (!delegate) return unchanged;
 
     const currentSpec = `${model.provider}/${model.id}`;

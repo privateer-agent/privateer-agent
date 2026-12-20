@@ -157,7 +157,7 @@ export type HelperRequest =
   | KeyRequest;
 
 /** What a helper can do beyond protocol v1. An old helper answers `hello` with "unknown op". */
-export type HelperFeature = "jpeg" | "exclude" | "glide" | "elements" | "inspect" | "watch" | "pointer_at" | "texts" | "open" | "menu" | "paths" | "aside" | "reveal" | "follow" | "windows" | "browser" | "exclude_pids";
+export type HelperFeature = "jpeg" | "exclude" | "glide" | "elements" | "inspect" | "watch" | "pointer_at" | "texts" | "open" | "menu" | "paths" | "aside" | "reveal" | "follow" | "windows" | "browser" | "exclude_pids" | "small";
 
 /** One open window. x, y, w, h are display-local DEVICE pixels. */
 export interface WindowInfo {
@@ -297,7 +297,7 @@ export interface CaptureResult {
   data: string;
   width: number;
   height: number;
-  /** base64 PNG at the requested preview size, when one was asked for and produced. */
+  /** base64 at the requested preview size, when one was asked for and produced: PNG, or JPEG if that was asked for. */
   preview?: string;
 }
 
@@ -640,7 +640,7 @@ class HelperConnection {
   async capture(
     plan: CapturePlan,
     preview?: { width: number; height: number },
-    extra?: { format?: "png" | "jpeg"; quality?: number; excludeWindows?: number[]; excludePids?: number[] },
+    extra?: { format?: "png" | "jpeg"; quality?: number; previewFormat?: "jpeg"; excludeWindows?: number[]; excludePids?: number[] },
   ): Promise<CaptureResult> {
     return this.call<CaptureResult>({
       op: "capture",
@@ -650,6 +650,7 @@ class HelperConnection {
       ...(preview ? { previewWidth: preview.width, previewHeight: preview.height } : {}),
       ...(extra?.format ? { format: extra.format } : {}),
       ...(extra?.quality ? { quality: extra.quality } : {}),
+      ...(preview && extra?.previewFormat ? { previewFormat: extra.previewFormat } : {}),
       ...(extra?.excludeWindows?.length ? { excludeWindows: extra.excludeWindows } : {}),
       ...(extra?.excludePids?.length ? { excludePids: extra.excludePids } : {}),
     });
@@ -811,7 +812,7 @@ export class ComputerHelper {
   capture(
     plan: CapturePlan,
     preview?: { width: number; height: number },
-    extra?: { format?: "png" | "jpeg"; quality?: number; excludeWindows?: number[]; excludePids?: number[] },
+    extra?: { format?: "png" | "jpeg"; quality?: number; previewFormat?: "jpeg"; excludeWindows?: number[]; excludePids?: number[] },
   ): Promise<CaptureResult> {
     return this.conn.capture(plan, preview, extra);
   }

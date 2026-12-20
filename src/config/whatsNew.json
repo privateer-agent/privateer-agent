@@ -1,7 +1,11 @@
 {
   "$comment": "The banner's What's New list, newest first: the two to four things a returning user should notice, not a changelog. `reviewedFor` is the release this list was last looked at for. A release can't ship until it equals package.json's version (scripts/check-whats-new.mjs, run by `npm test` and by release.yml before anything builds), so every release, patches included, is a deliberate look at this list. If nothing new is worth a line, bumping `reviewedFor` alone is the answer. `since` is the release an entry arrived in. `cmd` is shown in the accent colour.",
-  "reviewedFor": "1.4.0",
+  "reviewedFor": "1.5.0",
   "items": [
+    {
+      "text": "Copilot understands your screen better: it compares the last few screens and sees what each step changed. Its screenshots are never saved",
+      "since": "1.5.0"
+    },
     {
       "text": "Copilot is quicker: it starts each step while the model is still writing the next, and stops when the task is done",
       "since": "1.4.0"
@@ -13,10 +17,6 @@
     {
       "text": "Ask any chat in the app for agents on this computer (\"spawn 3 Claude Code agents\"): each gets its own session, and starts once you say yes",
       "since": "1.2.0"
-    },
-    {
-      "text": "Pictures you attach from the app now reach the model, not just their file name",
-      "since": "1.1.0"
     }
   ]
 }

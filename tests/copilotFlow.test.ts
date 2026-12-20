@@ -8,8 +8,9 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HELPER_PATH_ENV } from "../src/computer/helper.ts";
-import { findByName, fingerprint, isReadable, stillThere, ticks } from "../src/computer/reading.ts";
-import { GLANCE_TYPE, GONE, KEEP_PICTURES, looksTaken, trimScreenHistory } from "../src/computer/screenHistory.ts";
+import { findByName, fingerprint, isReadable, screenChanges, stillThere, ticks } from "../src/computer/reading.ts";
+import { GLANCE_TYPE, GONE, KEEP_EARLIER, KEEP_PICTURES, looksTaken, trimScreenHistory } from "../src/computer/screenHistory.ts";
+import { keptScreen, marked, MOST_KEPT, ScreenMemory, unmark } from "../src/computer/screenMemory.ts";
 import { AutopilotController } from "../src/computer/autopilot.ts";
 import { assessAction } from "../src/computer/consequence.ts";
 import { makeComputerTools, mayRunEarly } from "../src/tools/computer.ts";
@@ -39,14 +40,14 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   const r = JSON.parse(line); log(r);
   const ok = (o) => process.stdout.write(JSON.stringify({ id: r.id, ok: true, ...o }) + "\\n");
   const no = (error) => process.stdout.write(JSON.stringify({ id: r.id, ok: false, error }) + "\\n");
-  if (r.op === "hello") return ok({ version: 3, features: ["jpeg", "exclude", "glide", "elements", "inspect", "watch", "texts", "open", "menu", "paths", "aside", "reveal", "follow", ...(process.env.FAKE_NO_WINDOWS ? [] : ["windows"]), ...(process.env.FAKE_OLD ? [] : ["exclude_pids"])] });
+  if (r.op === "hello") return ok({ version: 3, features: ["jpeg", "exclude", "glide", "elements", "inspect", "watch", "texts", "open", "menu", "paths", "aside", "reveal", "follow", ...(process.env.FAKE_SMALL ? ["small"] : []), ...(process.env.FAKE_NO_WINDOWS ? [] : ["windows"]), ...(process.env.FAKE_OLD ? [] : ["exclude_pids"])] });
   if (r.op === "follow") { ok({ following: r.on }); if (r.on) process.stdout.write(JSON.stringify({ event: "window", win: 7, pid: 4242, x: 10, y: 20, w: 800, h: 600, shown: true }) + "\\n"); return; }
   if (r.op === "displays") return ok({ displays: [{ id: "1", label: "D", width: 1280, height: 720, scale: 1, originX: 0, originY: 0, primary: true }] });
   if (r.op === "grants") return ok({ grants: { screen: true, input: true, secureInput: false, frontmostPid: covering ? Number(process.env.FAKE_COVERING) : 4242 } });
   if (r.op === "aside") { covering = false; return ok({ aside: true }); }
   if (r.op === "reveal") { shown = screen === "list" && r.name === "Archive"; return ok({ found: shown }); }
   if (r.op === "capture" && process.env.FAKE_SLOW) return setTimeout(() => ok({ mimeType: "image/jpeg", data: "LATE", width: r.targetWidth, height: r.targetHeight }), 2800);
-  if (r.op === "capture") return ok({ mimeType: "image/jpeg", data: "PIC-" + screen + "-" + text, width: r.targetWidth, height: r.targetHeight });
+  if (r.op === "capture") return ok({ mimeType: "image/jpeg", data: "PIC-" + screen + "-" + text, width: r.targetWidth, height: r.targetHeight, ...(r.previewFormat === "jpeg" ? { preview: "small-" + screen + "-" + text } : {}) });
   if (r.op === "elements") return ok({ elements: now(), window: screen, app: app(), ...(r.texts ? { texts: screen === "saved" ? [{ text: "All changes saved to this computer", x: 10, y: 60, w: 300, h: 16 }] : [{ text: "Welcome to the pretend notes app, which has some words in it", x: 10, y: 600, w: 300, h: 16 }, ...(process.env.FAKE_TICK ? [{ text: "Playing " + tick++, x: 10, y: 640, w: process.env.FAKE_TICK === "grows" ? tick : 80, h: 16 }] : []), ...(process.env.FAKE_TICK === "grows" ? Array.from({ length: tick }, (_, i) => ({ text: "row " + i, x: 10, y: 660 + i, w: 80, h: 1 })) : [])] } : {}) });
   if (r.op === "inspect") { const e = r.focused ? now().find((x) => x.focused) : hit(r.x, r.y); return ok({ target: { ...(e ? { role: e.role, label: e.label } : {}), app: app() } }); }
   if (r.op === "open") { if (r.path) { go("list"); return ok({ app: app() }); } if (r.app !== "Notes") return no("no app called that"); go("list"); return ok({ app: app() }); }
@@ -96,6 +97,12 @@ async function withApp(fn: (use: (args: any, ctx?: any) => Promise<any>, look: (
     rmSync(dir, { recursive: true, force: true });
   }
 }
+/** The pictures the model is sent for this answer. The answer itself only has their numbers. */
+const pics = (r: any): any[] => {
+  assert.equal(r.content.some((b: any) => b.type === "image"), false, "no picture is ever in the conversation");
+  const msg = { role: "toolResult", toolName: "computer_control", content: r.content };
+  return (trimScreenHistory([msg]) ?? [msg])[0].content.filter((b: any) => b.type === "image");
+};
 const said = (r: any) => r.content.filter((b: any) => b.type === "text").map((b: any) => b.text).join("\n");
 
 test("one call carries a task across four screens, with no look in between", () =>
@@ -110,7 +117,7 @@ test("one call carries a task across four screens, with no look in between", () 
     ] });
     assert.match(said(r), /6\. "all changes saved" is on screen/);
     assert.equal(log().filter((l) => l.op === "capture").length, 1, "only the look at the end takes a picture");
-    assert.equal(r.content.filter((b: any) => b.type === "image").length, 1);
+    assert.equal(pics(r).length, 1);
     assert.match(said(r), /"Open note"/, "and it shows the screen that resulted");
   }));
 
@@ -125,7 +132,7 @@ test("a name that isn't there, and one that is greyed out, say so and show the s
   withApp(async (use) => {
     const r = await use({ actions: [{ action: "open", text: "Notes" }, { action: "click", label: "Locked" }] });
     assert.match(said(r), /"Locked" is in Notes \("list"\) but greyed out/);
-    assert.equal(r.content.filter((b: any) => b.type === "image").length, 1);
+    assert.equal(pics(r).length, 1);
   }));
 
 test("an element number is refused once something else is in its place", () =>
@@ -142,29 +149,29 @@ test("a text-only model reads the window itself: no picture, nothing to describe
   withApp(async (use, look) => {
     await use({ action: "open", text: "Notes" }, READS);
     const r = await look({}, READS);
-    assert.equal(r.content.some((b: any) => b.type === "image"), false);
+    assert.equal((pics(r).length > 0), false);
     assert.match(said(r), /On display 1 in "Notes", window "list", read as text/);
     assert.match(said(r), /\[1\] Button "New Note" @50,20/);
     assert.match(said(r), /"Welcome to the pretend notes app/);
     const p = await look({ picture: true }, READS);
-    assert.equal(p.content.filter((b: any) => b.type === "image").length, 1, "it can still ask for the picture");
+    assert.equal(pics(p).length, 1, "it can still ask for the picture");
   }));
 
 test("nothing with words in it falls back to the picture", () =>
   withApp(async (_use, look) => {
     // The desktop has one control and 60 characters of text: not enough to work from.
     const r = await look({}, READS);
-    assert.equal(r.content.filter((b: any) => b.type === "image").length, 1);
+    assert.equal(pics(r).length, 1);
   }));
 
 test("a screen that didn't change isn't sent twice", () =>
   withApp(async (use, look) => {
     await look({});
     const r = await use({ action: "wait", ms: 0 });
-    assert.equal(r.content.some((b: any) => b.type === "image"), false);
+    assert.equal((pics(r).length > 0), false);
     assert.match(said(r), /exactly as it did in the last screenshot/);
     assert.match(said(r), /same as in the last list/);
-    assert.equal((await look({})).content.filter((b: any) => b.type === "image").length, 1, "asking outright always shows it");
+    assert.equal(pics(await look({})).length, 1, "asking outright always shows it");
   }));
 
 test("a clock on screen doesn't hold every step up, and a screen still filling in does", async () => {
@@ -288,6 +295,108 @@ test("old screens leave the request, the newest stay, and the originals are unto
   const two = trimScreenHistory([on2, ...msgs])!.flatMap((m) => m.content);
   assert.deepEqual(two.filter((b: any) => b.type === "image").map((b: any) => b.data), ["second", "p5"]);
 });
+
+// ─── Earlier screens, and what is different ─────────────────────────────────
+
+const SMALL = (fn: Parameters<typeof withApp>[0]) => withEnv({ FAKE_SMALL: "1" }, () => withApp(fn));
+const sentFor = (...results: any[]) => {
+  const msgs = results.map((r) => ({ role: "toolResult", toolName: "computer_control", content: r.content }));
+  return (trimScreenHistory(msgs) ?? msgs).map((m) => m.content.map((b: any) => (b.type === "image" ? `<${b.data}>` : b.text)).join("\n"));
+};
+
+test("the model gets the screens that led here, small and in order, and the newest whole", () =>
+  SMALL(async (use) => {
+    const a = await use({ action: "open", text: "Notes" });
+    const b = await use({ action: "click", label: "New Note" });
+    const c = await use({ action: "type", text: "milk" });
+    const [one, two, three] = sentFor(a, b, c);
+    assert.match(one, /An earlier screen of display 1\. Smaller, and only to compare.*\n<small-list->/);
+    assert.match(two, /The screen of display 1 just before the newest\..*\n<PIC-editor->/, "the one just before is whole too: small changes are lost in a small picture");
+    assert.match(three, /<PIC-editor-milk>/);
+    assert.doesNotMatch(one + two, /<PIC-list|Give every coordinate/, "nothing to aim by on an old screen");
+    assert.doesNotMatch(one + two + three, /\[picture /, "the numbers are ours, not the model's");
+    assert.match(three, /Changed: TextArea "Body" now holds "milk"\./);
+    assert.match(two, /New in the window: .*Button "Done"/);
+  }));
+
+test("screens are let go several at a time, oldest first, and a session holds only so many", () => {
+  const mem = new ScreenMemory();
+  const msgs = Array.from({ length: 30 }, (_, i) => ({ role: "toolResult", toolName: "computer_control", content: [{ type: "text", text: marked("Screenshot of display 1 (D), 1×1.", mem.keep("1", { data: `p${i}`, mimeType: "image/jpeg", small: { data: `s${i}`, mimeType: "image/jpeg" } })) }] }));
+  const at = (n: number) => trimScreenHistory(msgs.slice(0, n))!.flatMap((m) => m.content).filter((b: any) => b.type === "image").map((b: any) => b.data);
+  const ids = msgs.map((m) => unmark(m.content[0].text).id);
+  assert.equal(ids.filter((id) => keptScreen(id)).length, MOST_KEPT);
+  let firsts = 0, was = "";
+  for (let n = 24; n <= 30; n++) {
+    const p = at(n);
+    assert.equal(p.at(-1), `p${n - 1}`);
+    assert.ok(p.length - 1 >= KEEP_EARLIER[0] && p.length - 1 <= KEEP_EARLIER[1], `${n}: ${p}`);
+    assert.deepEqual(p.slice(0, -1), Array.from({ length: p.length - 1 }, (_, i) => `${i === p.length - 2 ? "p" : "s"}${n - p.length + i}`));
+    if (p[0] !== was) firsts++;
+    was = p[0];
+  }
+  assert.ok(firsts <= 3, "the oldest one sent stays the same for several steps");
+  assert.match(JSON.stringify(trimScreenHistory(msgs)![0]), /older view of the screen was here/);
+  // Put into words for a model that can't see: those already described, and few.
+  assert.deepEqual(trimScreenHistory(msgs, { describe: true })!.flatMap((m) => m.content).filter((b: any) => b.type === "image").map((b: any) => b.data), ["p27", "p28", "p29"]);
+  mem.forget();
+  assert.equal(ids.some((id) => keptScreen(id)), false);
+  assert.equal(at(30).length, 0);
+});
+
+test("the newest picture of a second screen outlives many of the first", () => {
+  const mem = new ScreenMemory();
+  const other = mem.keep("2", { data: "two", mimeType: "image/jpeg" });
+  for (let i = 0; i < 40; i++) mem.keep("1", { data: `${i}`, mimeType: "image/jpeg" });
+  assert.equal(keptScreen(other)?.data, "two");
+  mem.forget();
+});
+
+test("a call of several steps shows the screens between them", () =>
+  SMALL(async (use, _l, _ap, log) => {
+    const r = await use({ actions: [{ action: "open", text: "Notes" }, { action: "wait", ms: 60 }, { action: "click", label: "New Note" }, { action: "wait", ms: 60 }, { action: "type", text: "eggs" }] });
+    const [sent] = sentFor(r);
+    assert.match(sent, /On the way, about when step 1 was done \("Notes" in front\): Smaller.*\n<PIC-list->/);
+    assert.match(sent, /about when step 3 was done.*\n<PIC-editor->/);
+    assert.doesNotMatch(sent, /about when step [245]/, "only where something was different");
+    assert.ok(sent.indexOf("<PIC-list->") < sent.indexOf("<PIC-editor->") && sent.indexOf("<PIC-editor->") < sent.indexOf("<PIC-editor-eggs>"));
+    assert.ok(log().filter((l) => l.op === "capture" && l.targetWidth === 768).length === 2);
+  }));
+
+test("stopping Copilot lets go of every picture", () =>
+  SMALL(async (use, _l, ap) => {
+    const r = await use({ actions: [{ action: "open", text: "Notes" }, { action: "wait", ms: 60 }, NEW] });
+    const ids = r.content.map((b: any) => unmark(b.text).id).filter(Boolean);
+    assert.ok(ids.length >= 2 && ids.every((id: string) => keptScreen(id)));
+    ap.stop("button");
+    assert.equal(ids.some((id: string) => keptScreen(id)), false);
+    assert.match(sentFor(r)[0], /older view of the screen was here/);
+  }));
+
+test("what is different between two screens, in words", () => {
+  const at = (elements: any[], texts: any[] = [], more = {}) => ({ app: { pid: 1 }, elements, texts, ...more });
+  const T = (text: string, y: number) => ({ text, x: 0, y, w: 50, h: 10 });
+  const say = (a: any, b: any) => screenChanges(a, b).join("\n");
+  assert.equal(say(at([E("Save")]), at([E("Save")])), "");
+  assert.equal(say(at([], [T("Total 12", 5)]), at([], [T("Total 15", 5)])), 'Changed: "Total 12" now says "Total 15".');
+  assert.equal(say(at([E("Save", 0, 0, { disabled: true })]), at([E("Save")])), 'Changed: Button "Save" can be used now.');
+  assert.equal(say(at([E("Pass", 0, 0, { secure: true, value: "a" })]), at([E("Pass", 0, 0, { secure: true, value: "b" })])), "", "never a password");
+  assert.equal(say(at([E("A"), E("B")]), at([E("A"), E("C", 90, 90)])), 'New in the window: Button "C".\nNo longer there: Button "B".');
+  assert.match(say(at([E("Row"), E("Row", 0, 20)]), at([E("Row")])), /No longer there: Button "Row"/, "one of two that look alike");
+  assert.equal(say(at([E("A"), E("B")], [], {}), at([E("A")], [], { truncated: true })), "", "it may only be past the cut");
+  const rows = (from: number, dy: number) => Array.from({ length: 8 }, (_, i) => T(`row ${from + i}`, (from + i) * 20 - dy));
+  assert.match(say(at([], rows(0, 0)), at([], rows(2, 40))), /^What was in the window moved up\.\nNew in the window: "row 8", "row 9"\.$/);
+  assert.equal(say(at([], rows(0, 0)), at([], Array.from({ length: 20 }, (_, i) => T(`other ${i}`, i * 33 + 7)))), "Nearly everything in the window is new.");
+  assert.equal(say(at([E("A")]), { ...at([E("Z")]), app: { pid: 2 } }), "", "another app is said elsewhere");
+});
+
+test("a change nobody can read is said to be in the picture", () =>
+  SMALL(async (use, look) => {
+    await use({ action: "open", text: "Notes" });
+    const r = await use({ action: "type", text: "x" }); // the list screen doesn't say what was typed, its picture does
+    assert.match(said(r), /only in the picture: compare it with the one before/);
+    assert.equal(pics(r).length, 1);
+    assert.doesNotMatch(said(await look({})), /Since your last look/);
+  }));
 
 // ─── Starting before the model has finished writing ─────────────────────────
 
@@ -472,7 +581,7 @@ test("what they say to Copilot comes with the screen, so the model can't answer 
     const r = await say();
     assert.equal(r.message.customType, GLANCE_TYPE);
     assert.equal(r.message.display, false, "it is not a line in the chat");
-    assert.equal(r.message.content.filter((b: any) => b.type === "image").length, 1);
+    assert.equal(pics(r.message).length, 1);
     assert.match(said(r.message), /they didn't write it/);
     assert.match(said(r.message), /Clickable elements on display 1/);
     assert.match(r.systemPrompt, /You can see their screen/);
@@ -521,7 +630,7 @@ test("a text-only model gets the window in words with it", () =>
   withApp(async (use, _look, _ap, _log, say) => {
     await use({ actions: [{ action: "open", text: "Notes" }] }, READS);
     const r = await say({}, READS);
-    assert.ok(!r.message.content.some((b: any) => b.type === "image"));
+    assert.ok(!(pics(r.message).length > 0));
     assert.match(said(r.message), /Welcome to the pretend notes app/);
   }));
 

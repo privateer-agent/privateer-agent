@@ -189,10 +189,10 @@ public class PComp {
     /// would be two moments in time, so a person could approve a click against a screen
     /// the model never saw.
     public static byte[][] Capture(int x, int y, int w, int h, int tw, int th, int pw, int ph) {
-        return Capture(x, y, w, h, tw, th, pw, ph, 0);
+        return Capture(x, y, w, h, tw, th, pw, ph, 0, 0);
     }
 
-    public static byte[][] Capture(int x, int y, int w, int h, int tw, int th, int pw, int ph, int jpegQuality) {
+    public static byte[][] Capture(int x, int y, int w, int h, int tw, int th, int pw, int ph, int jpegQuality, int previewQuality) {
         using (var shot = new Bitmap(w, h, PixelFormat.Format32bppArgb)) {
             using (var g = Graphics.FromImage(shot)) {
                 g.CopyFromScreen(x, y, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy);
@@ -202,7 +202,7 @@ public class PComp {
             if (pw > 0 && ph > 0) {
                 // Best-effort: the model's frame is already in hand, and a dialog that
                 // falls back to text is far better than a failed capture.
-                try { preview = Encode(shot, pw, ph, 0); } catch {}
+                try { preview = Encode(shot, pw, ph, previewQuality); } catch {}
             }
             return new byte[][] { main, preview };
         }
@@ -603,7 +603,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             # What this helper can do beyond the version-1 protocol. "exclude" is NOT
             # here: on Windows the overlay keeps itself out of captures (the shell sets
             # WDA_EXCLUDEFROMCAPTURE on its windows), so there is nothing to ask for.
-            'hello' { Send-Ok $id @{ version = 2; features = @('jpeg', 'glide', 'watch', 'pointer_at') } }
+            'hello' { Send-Ok $id @{ version = 2; features = @('jpeg', 'small', 'glide', 'watch', 'pointer_at') } }
 
             'watch' { Send-Ok $id @{ watch = [PComp]::Watch([bool]$req.on) } }
 
@@ -626,7 +626,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                     $q = if ($req.quality) { [double]$req.quality } else { 0.8 }
                     $jpeg = [int][Math]::Max(30, [Math]::Min(95, [Math]::Round($q * 100)))
                 }
-                $shots = [PComp]::Capture($m.X, $m.Y, $m.W, $m.H, $tw, $th, $pw, $ph, $jpeg)
+                $shots = [PComp]::Capture($m.X, $m.Y, $m.W, $m.H, $tw, $th, $pw, $ph, $jpeg, $(if ([string]$req.previewFormat -eq 'jpeg') { if ($jpeg -gt 0) { $jpeg } else { 62 } } else { 0 }))
                 $fields = [ordered]@{
                     mimeType = $(if ($jpeg -gt 0) { 'image/jpeg' } else { 'image/png' })
                     data = [Convert]::ToBase64String($shots[0])

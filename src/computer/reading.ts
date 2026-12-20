@@ -116,6 +116,64 @@ export function ticks(a: ElementsResult, b: ElementsResult): string[] | undefine
   return spots.length <= 3 ? spots : undefined;
 }
 
+// ─── What is different from the screen before ────────────────────────────────
+
+const clip = (s: string, n = 60) => JSON.stringify(s.length > n ? `${s.slice(0, n - 1)}…` : s);
+const listOf = (items: string[], most: number) => `${items.slice(0, most).join(", ")}${items.length > most ? ` and ${items.length - most} more` : ""}`;
+
+/**
+ * The difference between two looks at the same window, in words: what came, what went,
+ * what moved, what now says something else. The model is sent both pictures, but a small
+ * change on a busy screen is exactly what it misses in them, and these are certain.
+ * Another app or another page has no difference worth listing (browser.ts whatChanged says
+ * that it is one).
+ */
+export function screenChanges(was: ElementsResult | undefined, now: ElementsResult): string[] {
+  if (!was || was.app?.pid !== now.app?.pid || was.browser?.url !== now.browser?.url) return [];
+  type Item = { key: string; say: string; x: number; y: number; text?: string; e?: ScreenElement };
+  const items = (r: ElementsResult): Map<string, Item[]> => {
+    const out = new Map<string, Item[]>();
+    const add = (i: Item) => void (out.get(i.key)?.push(i) ?? out.set(i.key, [i]));
+    for (const e of r.elements) if (e.label && !e.bar) add({ key: `${e.role}|${e.label}`, say: `${e.role} ${clip(e.label)}`, x: e.x, y: e.y, e });
+    for (const t of r.texts ?? []) add({ key: `|${t.text}`, say: clip(t.text), x: t.x, y: t.y, text: t.text });
+    return out;
+  };
+  const [before, after] = [items(was), items(now)];
+  const extra = (a: Map<string, Item[]>, b: Map<string, Item[]>) => [...a].flatMap(([k, l]) => l.slice(b.get(k)?.length ?? 0));
+  let [came, went] = [extra(after, before), extra(before, after)];
+  const both = [...after].flatMap(([k, l]) => (l.length === 1 && before.get(k)?.length === 1 ? [{ a: before.get(k)![0], b: l[0] }] : []));
+  if (came.length > 12 && both.length < came.length / 4) return ["Nearly everything in the window is new."];
+
+  const changed: string[] = [];
+  // Other words in the same spot are one thing that changed, not one gone and one come.
+  for (const w of went.filter((i) => i.text !== undefined)) {
+    const c = came.find((i) => i.text !== undefined && Math.abs(i.x - w.x) <= 3 && Math.abs(i.y - w.y) <= 3);
+    if (!c) continue;
+    changed.push(`${w.say} now says ${c.say}`);
+    came = came.filter((i) => i !== c);
+    went = went.filter((i) => i !== w);
+  }
+  for (const { a, b } of both) {
+    if (!a.e || !b.e || a.e.secure || b.e.secure) continue;
+    const [v, n] = [a.e.value ?? "", b.e.value ?? ""];
+    if (v !== n) changed.push(`${b.say} ${n ? `now holds ${clip(n)}` : "is now empty"}${v && n ? ` (it was ${clip(v)})` : ""}`);
+    if (!!a.e.disabled !== !!b.e.disabled) changed.push(`${b.say} ${b.e.disabled ? "is now greyed out" : "can be used now"}`);
+  }
+  // Most of what stayed moved by the same amount: it scrolled, and the rest is what that showed.
+  const by = new Map<number, number>();
+  for (const { a, b } of both) if (a.y !== b.y && Math.abs(a.x - b.x) <= 3) by.set(b.y - a.y, (by.get(b.y - a.y) ?? 0) + 1);
+  const [dy, n] = [...by].sort((p, q) => q[1] - p[1])[0] ?? [0, 0];
+  const scrolled = n >= 3 && n >= both.length * 0.4;
+
+  const out: string[] = [];
+  if (scrolled) out.push(`What was in the window moved ${dy < 0 ? "up" : "down"}.`);
+  if (changed.length) out.push(`Changed: ${listOf(changed, 6)}.`);
+  if (came.length) out.push(`New in the window: ${listOf(came.map((i) => i.say), 8)}.`);
+  // In a list that was cut short, what is missing may only be past the cut.
+  if (went.length && !scrolled && !now.truncated) out.push(`No longer there: ${listOf(went.map((i) => i.say), 6)}.`);
+  return out;
+}
+
 // ─── Finding a control by name ──────────────────────────────────────────────
 
 const tidy = (s: string | undefined): string =>

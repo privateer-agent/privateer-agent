@@ -5,7 +5,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
@@ -22,10 +22,10 @@ let app = "Finder";
 createInterface({ input: process.stdin }).on("line", (line) => {
   const r = JSON.parse(line); appendFileSync(process.env.FAKE_DIR + "/log", JSON.stringify({ at: Date.now(), op: r.op, app: r.app }) + "\\n");
   const ok = (o) => process.stdout.write(JSON.stringify({ id: r.id, ok: true, ...o }) + "\\n");
-  if (r.op === "hello") return ok({ version: 4, features: ["jpeg", "elements", "inspect", "watch", "texts", "open", "windows", "exclude_pids"] });
+  if (r.op === "hello") return ok({ version: 4, features: ["jpeg", "elements", "inspect", "watch", "texts", "open", "windows", "exclude_pids", "small"] });
   if (r.op === "displays") return ok({ displays: [{ id: "1", label: "D", width: 1280, height: 720, scale: 1, originX: 0, originY: 0, primary: true }] });
   if (r.op === "grants") return ok({ grants: { screen: true, input: true, secureInput: false, frontmostPid: 4242 } });
-  if (r.op === "capture") return ok({ mimeType: "image/jpeg", data: Buffer.from(app).toString("base64"), width: r.targetWidth, height: r.targetHeight });
+  if (r.op === "capture") return ok({ mimeType: "image/jpeg", data: Buffer.from("picture of " + app).toString("base64"), ...(r.previewFormat ? { preview: Buffer.from("small picture of " + app).toString("base64") } : {}), width: r.targetWidth, height: r.targetHeight });
   if (r.op === "open") app = r.app;
   ok({ app: { pid: 4242, name: app }, window: app, windows: [], elements: [{ role: "Button", label: "New", x: 1, y: 1, w: 9, h: 9 }], texts: [] });
 }).on("close", () => process.exit(0));
@@ -91,7 +91,7 @@ test("in a real session: steps run while the model writes, the last one ends the
     } as any);
     const model = modelRegistryOf(services as any).find("standin", "eyes");
     assert.ok(model, "the stand-in model is registered");
-    session = (await createAgentSessionFromServices({ services, sessionManager: SessionManager.inMemory(dir), model } as any)).session;
+    session = (await createAgentSessionFromServices({ services, sessionManager: SessionManager.create(dir, join(dir, "saved")), model } as any)).session;
     await session.bindExtensions({});
     ap.arm({ mode: "full", glideMs: 0 });
 
@@ -112,9 +112,22 @@ test("in a real session: steps run while the model writes, the last one ends the
     const roles = calls[1].body.messages.map((m: any) => m.role);
     assert.equal(roles.filter((r: string) => r === "user").length >= 2, true, roles.join());
 
+    // This session is written to disk, as the terminal's are. The model got the pictures; the file must not.
+    const b64 = (t: string) => Buffer.from(t).toString("base64");
+    const second = JSON.stringify(calls[1].body.messages);
+    assert.ok(second.includes(`,${b64("picture of Notes")}`), "the screen as it is now, whole");
+    assert.ok(second.includes(`,${b64("picture of Finder")}`), "and the one before it");
+    const files = readdirSync(join(dir, "saved"), { recursive: true }).map(String).filter((f) => f.endsWith(".jsonl"));
+    assert.equal(files.length, 1);
+    const saved = readFileSync(join(dir, "saved", files[0]), "utf8");
+    assert.match(saved, /Screenshot of display 1/);
+    for (const app of ["Notes", "Finder"]) assert.ok(!saved.includes(b64(`picture of ${app}`)) && !saved.includes(b64(`small picture of ${app}`)));
+    assert.doesNotMatch(saved, /"type":"image"/);
+
     ap.stop("stopped");
     answers.push({ say: "Still here." });
     await session.prompt("And now?");
+    assert.doesNotMatch(JSON.stringify(calls[2].body.messages), /image_url/, "Copilot is off: no picture is left to send");
     const after = calls[2].body.tools.map((t: any) => t.function.name);
     assert.ok(after.includes("video_compose") && !after.includes("copilot_panel"), after.join());
   } finally {

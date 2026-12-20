@@ -590,7 +590,7 @@ function handle(req) {
     case 'hello': {
       // Beyond the version-1 protocol. "exclude" is not here: X11 and Wayland have no
       // way to leave a window out of a screenshot.
-      const features = ['jpeg'];
+      const features = ['jpeg', 'small'];
       if (!isWayland && have('xdotool')) features.push('glide', 'pointer_at');
       if (!isWayland && have('xinput')) features.push('watch');
       return ok(id, { version: 2, features });
@@ -630,7 +630,7 @@ function handle(req) {
       const pw = Number(req.previewWidth) || 0;
       const ph = Number(req.previewHeight) || 0;
       if (pw > 0 && ph > 0) {
-        const small = resizeTo(raw, pw, ph);
+        const small = resizeTo(raw, pw, ph, req.previewFormat === 'jpeg' ? jpeg || 62 : 0);
         if (small && small.length) out.preview = small.toString('base64');
       }
       return ok(id, out);

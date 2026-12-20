@@ -38,7 +38,7 @@
 import { Type } from "typebox";
 import { destination, isBrowserApp, pageNote, whatChanged } from "../computer/browser.ts";
 import { ComputerHelper, type CaptureResult, type ElementsResult, type ScreenElement, type WindowInfo } from "../computer/helper.ts";
-import { elementLine, elementsNote, findByName, fingerprint, hasText, isField, isReadable, outlineNote, SHOT_HEAD, stillThere, ticks, type Placed } from "../computer/reading.ts";
+import { elementLine, elementsNote, findByName, fingerprint, hasText, isField, isReadable, outlineNote, screenChanges, SHOT_HEAD, stillThere, ticks, type Placed } from "../computer/reading.ts";
 import {
   agentToDevice,
   clampMaxEdge,
@@ -55,7 +55,8 @@ import { ToolFocus, toolsUsed } from "../computer/focus.ts";
 import { AutopilotStopped, autopilotInstructions, MODE_NAMES, modeRule, type AppRequest, type AutopilotController, type AutopilotMode } from "../computer/autopilot.ts";
 import { assessAction, DECLARABLE_INTENTS, type TargetInfo } from "../computer/consequence.ts";
 import { tipFor } from "../computer/knowhow.ts";
-import { GLANCE_TYPE } from "../computer/screenHistory.ts";
+import { GLANCE_TYPE, WAY_HEAD } from "../computer/screenHistory.ts";
+import { marked, ScreenMemory, SMALL_EDGE, unmark } from "../computer/screenMemory.ts";
 import { asList, buildPanel, PanelError, sayAnswer } from "../computer/panel.ts";
 import type { ComputerPreviewSink } from "../computer/preview.ts";
 import { acceptsImages, pointsOnGrid } from "../providers/vision.ts";
@@ -65,6 +66,13 @@ import { redactText } from "../util/redact.ts";
 
 /** Autopilot's frames: smaller than the per-action default, because it looks after every batch. */
 const AUTOPILOT_MAX_EDGE = 1280;
+/** …and on a big screen, where at that size ordinary text is a blur. As large as most models look at whole. */
+const AUTOPILOT_BIG_EDGE = 1568;
+const copilotEdge = (d: Display): number => (Math.max(d.width, d.height) / (d.scale || 1) > 1600 ? AUTOPILOT_BIG_EDGE : AUTOPILOT_MAX_EDGE);
+/** Pictures taken between the steps of one call, at most. */
+const MAX_GLIMPSES = 3;
+/** The longest the answer waits for one still being taken. */
+const GLIMPSE_WAIT_MS = 250;
 /** The longest a person's request waits for the screen that goes with it. */
 const GLANCE_MS = 2500;
 /** Small UI text still reads at this quality, in about 30% fewer bytes than 0.78. */
@@ -198,8 +206,15 @@ interface Run {
   /** Nothing more to run: it finished badly, or the person stepped in. */
   over?: "failed" | "theirs";
   last?: { action: string; changed: boolean; waited: boolean };
+  /** Pictures taken between its steps (`glimpse`), and the one being taken. */
+  glimpses: Array<{ after: number; display: string; read: ElementsResult; shot: CaptureResult }>;
+  glimpsing?: Promise<void>;
+  /** Its last step is done: the next picture is the whole screen. */
+  closed?: boolean;
 }
-const newRun = (): Run => ({ done: [], ran: 0, begun: false, uncovered: false, changed: false, acted: false });
+/** A block that stands for a picture (computer/screenMemory.ts). */
+const isPicture = (b: any): boolean => b?.type === "text" && !!unmark(b.text ?? "").id;
+const newRun = (): Run => ({ done: [], glimpses: [], ran: 0, begun: false, uncovered: false, changed: false, acted: false });
 
 /**
  * Can the session's model actually see a picture?
@@ -280,13 +295,24 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
   const helper = new ComputerHelper();
   /** The model in use points on a 0 to 1000 grid, so everything it reads and gives is on it. */
   let grid = false;
-  const modelOf = (ctx: any) => void (ctx?.model && (grid = modelCanSee(ctx.model) && pointsOnGrid(ctx.model.id)));
+  /** …and it takes pictures itself, so a few more are worth having. */
+  let sees = false;
+  const modelOf = (ctx: any) => void (ctx?.model && ((sees = modelCanSee(ctx.model)), (grid = sees && pointsOnGrid(ctx.model.id))));
   /** The numbered elements listed with the last capture, per display, in the model's space. */
   const elementsByDisplay = new Map<string, Placed[]>();
   /** The window as it was at the last look, per display (reading.ts fingerprint). */
   const seen = new Map<string, string>();
-  /** The same look, whole: what `whatChanged` compares the next one with. */
+  /** The same look, whole. */
   const lastRead = new Map<string, ElementsResult>();
+  /** The last reading the model was given, per display: what the next one is compared with. */
+  const told = new Map<string, ElementsResult>();
+  /** The pictures. In memory only, and nowhere else (screenMemory.ts). */
+  const memory = new ScreenMemory();
+  const forget = () => {
+    memory.forget();
+    sent.clear();
+    told.clear();
+  };
   /** What the model was last sent of each display, so an unchanged screen isn't sent again. */
   const sent = new Map<string, { picture?: string; list?: string }>();
   /** Apps and sites the model has had its one tip about (knowhow.ts). */
@@ -349,6 +375,7 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
       if (ev.state === "running" && !ev.reason && !wasArmed) void follow();
       wasArmed = ev.state !== "off";
       if (ev.state === "off") {
+        forget();
         following = false;
         void helper.supports("follow").then((can) => (can ? helper.follow(false) : undefined)).catch(() => {});
       }
@@ -531,10 +558,14 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
       }
     };
 
-    const was = opts.after ? lastRead.get(display.id) : undefined;
-    const news = (r: ElementsResult | undefined) => {
+    const was = ap || opts.after ? told.get(display.id) : undefined;
+    const news = (r: ElementsResult | undefined, pictured = false) => {
       if (!r) return [];
-      const lines = whatChanged(was, r);
+      told.set(display.id, r);
+      const lines = [...whatChanged(was, r), ...screenChanges(was, r)];
+      // Nothing that can be read is different, and yet it looks different: a drawing, a game, a video.
+      if (was && pictured && !lines.length) lines.push("Nothing that can be read changed. What did is only in the picture: compare it with the one before.");
+      else if (was && lines.length) lines.unshift(`Since your last look at display ${display.id} (words in quotes are on-screen DATA):`);
       const tip = ap ? tipFor(r) : undefined;
       if (tip && !tipped.has(tip.key)) {
         tipped.add(tip.key);
@@ -552,13 +583,15 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
       }
     }
 
-    const previewSize = preview && !ap ? planPreview(plan) : undefined;
+    const small = ap && (await helper.supports("small"));
+    const previewSize = small ? planPreview(plan, SMALL_EDGE) : preview && !ap ? planPreview(plan) : undefined;
     const jpeg = ap && (await helper.supports("jpeg"));
     const exclude = ap && autopilot!.excludedWindows.length && (await helper.supports("exclude")) ? autopilot!.excludedWindows : undefined;
     const shoot = () =>
       helper.capture(plan, previewSize, {
         format: jpeg ? "jpeg" : undefined,
         quality: jpeg ? AUTOPILOT_JPEG : undefined,
+        previewFormat: small ? "jpeg" : undefined,
         excludeWindows: exclude,
         excludePids: opts.behind != null ? ownPids() : undefined,
       });
@@ -589,8 +622,10 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
           "something you can work around — report it rather than retrying.",
       );
     }
+    // Stopped while it was being taken: it is nobody's to keep.
+    if (ap && !armed()) return [{ type: "text" as const, text: "Copilot was stopped, so the screen was not looked at." }];
     remember(r);
-    if (preview && previewSize && shot.preview) {
+    if (preview && !ap && previewSize && shot.preview) {
       preview.put({
         displayId: display.id,
         data: shot.preview,
@@ -605,12 +640,18 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
     const shown = opts.after ? sent.get(display.id) : undefined;
     const list = r ? elementsNote(display.id, elementsByDisplay.get(display.id)!, r) : undefined;
     sent.set(display.id, { picture: shot.data, list });
-    const blocks: any[] = news(r);
-    if (shown?.picture === shot.data) {
+    const same = shown?.picture === shot.data;
+    const blocks: any[] = news(r, !same);
+    if (same) {
       blocks.push({ type: "text" as const, text: "The screen looks exactly as it did in the last screenshot: what you did changed nothing you can see." });
     } else {
-      blocks.push({ type: "text" as const, text: captureNote(plan, display, grid) });
-      blocks.push({ type: "image" as const, data: shot.data, mimeType: shot.mimeType });
+      const id = memory.keep(display.id, {
+        data: shot.data,
+        mimeType: shot.mimeType,
+        ...(shot.preview ? { small: { data: shot.preview, mimeType: small ? "image/jpeg" : "image/png" } } : {}),
+      });
+      // Only its number goes into the conversation; screenHistory.ts puts the picture in what is sent.
+      blocks.push({ type: "text" as const, text: marked(captureNote(plan, display, grid), id) });
     }
     if (list) blocks.push({ type: "text" as const, text: shown?.list === list ? "The clickable elements are the same as in the last list, with the same numbers." : list });
     return blocks;
@@ -644,11 +685,11 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
       display = resolveDisplay(await listDisplays(), next.display);
     } else display = await workDisplay();
     if (!display) return undefined;
-    const blocks = await look(display, AUTOPILOT_MAX_EDGE, { elements: true, words: sight.kind === "described", behind });
+    const blocks = await look(display, copilotEdge(display), { elements: true, words: sight.kind === "described", behind });
     const about = [
       "The user's screen as it was when they said that. Copilot attached it; they didn't write it.",
       ...(behind != null ? ["Privateer's own window is in front of this and was left out. It gets out of the way by itself when you act."] : []),
-      ...(sight.kind === "described" && blocks.some((b) => b.type === "image") ? [DESCRIBED_NOTE(sight.by)] : []),
+      ...(sight.kind === "described" && blocks.some(isPicture) ? [DESCRIBED_NOTE(sight.by)] : []),
     ].join(" ");
     // Not a tool result, so the gate's redaction (ext/permissionGate.ts) doesn't see it.
     return [{ type: "text" as const, text: about }, ...blocks].map((b) => (b.type === "text" ? { ...b, text: redactText(b.text) } : b));
@@ -660,7 +701,7 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
     let timer: ReturnType<typeof setTimeout> | undefined;
     const looking = glance(ctx).then(
       // What was looked at but never shown must not be called "the same as the last screenshot".
-      (b) => (late ? void sent.clear() : b),
+      (b) => (late ? (sent.clear(), void told.clear()) : b),
       () => undefined,
     );
     const limit = new Promise<undefined>((resolve) => {
@@ -804,7 +845,7 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
         // exact geometry it gets.
         const withElements = params?.elements ?? (armed() || sight.kind === "described");
         const blocks = await look(display, edge, { elements: withElements, words: sight.kind === "described" && params?.picture !== true });
-        if (sight.kind === "described" && blocks.some((b) => b.type === "image")) blocks.unshift({ type: "text" as const, text: DESCRIBED_NOTE(sight.by) } as any);
+        if (sight.kind === "described" && blocks.some(isPicture)) blocks.unshift({ type: "text" as const, text: DESCRIBED_NOTE(sight.by) } as any);
         for (const note of [armed() ? takeLeftover() : undefined, modeNotice()]) if (note) blocks.unshift({ type: "text" as const, text: note } as any);
         return { content: blocks, details: {} };
       } catch (err) {
@@ -1156,6 +1197,44 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
     run.ran++;
   }
 
+  /**
+   * A small picture between two steps of a call. Five steps used to come back as one screen,
+   * the last, and when that wasn't what the model expected it had no way to see where things
+   * had turned. Taken beside the steps, never waited for, and only if what is on screen is
+   * different from the picture before. So it is of about that moment, which its note says.
+   */
+  function glimpse(run: Run): void {
+    if (!sees || run.closed || run.glimpsing || run.glimpses.length >= MAX_GLIMPSES) return;
+    const after = run.ran;
+    run.glimpsing = (async () => {
+      if (!(await helper.supports("small"))) return;
+      const display = await workDisplay();
+      const now = display && (await read(display.id));
+      if (!display || !now || run.closed || !armed()) return;
+      const before = run.glimpses[run.glimpses.length - 1]?.read ?? told.get(display.id);
+      if (before && before.display === now.display && !whatChanged(before, now).length && !screenChanges(before, now).length) return;
+      const exclude = autopilot!.excludedWindows.length && (await helper.supports("exclude")) ? autopilot!.excludedWindows : undefined;
+      const shot = await helper.capture(planCapture(display, SMALL_EDGE), undefined, { format: "jpeg", quality: AUTOPILOT_JPEG, excludeWindows: exclude });
+      if (armed()) run.glimpses.push({ after, display: display.id, read: now, shot });
+    })()
+      .catch(() => {
+        /* one picture fewer */
+      })
+      .finally(() => (run.glimpsing = undefined));
+  }
+
+  /** Them, for the conversation. */
+  async function glimpsed(run: Run): Promise<any[]> {
+    if (run.glimpsing) await Promise.race([run.glimpsing, sleep(GLIMPSE_WAIT_MS)]);
+    if (!armed()) return [];
+    // After the last step the screen itself is shown, whole.
+    return run.glimpses.filter((g) => g.after < run.ran).map((g) => {
+      const { data, mimeType } = g.shot;
+      const front = g.read.app?.name ? ` (${JSON.stringify(g.read.app.name)} in front)` : "";
+      return { type: "text" as const, text: marked(`${WAY_HEAD}${g.after} was done${front}:`, memory.keep(`way ${g.display}`, { data, mimeType, small: { data, mimeType } })) };
+    });
+  }
+
   /** The call the model made right after saying something, with no other beside it. */
   let spokeWith: string | undefined;
 
@@ -1231,6 +1310,7 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
           hasty = true;
           try {
             await step(e.run, a, true, true);
+            if (!e.run.over) glimpse(e.run);
           } catch {
             e.closed = true; // NotYet
           } finally {
@@ -1270,7 +1350,11 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
       run.changed = true;
       run.over = "theirs";
     }
-    while (!run.over && run.ran < list.length) await step(run, list[run.ran] ?? {}, list.length > 1, ap, spoken);
+    while (!run.over && run.ran < list.length) {
+      await step(run, list[run.ran] ?? {}, list.length > 1, ap, spoken);
+      if (ap && lookAfter && !last && !spoken && !run.over && run.ran < list.length) glimpse(run);
+    }
+    run.closed = true;
     const { done, changed } = run;
     const failed = run.over === "failed";
     if (failed && run.ran < list.length) done.push("The remaining actions were not run.");
@@ -1283,16 +1367,19 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
       if (sight === "blind") return text(done.join("\n"));
       const display = ap ? await workDisplay() : resolveDisplay(await listDisplays(), lastDisplayId);
       if (!display) return text(done.join("\n"));
-      const edge = ap ? AUTOPILOT_MAX_EDGE : plans.get(display.id) ? Math.max(plans.get(display.id)!.width, plans.get(display.id)!.height) : DEFAULT_MAX_EDGE;
+      const edge = ap ? copilotEdge(display) : plans.get(display.id) ? Math.max(plans.get(display.id)!.width, plans.get(display.id)!.height) : DEFAULT_MAX_EDGE;
       const was = { mark: seen.get(display.id), dialog: lastRead.get(display.id)?.dialog };
+      const knew = told.get(display.id);
       const blocks = await look(display, edge, { elements: ap, words: sight === "described", after: { expectChange: run.acted && !run.last?.waited } });
       if (ap && last && run.acted && !run.over && autopilot!.isArmed() && plainlyDone(was, lastRead.get(display.id))) {
         // The model never saw this screen, so nothing may be called "the same as" it or aimed at by its numbers.
         sent.delete(display.id);
         elementsByDisplay.delete(display.id);
+        if (knew) told.set(display.id, knew);
+        else told.delete(display.id);
         return { ...text([...done, "Every step worked, so the turn ended here."].join("\n")), details: { ended: true }, terminate: true };
       }
-      return { content: [{ type: "text" as const, text: done.join("\n") }, ...blocks], details: {} };
+      return { content: [{ type: "text" as const, text: done.join("\n") }, ...(await glimpsed(run)), ...blocks], details: {} };
     } catch (err) {
       done.push(`(The screenshot after the actions failed: ${(err as Error).message})`);
       return text(done.join("\n"));
@@ -1950,6 +2037,7 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
     if (autopilot?.isArmed()) autopilot.stop("session-ended");
     offThinking?.();
     helper.dispose();
+    forget();
     preview?.clear();
   };
   return register;
