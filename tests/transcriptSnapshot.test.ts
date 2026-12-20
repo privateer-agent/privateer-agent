@@ -109,6 +109,17 @@ test("markAgentPrompts: each sent prompt marks one entry, the oldest it fits", (
   assert.deepEqual(markAgentPrompts(entries, []).map((e) => e.from ?? null), [null, null]);
 });
 
+test("a turn Copilot ended with its last step owes nothing: the next prompt is its own turn", () => {
+  const turn = (details: any) => transcriptSnapshot([
+    msg({ role: "user", content: "new note" }),
+    msg({ role: "assistant", stopReason: "toolUse", content: [{ type: "text", text: "Starting one." }, { type: "toolCall", id: "c", name: "computer_control", arguments: {} }] }),
+    msg({ role: "toolResult", toolCallId: "c", toolName: "computer_control", content: [{ type: "text", text: "Done" }], details }),
+    msg({ role: "user", content: "and another" }),
+  ]).filter((e) => e.kind === "you")[1].midTurn ?? false;
+  assert.equal(turn({ ended: true }), false);
+  assert.equal(turn({}), true);
+});
+
 test("a prompt sent while the turn ran is marked midTurn; one after the answer is not", () => {
   const out = transcriptSnapshot([
     msg({ role: "user", content: "long job" }),

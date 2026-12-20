@@ -99,6 +99,23 @@ export function fingerprint(r: ElementsResult, focus = true): string {
   ]);
 }
 
+/**
+ * What changed between two readings when it is only a few words in place: a clock, a
+ * counter, a spinner, a line being written in a terminal. Undefined when anything else did
+ * (a control came, went or moved, another page or dialog), which is a screen still on its way.
+ */
+export function ticks(a: ElementsResult, b: ElementsResult): string[] | undefined {
+  const still = (r: ElementsResult) => fingerprint({ ...r, window: undefined, elements: r.elements.map((e) => ({ ...e, value: undefined })), texts: undefined });
+  const [was, now] = [a.texts ?? [], b.texts ?? []];
+  if (still(a) !== still(b) || was.length !== now.length || was.some((t, i) => t.y !== now[i].y || t.x !== now[i].x)) return undefined;
+  const spots = [
+    ...(a.window !== b.window ? ["window"] : []),
+    ...a.elements.flatMap((e, i) => (e.value !== b.elements[i].value ? [`e${i}`] : [])),
+    ...was.flatMap((t, i) => (t.text !== now[i].text ? [`t${i}`] : [])),
+  ];
+  return spots.length <= 3 ? spots : undefined;
+}
+
 // ─── Finding a control by name ──────────────────────────────────────────────
 
 const tidy = (s: string | undefined): string =>

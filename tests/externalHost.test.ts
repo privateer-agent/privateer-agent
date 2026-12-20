@@ -15,7 +15,7 @@ const HOME = mkdtempSync(join(tmpdir(), "privateer-exthost-"));
 process.env.PRIVATEER_HOME = HOME;
 test.after(() => rmSync(HOME, { recursive: true, force: true }));
 
-const { parseMarkedEnv, fallbackEnv, shellAskEnv } = await import("../src/external/userShellEnv.ts");
+const { parseMarkedEnv, fallbackEnv, shellAskEnv, withInstallDirs } = await import("../src/external/userShellEnv.ts");
 const { advertisedCommands, attachmentNote, effortsInUse, parseSwitchCommand, safeAttachmentName } = await import("../src/external/host.ts");
 const oc = await import("../src/external/openclawAgent.ts");
 const presence = await import("../src/external/presence.ts");
@@ -37,6 +37,21 @@ test("the fallback adds the usual install folders and drops the harbor's interpr
   assert.equal(dirs[0], "/usr/bin");
   assert.ok(dirs.includes("/opt/homebrew/bin"));
   assert.equal(dirs.filter((d) => d === "/usr/bin").length, 1);
+});
+
+test("the usual install folders are looked in after the shell's own PATH (2026-12-20)", () => {
+  // Claude Code's older local install is an alias in .zshrc, never on PATH.
+  const mac = withInstallDirs({ PATH: "/mine/bin:/h/.local/bin", KEEP: "y" }, "darwin", "/h");
+  const dirs = mac.PATH!.split(":");
+  assert.deepEqual(dirs.slice(0, 2), ["/mine/bin", "/h/.local/bin"], "the person's own order stays first");
+  assert.ok(dirs.includes("/h/.claude/local"));
+  assert.equal(dirs.filter((d) => d === "/h/.local/bin").length, 1);
+  assert.equal(mac.KEEP, "y");
+  if (process.platform === "win32") return; // the joins below are this test's, not Windows'
+  const win = withInstallDirs({ Path: "C:\\Windows", APPDATA: "C:\\R" }, "win32", "C:\\h");
+  assert.equal(win.PATH, undefined, "no second PATH beside Path");
+  assert.ok(win.Path!.startsWith("C:\\Windows;"));
+  assert.equal(win.Path!.split(";").length, 3);
 });
 
 test("a file from the app is named safely and the prompt says where it is", () => {

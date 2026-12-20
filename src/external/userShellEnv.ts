@@ -19,7 +19,8 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
-import { delimiter, join } from "node:path";
+import { join } from "node:path";
+import { envValue } from "./command.ts";
 
 const SHELL_TIMEOUT_MS = 10_000;
 // Fresh for a minute (so a spawn right after installing an agent still finds it). Past
@@ -78,16 +79,33 @@ function scrub(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return out;
 }
 
+/**
+ * The same environment with the folders agents usually install into at the END of PATH,
+ * so nothing the person's own PATH finds changes. The shell's PATH alone misses real
+ * installs: Claude Code's older local install is only a shell alias to ~/.claude/local,
+ * its Windows installer leaves ~/.local/bin for the person to add, and an installer that
+ * edits an rc file the login shell doesn't read reaches nobody.
+ */
+export function withInstallDirs(base: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform, home = homedir()): NodeJS.ProcessEnv {
+  const windows = platform === "win32";
+  const extra = windows
+    ? [join(home, ".local", "bin"), join(envValue(base, "APPDATA", platform) ?? join(home, "AppData", "Roaming"), "npm")]
+    : [
+        "/opt/homebrew/bin", "/usr/local/bin", join(home, ".local", "bin"), join(home, ".npm-global", "bin"),
+        join(home, ".bun", "bin"), join(home, ".volta", "bin"), join(home, ".claude", "local"), "/usr/bin", "/bin",
+      ];
+  // Windows spells it `Path`; a second `PATH` beside it would hide the real one.
+  const key = windows ? Object.keys(base).find((k) => k.toUpperCase() === "PATH") ?? "PATH" : "PATH";
+  const sep = windows ? ";" : ":";
+  const same = (d: string) => (windows ? d.toLowerCase() : d);
+  const have = (base[key] ?? "").split(sep).filter(Boolean);
+  const seen = new Set(have.map(same));
+  return { ...base, [key]: [...have, ...extra.filter((d) => !seen.has(same(d)))].join(sep) };
+}
+
 /** The fallback when the shell can't be asked: our env plus the usual install dirs. */
 export function fallbackEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const home = homedir();
-  const extra = process.platform === "win32" ? [] : [
-    "/opt/homebrew/bin", "/usr/local/bin", join(home, ".local", "bin"), join(home, ".npm-global", "bin"),
-    join(home, ".bun", "bin"), join(home, ".volta", "bin"), join(home, ".claude", "local"), "/usr/bin", "/bin",
-  ];
-  const have = (base.PATH ?? "").split(delimiter).filter(Boolean);
-  const path = [...have, ...extra.filter((d) => !have.includes(d))].join(delimiter);
-  const env = scrub({ ...base, PATH: path });
+  const env = withInstallDirs(scrub(base));
   for (const k of PRIVATEER_PINNED) delete env[k];
   return env;
 }
@@ -121,9 +139,9 @@ function askShell(): Promise<NodeJS.ProcessEnv | null> {
 function refresh(): Promise<NodeJS.ProcessEnv> {
   inflight ??= (async () => {
     try {
-      if (process.platform === "win32") return scrub(process.env);
+      if (process.platform === "win32") return withInstallDirs(scrub(process.env));
       const got = await asker();
-      return got ? scrub(got) : fallbackEnv();
+      return got ? withInstallDirs(scrub(got)) : fallbackEnv();
     } catch {
       return fallbackEnv();
     }

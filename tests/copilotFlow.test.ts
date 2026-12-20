@@ -8,11 +8,12 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HELPER_PATH_ENV } from "../src/computer/helper.ts";
-import { findByName, fingerprint, isReadable, stillThere } from "../src/computer/reading.ts";
+import { findByName, fingerprint, isReadable, stillThere, ticks } from "../src/computer/reading.ts";
 import { GLANCE_TYPE, GONE, KEEP_PICTURES, looksTaken, trimScreenHistory } from "../src/computer/screenHistory.ts";
 import { AutopilotController } from "../src/computer/autopilot.ts";
 import { assessAction } from "../src/computer/consequence.ts";
-import { makeComputerTools } from "../src/tools/computer.ts";
+import { makeComputerTools, mayRunEarly } from "../src/tools/computer.ts";
+import { SLEEPS, ToolFocus, toolsUsed } from "../src/computer/focus.ts";
 import { ModeGate } from "../src/permissions/modeGate.ts";
 
 // A notes app: the desktop → an empty list → an editor → a Save dialog whose buttons take
@@ -22,7 +23,7 @@ import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 const log = (o) => appendFileSync(process.env.FAKE_DIR + "/log", JSON.stringify(o) + "\\n");
 let screen = "desktop", text = "", at = 0, shots = 0, nudge = 0, shown = false;
-let covering = !!process.env.FAKE_COVERING;
+let covering = !!process.env.FAKE_COVERING, tick = 0;
 const btn = (label, x, y, more) => ({ role: "Button", label, x, y, w: 80, h: 20, ...more });
 const base = { desktop: [btn("Trash", 10, 10)], list: [btn("New Note", 10, 10), btn("Delete", 10, 40), btn("Delete", 10, 70), btn("Locked", 10, 100, { disabled: true })] };
 function now() {
@@ -46,7 +47,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   if (r.op === "reveal") { shown = screen === "list" && r.name === "Archive"; return ok({ found: shown }); }
   if (r.op === "capture" && process.env.FAKE_SLOW) return setTimeout(() => ok({ mimeType: "image/jpeg", data: "LATE", width: r.targetWidth, height: r.targetHeight }), 2800);
   if (r.op === "capture") return ok({ mimeType: "image/jpeg", data: "PIC-" + screen + "-" + text, width: r.targetWidth, height: r.targetHeight });
-  if (r.op === "elements") return ok({ elements: now(), window: screen, app: app(), ...(r.texts ? { texts: screen === "saved" ? [{ text: "All changes saved to this computer", x: 10, y: 60, w: 300, h: 16 }] : [{ text: "Welcome to the pretend notes app, which has some words in it", x: 10, y: 600, w: 300, h: 16 }] } : {}) });
+  if (r.op === "elements") return ok({ elements: now(), window: screen, app: app(), ...(r.texts ? { texts: screen === "saved" ? [{ text: "All changes saved to this computer", x: 10, y: 60, w: 300, h: 16 }] : [{ text: "Welcome to the pretend notes app, which has some words in it", x: 10, y: 600, w: 300, h: 16 }, ...(process.env.FAKE_TICK ? [{ text: "Playing " + tick++, x: 10, y: 640, w: process.env.FAKE_TICK === "grows" ? tick : 80, h: 16 }] : []), ...(process.env.FAKE_TICK === "grows" ? Array.from({ length: tick }, (_, i) => ({ text: "row " + i, x: 10, y: 660 + i, w: 80, h: 1 })) : [])] } : {}) });
   if (r.op === "inspect") { const e = r.focused ? now().find((x) => x.focused) : hit(r.x, r.y); return ok({ target: { ...(e ? { role: e.role, label: e.label } : {}), app: app() } }); }
   if (r.op === "open") { if (r.path) { go("list"); return ok({ app: app() }); } if (r.app !== "Notes") return no("no app called that"); go("list"); return ok({ app: app() }); }
   if (r.op === "windows") return ok({ windows: [{ pid: 4242, app: "Notes", title: "Taxes", display: "1", x: 0, y: 25, w: 800, h: 600 }, { pid: 5, app: "Safari", title: "", w: 900, h: 700, minimized: true }] });
@@ -65,7 +66,7 @@ const READS = {
   modelRegistry: { getAvailable: () => [SEES.model], find: () => SEES.model, hasConfiguredAuth: () => true },
 };
 
-async function withApp(fn: (use: (args: any, ctx?: any) => Promise<any>, look: (args: any, ctx?: any) => Promise<any>, ap: AutopilotController, log: () => any[], say: (event?: any, ctx?: any) => Promise<any>) => Promise<void>) {
+async function withApp(fn: (use: (args: any, ctx?: any) => Promise<any>, look: (args: any, ctx?: any) => Promise<any>, ap: AutopilotController, log: () => any[], say: (event?: any, ctx?: any) => Promise<any>, pi: { fire: (name: string, event: any) => any; run: (id: string, args: any) => Promise<any>; tools: Record<string, any>; active: string[]; may: boolean }) => Promise<void>) {
   const dir = mkdtempSync(join(tmpdir(), "pv-copilot-"));
   writeFileSync(join(dir, "fake.mjs"), FAKE);
   writeFileSync(join(dir, "log"), "");
@@ -73,9 +74,10 @@ async function withApp(fn: (use: (args: any, ctx?: any) => Promise<any>, look: (
   Object.assign(process.env, { [HELPER_PATH_ENV]: join(dir, "fake.mjs"), FAKE_DIR: dir });
   const ap = new AutopilotController();
   const tools: Record<string, any> = {};
-  const reg = makeComputerTools(undefined, ap);
+  const pi = { fire: (name: string, event: any) => on[name]?.(event, SEES), run: (id: string, args: any) => tools.computer_control.execute(id, args, undefined, undefined, SEES), tools, active: ["read", "bash", "video_compose", "create_chart", "computer_control", "copilot_app", "copilot_panel"], may: true };
+  const reg = makeComputerTools(undefined, ap, { early: () => pi.may });
   const on: Record<string, (event: any, ctx: any) => any> = {};
-  reg({ registerTool: (d: any) => (tools[d.name] = d), on: (name: string, fn: any) => (on[name] = fn) });
+  reg({ registerTool: (d: any) => (tools[d.name] = d), on: (name: string, fn: any) => (on[name] = fn), getActiveTools: () => [...pi.active], setActiveTools: (n: string[]) => void (pi.active = n) } as any);
   ap.arm({ mode: "act", glideMs: 0, reviewSeconds: 1 });
   try {
     await fn(
@@ -84,6 +86,7 @@ async function withApp(fn: (use: (args: any, ctx?: any) => Promise<any>, look: (
       ap,
       () => readFileSync(join(dir, "log"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)),
       async (event = {}, ctx = SEES) => on.before_agent_start({ messageType: "user", prompt: "fill in my expenses from these receipts", systemPrompt: "BASE", ...event }, ctx),
+      pi,
     );
   } finally {
     reg.dispose();
@@ -164,6 +167,26 @@ test("a screen that didn't change isn't sent twice", () =>
     assert.equal((await look({})).content.filter((b: any) => b.type === "image").length, 1, "asking outright always shows it");
   }));
 
+test("a clock on screen doesn't hold every step up, and a screen still filling in does", async () => {
+  const shots = async (kind: string) => {
+    process.env.FAKE_TICK = kind;
+    try {
+      let n = 0, r: any;
+      await withApp(async (use, _l, _ap, log) => {
+        r = await use({ action: "open", text: "Notes" });
+        n = log().filter((l) => l.op === "capture").length;
+      });
+      return { n, r };
+    } finally {
+      delete process.env.FAKE_TICK;
+    }
+  };
+  const clock = await shots("clock");
+  assert.ok(clock.n <= 3, `${clock.n} pictures`);
+  assert.match(said(clock.r), /"New Note"/);
+  assert.ok((await shots("grows")).n > 5, "it keeps looking until the limit");
+});
+
 test("a held click is dropped if the screen moved on before the person answered", () =>
   withApp(async (use, _look, ap, log) => {
     await use({ actions: [{ action: "open", text: "Notes" }, { action: "click", label: "New Note" }] });
@@ -228,6 +251,16 @@ test("an element is followed when it moves and let go when it's ambiguous", () =
   assert.equal(stillThere({ elements: [E("Delete", 0, 100)] }, was), undefined);
 });
 
+test("only words changing in place count as ticking", () => {
+  const e = { role: "Button", label: "Play", x: 1, y: 1, w: 9, h: 9 };
+  const at = (text: string, more: any = {}) => ({ app: { pid: 1, name: "P" }, window: "w", elements: [e], texts: [{ text, x: 5, y: 5, w: 20, h: 9 }], ...more }) as any;
+  assert.deepEqual(ticks(at("0:01"), at("0:02")), ["t0"]);
+  assert.deepEqual(ticks(at("a"), at("a", { window: "x" })), ["window"]);
+  assert.equal(ticks(at("a"), at("b", { elements: [] })), undefined);
+  assert.equal(ticks(at("a"), at("b", { elements: [{ ...e, x: 2 }] })), undefined);
+  assert.equal(ticks(at("a"), at("b", { dialog: "Save?" })), undefined);
+});
+
 test("the fingerprint notices a typed value", () => {
   assert.notEqual(fingerprint({ elements: [E("Name", 0, 0, { value: "a" })] }), fingerprint({ elements: [E("Name", 0, 0, { value: "ab" })] }));
   assert.equal(isReadable({ elements: [E("Play")] }), false);
@@ -243,13 +276,193 @@ test("old screens leave the request, the newest stay, and the originals are unto
   const other = { role: "toolResult", toolName: "read", content: [{ type: "image", data: "mine" }] };
   const out = trimScreenHistory([other, ...msgs])!;
   const blocks = out.flatMap((m) => m.content);
-  assert.deepEqual(blocks.filter((b: any) => b.type === "image").map((b: any) => b.data), ["mine", "p4", "p5"]);
+  assert.deepEqual(blocks.filter((b: any) => b.type === "image").map((b: any) => b.data), ["mine", "p5"]);
   assert.equal(KEEP_PICTURES, 2);
   assert.equal(blocks.filter((b: any) => /^Clickable/.test(b.text ?? "")).length, 1);
   assert.equal(blocks.filter((b: any) => /^Clicked/.test(b.text ?? "")).length, 6, "what was done is never dropped");
-  assert.equal(blocks.filter((b: any) => b.text === GONE).length, 4);
+  assert.equal(blocks.filter((b: any) => b.text === GONE).length, 5);
   assert.equal(msgs[0].content.length, 4);
   assert.equal(trimScreenHistory([other, msgs[0]]), undefined);
+  // The newest of each screen, when there are two.
+  const on2 = { role: "toolResult", toolName: "screen_capture", content: [{ type: "text", text: "Screenshot of display 2 …" }, { type: "image", data: "second" }] };
+  const two = trimScreenHistory([on2, ...msgs])!.flatMap((m) => m.content);
+  assert.deepEqual(two.filter((b: any) => b.type === "image").map((b: any) => b.data), ["second", "p5"]);
+});
+
+// ─── Starting before the model has finished writing ─────────────────────────
+
+const writing = (id: string, actions: any[]) => ({ message: { role: "assistant", content: [{ type: "text", text: "On it." }, { type: "toolCall", id, name: "computer_control", arguments: { actions } }] } });
+const until = async (ok: () => boolean) => { for (let i = 0; i < 200 && !ok(); i++) await new Promise((r) => setTimeout(r, 10)); assert.ok(ok(), "never happened"); };
+const did = (log: () => any[], op: string) => log().filter((l) => l.op === op).length;
+const OPEN = { action: "open", text: "Notes" };
+const NEW = { action: "click", label: "New Note" };
+const TYPE = { action: "type", text: "milk" };
+
+test("a step runs as soon as it is written, once, and the rest follows on", () =>
+  withApp(async (_u, _l, _ap, log, _s, pi) => {
+    pi.fire("message_update", writing("t1", [{ action: "open", text: "No" }]));
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(did(log, "open"), 0, "the one still being written is never run");
+    pi.fire("message_update", writing("t1", [OPEN, { action: "click" }]));
+    await until(() => did(log, "open") === 1);
+    pi.fire("message_update", writing("t1", [OPEN, NEW, { action: "ty" }]));
+    await until(() => did(log, "pointer") === 1);
+    pi.fire("message_end", { message: { role: "assistant", stopReason: "toolUse" } });
+    const r = await pi.run("t1", { actions: [OPEN, NEW, TYPE] });
+    assert.deepEqual([did(log, "open"), did(log, "pointer"), did(log, "key"), did(log, "capture")], [1, 1, 1, 1]);
+    assert.match(said(r), /^1\. Opened "Notes".*\n2\. Clicked "New Note".*\n3\. Typed 4 characters/);
+    assert.match(said(r), /= "milk"/, "and the screen that resulted comes back");
+  }));
+
+test("the comma after a step is enough to start it, but not one inside what is being typed", () =>
+  withApp(async (_u, _l, _ap, log, _s, pi) => {
+    const raw = (id: string, actions: any[], partialArgs: string) => {
+      const ev = writing(id, actions);
+      Object.assign(ev.message.content[1], { partialArgs });
+      return ev;
+    };
+    pi.fire("message_update", raw("t1", [OPEN], '{"actions":[{"action":"open","text":"Notes"}, '));
+    await until(() => did(log, "open") === 1);
+    pi.fire("message_update", raw("t1", [OPEN, { action: "type", text: "{a}," }], '{"actions":[{"action":"open","text":"Notes"}, {"action":"type","text":"{a},'));
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(did(log, "key"), 0);
+    await pi.run("t1", { actions: [OPEN, { action: "type", text: "{a}, {b}" }] });
+    assert.deepEqual(log().filter((l) => l.op === "key").map((l) => l.text), ["{a}, {b}"]);
+  }));
+
+test("the same steps under another id are still not done twice", () =>
+  withApp(async (_u, _l, _ap, log, _s, pi) => {
+    pi.fire("message_update", writing("t1", [OPEN, NEW]));
+    await until(() => did(log, "open") === 1);
+    await pi.run("renamed", { actions: [OPEN, NEW] });
+    assert.equal(did(log, "open"), 1);
+  }));
+
+test("what needs a yes, can't be undone or is refused by the gate waits for the whole call", () =>
+  withApp(async (_u, _l, ap, log, _s, pi) => {
+    const holds: any[] = [];
+    ap.on((ev) => { if (ev.type === "hold") { holds.push(ev); ap.answer(ev.id, "allow"); } });
+    pi.may = false;
+    pi.fire("message_update", writing("t0", [OPEN, NEW]));
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(did(log, "open"), 0, "the gate would have asked");
+    pi.may = true;
+    const list = [OPEN, NEW, { action: "click", label: "Send" }, TYPE];
+    pi.fire("message_update", writing("t1", list));
+    await until(() => did(log, "pointer") === 1);
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(holds.length, 0, "nobody is asked about half a call");
+    assert.equal(did(log, "pointer"), 1);
+    const r = await pi.run("t1", { actions: list });
+    assert.equal(holds.length, 1);
+    assert.equal(did(log, "pointer"), 2);
+    assert.match(said(r), /3\. Clicked "Send".*\n4\. Typed/);
+    for (const a of [{ action: "key", keys: "cmd+return" }, { action: "key", keys: "delete" }, { action: "type", text: "ls\n" }, { action: "click", label: "x", intent: "send" }, { action: "browser", to: "close_tab" }, { action: "drag" }, { action: "set_mode" }, null, "open"]) assert.equal(mayRunEarly(a), false, JSON.stringify(a));
+  }));
+
+test("a call that breaks off: what was done is told, nothing is done on top of it", () =>
+  withApp(async (_u, _l, _ap, log, _s, pi) => {
+    pi.fire("message_update", writing("t1", [OPEN, NEW]));
+    await until(() => did(log, "open") === 1);
+    pi.fire("message_end", { message: { role: "assistant", stopReason: "error" } });
+    const r = await pi.run("t2", { actions: [OPEN, NEW] });
+    assert.match(said(r), /broke off, but this part of it had already been done:\n1\. Opened "Notes"/);
+    assert.equal(did(log, "open"), 1);
+    assert.equal(did(log, "pointer"), 0);
+    assert.match(said(r), /"New Note"/, "with the screen as it is now");
+    await pi.run("t3", { action: "click", label: "New Note" });
+    assert.equal(did(log, "pointer"), 1, "and the next call runs as usual");
+  }));
+
+test("Privateer's window goes as soon as the first action has a name, and not for moving windows", async () => {
+  process.env.FAKE_COVERING = String(process.pid);
+  try {
+    await withApp(async (_u, _l, _ap, log, _s, pi) => {
+      for (const a of [{ action: "win" }, { action: "window" }]) pi.fire("message_update", writing("t1", [a]));
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(did(log, "aside"), 0);
+      pi.fire("message_start", { message: { role: "assistant" } });
+      pi.fire("message_update", writing("t2", [{ action: "click", label: "Tr" }]));
+      await until(() => did(log, "aside") === 1);
+      assert.equal(did(log, "pointer"), 0, "only the window: the step itself isn't whole yet");
+      const r = await pi.run("t2", { actions: [{ action: "click", label: "Trash" }] });
+      assert.equal(did(log, "aside"), 1);
+      assert.match(said(r), /Clicked "Trash"/);
+    });
+  } finally {
+    delete process.env.FAKE_COVERING;
+  }
+});
+
+test("Stop in the middle of a call being written ends it", () =>
+  withApp(async (_u, _l, ap, log, _s, pi) => {
+    pi.fire("message_update", writing("t1", [OPEN, NEW]));
+    await until(() => did(log, "open") === 1);
+    ap.stop("escape");
+    pi.fire("message_update", writing("t1", [OPEN, NEW, TYPE]));
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(did(log, "pointer"), 0);
+    const r = await pi.run("t1", { actions: [OPEN, NEW, TYPE] });
+    assert.match(said(r), /1\. Opened "Notes"[^]*Copilot was stopped, so the rest was not run/);
+    assert.deepEqual([did(log, "open"), did(log, "pointer"), did(log, "key")], [1, 0, 0], "and nothing is done twice");
+  }));
+
+// ─── Ending the turn with the last step ─────────────────────────────────────
+
+test("a call that finishes the task ends the turn, only when it plainly did", () =>
+  withApp(async (_u, _l, _ap, _log, say, pi) => {
+    const call = async (id: string, args: any, words = "Starting a new note.") => {
+      pi.fire("message_end", { message: { role: "assistant", stopReason: "toolUse", content: [...(words ? [{ type: "text", text: words }] : []), { type: "toolCall", id, name: "computer_control", arguments: args }] } });
+      return pi.run(id, args);
+    };
+    await say();
+    const silent = await call("a", { actions: [OPEN], last: true }, "");
+    assert.equal(silent.terminate, undefined, "nothing was said, so the person would get no answer");
+    const failed = await call("b", { actions: [{ action: "click", label: "Locked" }], last: true });
+    assert.equal(failed.terminate, undefined);
+    const nothing = await call("c", { actions: [{ action: "click", label: "Open" }, { action: "wait", ms: 0 }], last: true });
+    assert.equal(nothing.terminate, undefined);
+    const same = await call("d", { actions: [{ action: "key", keys: "escape" }], last: true });
+    assert.equal(same.terminate, undefined, "the screen did not change, so it may not have worked");
+    assert.equal((await call("e", { actions: [{ action: "move", label: "New Note" }], last: true })).terminate, undefined);
+    const plain = await call("f", { actions: [NEW] });
+    assert.equal(plain.terminate, undefined, "the model didn't say it was the last");
+    const done = await call("g", { actions: [TYPE], last: true });
+    assert.equal(done.terminate, true);
+    assert.equal(done.details.ended, true);
+    assert.match(said(done), /Typed 4 characters\.\nEvery step worked, so the turn ended here\./);
+    assert.equal(done.content.length, 1, "no picture: nobody is going to look at it");
+    assert.match(said(await pi.run("h", { action: "click", element: 1 })), /no element 1/, "and numbers the model never saw can't be used");
+  }));
+
+// ─── Which tools ride along ─────────────────────────────────────────────────
+
+test("tools that have nothing to do with the screen sleep while Copilot is on, and come back", () =>
+  withApp(async (_u, _l, ap, _log, say, pi) => {
+    const all = [...pi.active].sort();
+    const r = await say();
+    assert.deepEqual(pi.active.filter((n) => SLEEPS.has(n)), []);
+    assert.ok(pi.active.includes("bash"));
+    assert.match(r.systemPrompt, /asleep to keep you quick: video_compose, create_chart\./);
+    const woke = await pi.tools.copilot_app.execute("a", { do: "tools", name: "charts" });
+    assert.match(said(woke), /Awake from your next step: create_chart/);
+    assert.ok(pi.active.includes("create_chart") && !pi.active.includes("video_compose"));
+    assert.match(said(await pi.tools.copilot_app.execute("a", { do: "tools", name: "nothing" })), /Asleep: video_compose/);
+    await say();
+    assert.ok(pi.active.includes("create_chart"), "once woken it stays awake");
+    ap.stop("stopped");
+    assert.deepEqual([...pi.active].sort(), all.filter((n) => !n.startsWith("copilot_")), "Copilot's own go when it stops");
+    ap.arm({ mode: "act" });
+    assert.deepEqual([...pi.active].sort(), all, "turned on mid-turn, nothing is taken away");
+  }));
+
+test("a tool the conversation already used is never put to sleep", () => {
+  let active = ["read", "create_chart", "video_compose"];
+  const f = new ToolFocus({ getActiveTools: () => active, setActiveTools: (n) => void (active = n) });
+  const ctx = { sessionManager: { getBranch: () => [{ type: "message", message: { role: "assistant", content: [{ type: "toolCall", name: "create_chart" }] } }, { type: "compaction" }] } };
+  f.set(true, toolsUsed(ctx));
+  assert.deepEqual(active, ["read", "create_chart"]);
+  new ToolFocus({ getActiveTools: () => { throw new Error("not bound"); }, setActiveTools: () => {} }).set(true);
 });
 
 // ─── The screen that comes with what the person says ────────────────────────
@@ -323,7 +536,7 @@ test("a screen that is slow to come doesn't hold up the request, and isn't taken
 test("older screens that came with a request leave it like the others", () => {
   const msg = (i: number) => ({ role: "custom", customType: GLANCE_TYPE, content: [{ type: "text", text: "The user's screen" }, { type: "text", text: "Screenshot of display 1 …" }, { type: "image", data: `g${i}` }] });
   const out = trimScreenHistory([msg(0), msg(1), msg(2), msg(3)])!;
-  assert.deepEqual(out.flatMap((m) => m.content).filter((b: any) => b.type === "image").map((b: any) => b.data), ["g2", "g3"]);
+  assert.deepEqual(out.flatMap((m) => m.content).filter((b: any) => b.type === "image").map((b: any) => b.data), ["g3"]);
   assert.equal(trimScreenHistory([{ role: "custom", customType: "other", content: [{ type: "image", data: "a" }, { type: "image", data: "b" }, { type: "image", data: "c" }] }]), undefined);
 });
 

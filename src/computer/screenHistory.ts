@@ -17,7 +17,11 @@
 
 import { LIST_HEAD, OUTLINE_HEAD, SHOT_HEAD } from "./reading.ts";
 
-/** Two, so the model can compare before and after. */
+/**
+ * One of each display, at most this many. It used to be the last two of anything, to compare
+ * before and after; what changed is said in words now (tools/computer.ts whatChanged), and
+ * the second picture was half of every upload and read again by the model each step.
+ */
 export const KEEP_PICTURES = 2;
 /** A text-only model's whole view of the screen, and small; one more than pictures. */
 export const KEEP_OUTLINES = 3;
@@ -33,7 +37,7 @@ type Block = { type?: string; text?: string };
 
 /** The rewritten messages, or undefined when there was nothing old to drop. */
 export function trimScreenHistory(messages: any[]): any[] | undefined {
-  let pictures = 0;
+  const pictured = new Set<string>();
   let outlines = 0;
   const listed = new Set<string>();
   const drop = new Set<Block>();
@@ -44,7 +48,10 @@ export function trimScreenHistory(messages: any[]): any[] | undefined {
     for (const b of msg.content as Block[]) {
       if (b?.type === "text" && b.text?.startsWith(SHOT_HEAD)) shotNote = b;
       else if (b?.type === "image") {
-        if (++pictures > KEEP_PICTURES) {
+        const display = shotNote?.text?.slice(SHOT_HEAD.length).split(" ", 1)[0] ?? "";
+        const old = pictured.has(display) || pictured.size >= KEEP_PICTURES;
+        pictured.add(display);
+        if (old) {
           drop.add(b);
           if (shotNote) drop.add(shotNote);
         }

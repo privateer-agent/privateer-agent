@@ -44,6 +44,7 @@ import { basename } from "node:path";
 import { managedNames } from "./moatManifest.ts";
 import { migrateMcpProjection } from "../remote/mcpControl.ts";
 import type { GateController } from "../ext/permissionGate.ts";
+import { privateModeFromEnv } from "../permissions/privateMode.ts";
 import type { SendFileBridge } from "../tools/sendFile.ts";
 import type { CargoSaveBridge } from "../tools/cargo.ts";
 import type { ChartOpBridge } from "../tools/charts.ts";
@@ -424,7 +425,12 @@ export async function buildMoat(opts: MoatOptions): Promise<ExtensionFactory[]> 
       // same object goes to the gate — which stops prompting per action while it is
       // armed — and to the tools, which hold the consequential actions instead.
       if (opts.autopilot) opts.gate.autopilot = opts.autopilot;
-      factories.push(makeComputerTools(preview, opts.autopilot));
+      const { gate } = opts;
+      // The same answer decideToolCall gives for an armed screen action (ext/permissionGate.ts),
+      // which only ever sees a call that has been written to the end.
+      const early = () =>
+        gate.getMode() !== "plan" && !gate.getPrivate?.() && !privateModeFromEnv() && !(gate.getRemote?.() && gate.blockedWhenRemote?.("computer_control"));
+      factories.push(makeComputerTools(preview, opts.autopilot, { early }));
     }
   }
 

@@ -38,7 +38,7 @@
 import { Type } from "typebox";
 import { destination, isBrowserApp, pageNote, whatChanged } from "../computer/browser.ts";
 import { ComputerHelper, type CaptureResult, type ElementsResult, type ScreenElement, type WindowInfo } from "../computer/helper.ts";
-import { elementLine, elementsNote, findByName, fingerprint, hasText, isField, isReadable, outlineNote, SHOT_HEAD, stillThere, type Placed } from "../computer/reading.ts";
+import { elementLine, elementsNote, findByName, fingerprint, hasText, isField, isReadable, outlineNote, SHOT_HEAD, stillThere, ticks, type Placed } from "../computer/reading.ts";
 import {
   agentToDevice,
   clampMaxEdge,
@@ -51,6 +51,7 @@ import {
   type CapturePlan,
   type Display,
 } from "../computer/space.ts";
+import { ToolFocus, toolsUsed } from "../computer/focus.ts";
 import { AutopilotStopped, autopilotInstructions, MODE_NAMES, modeRule, type AppRequest, type AutopilotController, type AutopilotMode } from "../computer/autopilot.ts";
 import { assessAction, DECLARABLE_INTENTS, type TargetInfo } from "../computer/consequence.ts";
 import { tipFor } from "../computer/knowhow.ts";
@@ -123,7 +124,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Tool names these definitions register, for allow-list construction. Mirrors MEDIA_TOOL_NAMES. */
 export const COMPUTER_TOOL_NAMES = ["computer_capabilities", "screen_capture", "computer_control"] as const;
 
-function text(t: string, details: { failed?: boolean } = {}) {
+function text(t: string, details: { failed?: boolean } = {}): { content: any[]; details: { failed?: boolean; ended?: boolean }; terminate?: boolean } {
   return { content: [{ type: "text" as const, text: t }], details };
 }
 
@@ -149,9 +150,56 @@ function captureNote(plan: CapturePlan, display: Display, grid: boolean): string
 /** An error whose message is already written for the model. */
 class UserFacing extends Error {}
 
+/** Started while the model was still writing, and it turns out to need the person's yes. */
+class NotYet extends Error {}
+
 /** The helper let go because the person started using the machine. Nothing was pressed. */
 const GAVE_WAY = /^gave way/;
 const THEIR_TURN = "The user used the computer while you were waiting, so the rest was not done: the screen may be different now. Look at it as it is, keep whatever they did, and go on from there.";
+
+/**
+ * May this step run before the model has finished writing the call it is part of
+ * (`streamed`)? Not if it is the kind that can't be taken back, or that a call cut off half
+ * way should not have done: those wait for the whole message. What only turns out to need
+ * the person's yes once it is looked at waits too (NotYet).
+ */
+const EARLY = new Set(["open", "menu", "window", "browser", "click", "double_click", "right_click", "move", "scroll", "type", "fill", "key", "wait"]);
+export function mayRunEarly(a: any): boolean {
+  if (!a || typeof a !== "object" || !EARLY.has(a.action) || a.intent) return false;
+  if (a.action === "key") return !/(return|enter|delete|backspace)/i.test(String(a.keys ?? ""));
+  if (a.action === "type" || a.action === "fill") return !/[\r\n]/.test(String(a.text ?? ""));
+  if (a.action === "browser") return !/^(close|reload)/i.test(String(a.to ?? "").trim());
+  return true;
+}
+
+/**
+ * Does this half-written call stop right after an action and its comma? Parsed, not guessed:
+ * the same two characters inside something being typed leave a string open, which won't parse.
+ */
+function listEndsHere(raw: unknown): boolean {
+  const t = typeof raw === "string" ? raw.trimEnd() : "";
+  if (!t.endsWith("},")) return false;
+  try {
+    return Array.isArray(JSON.parse(`${t.slice(0, -1)}]}`).actions);
+  } catch {
+    return false;
+  }
+}
+
+/** Where a call has got to. Its own object because a call can be begun before it is whole. */
+interface Run {
+  done: string[];
+  /** How many of its actions have been dealt with. */
+  ran: number;
+  begun: boolean;
+  uncovered: boolean;
+  changed: boolean;
+  acted: boolean;
+  /** Nothing more to run: it finished badly, or the person stepped in. */
+  over?: "failed" | "theirs";
+  last?: { action: string; changed: boolean; waited: boolean };
+}
+const newRun = (): Run => ({ done: [], ran: 0, begun: false, uncovered: false, changed: false, acted: false });
 
 /**
  * Can the session's model actually see a picture?
@@ -223,8 +271,11 @@ function ownPids(): number[] {
  *                 so a host that has no permission UI worth illustrating — or a test —
  *                 can leave it out; when absent no preview is captured at all, which
  *                 also saves the second encode.
+ * @param may      `early`: whether the permission gate would let a screen action through
+ *                 without asking right now. Only then may one start before its call has
+ *                 been written to the end, because the gate only sees whole calls.
  */
-export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: AutopilotController) {
+export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: AutopilotController, may: { early?: () => boolean } = {}) {
   // Per SESSION, never per module — see the header.
   const helper = new ComputerHelper();
   /** The model in use points on a 0 to 1000 grid, so everything it reads and gives is on it. */
@@ -381,11 +432,17 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
       mark = fingerprint(now);
     }
     const settling = performance.now();
+    let ticking: string[] | undefined;
     for (;;) {
       const shot = shoot ? await shoot() : void (await sleep(SETTLE_MIN_MS));
       const next: ElementsResult = (await read(displayId)) ?? now;
       const nextMark = fingerprint(next);
       if (nextMark === mark || performance.now() - settling > SETTLE_MAX_MS) return { read: next, shot: shot ?? undefined };
+      // The same spot changing twice over is something that never stops, not a screen on its
+      // way. Waiting it out cost every step beside a clock or a spinner the whole limit.
+      const spots = ticks(now, next);
+      if (spots && ticking && spots.every((t) => ticking!.includes(t))) return { read: next, shot: shot ?? undefined };
+      ticking = spots;
       now = next;
       mark = nextMark;
     }
@@ -748,8 +805,7 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
         const withElements = params?.elements ?? (armed() || sight.kind === "described");
         const blocks = await look(display, edge, { elements: withElements, words: sight.kind === "described" && params?.picture !== true });
         if (sight.kind === "described" && blocks.some((b) => b.type === "image")) blocks.unshift({ type: "text" as const, text: DESCRIBED_NOTE(sight.by) } as any);
-        const notice = modeNotice();
-        if (notice) blocks.unshift({ type: "text" as const, text: notice } as any);
+        for (const note of [armed() ? takeLeftover() : undefined, modeNotice()]) if (note) blocks.unshift({ type: "text" as const, text: note } as any);
         return { content: blocks, details: {} };
       } catch (err) {
         return text(`Screen capture failed: ${(err as Error).message}`);
@@ -818,9 +874,10 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
       ),
       ...fields(false),
       action: Type.Optional(Type.Union(ACTIONS.map((a) => Type.Literal(a)), { description: "Just one action: the same fields as an item of `actions`." })),
+      last: Type.Optional(Type.Boolean({ description: "Copilot: this finishes the task and you have already said what you are doing. If every step works the turn ends here." })),
       look_after: Type.Optional(Type.Boolean({ description: "Return the new screen after the actions (default: on in Copilot)." })),
     }),
-    async execute(_id: string, params: Record<string, any>, _signal?: AbortSignal, _onUpdate?: unknown, ctx?: any) {
+    async execute(id: string, params: Record<string, any>, _signal?: AbortSignal, _onUpdate?: unknown, ctx?: any) {
       modelOf(ctx);
       const list: Record<string, any>[] = Array.isArray(params?.actions)
         ? params.actions.slice(0, MAX_BATCH + 1)
@@ -829,11 +886,20 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
           : [];
       if (!list.length) return text("Nothing to do: give `action`, or `actions: [...]`.");
       if (list.length > MAX_BATCH) return text(`Too many actions in one call: at most ${MAX_BATCH}.`);
+      // Some of it may have been done while the model was writing the rest. Known by its id,
+      // or by what it says: doing the same steps twice is the one thing that must not happen.
+      const begun = early && (early.id === id || JSON.stringify(list.slice(0, early.list.length)) === JSON.stringify(early.list)) ? early : undefined;
+      if (begun) {
+        early = undefined;
+        begun.closed = true;
+      }
 
       if (armed()) {
         const ap = autopilot!;
-        return ap.exclusive(() => runActions(list, true, params?.look_after ?? true, ctx));
+        return ap.exclusive(() => runActions(list, true, params?.look_after ?? true, ctx, false, begun?.run, params?.last === true && spokeWith === id));
       }
+      // Stopped with part of it done: the rest isn't asked for one by one, and nothing is done again.
+      if (begun?.run.done.length) return text([...begun.run.done, "Copilot was stopped, so the rest was not run. Do not continue on screen; tell the user what was done."].join("\n"), { failed: true });
       return runActions(list, false, params?.look_after ?? false, ctx);
     },
   };
@@ -1034,66 +1100,180 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
     }
   }
 
-  /** `spoken`: the person asked for it out loud a moment ago, so there is nobody to wait for. */
-  async function runActions(list: Record<string, any>[], ap: boolean, lookAfter: boolean, ctx: any, spoken = false) {
-    const avail = helper.availability();
-    if (!avail.available) return text(`Cannot control the screen.\n${avail.reason}`, { failed: true });
-    const done: string[] = [];
-    const notice = ap ? modeNotice() : null;
-    if (notice) done.push(notice);
+  /**
+   * The next action of a call. `spoken`: the person asked for it out loud a moment ago, so
+   * there is nobody to wait for.
+   */
+  async function step(run: Run, a: Record<string, any>, many: boolean, ap: boolean, spoken = false): Promise<void> {
+    const say = (t: string) => void run.done.push(many ? `${run.ran + 1}. ${t}` : t);
+    if (!run.begun) {
+      run.begun = true;
+      const notice = ap ? modeNotice() : null;
+      if (notice) run.done.push(notice);
+    }
     try {
+      // A click needs a moment to move the keyboard focus before anything is typed.
+      const was = run.last;
+      if (ap && was?.changed && was.action !== "wait" && was.action !== "open") await sleep(was.action === "type" ? 30 : a.action === "type" || a.action === "key" ? 90 : 60);
       // Arranging windows needs nothing uncovered, and Privateer's may be the one to move.
       // A spoken step is about whatever they are looking at, Privateer included.
-      if (ap && !spoken && !list.every((a) => a?.action === "window" || (a?.action === "browser" && a?.to === "read"))) await clearTheWay();
+      if (ap && !spoken && !run.uncovered && a.action !== "window" && !(a.action === "browser" && a.to === "read")) {
+        await clearTheWay();
+        run.uncovered = true;
+      }
+      if (ap) {
+        await autopilot!.ready();
+        if (!spoken && AIMED.has(String(a.action)) && (await theirTurn(run.ran === 0))) {
+          say(THEIR_TURN);
+          run.ran++;
+          run.changed = true;
+          run.over = "theirs";
+          return;
+        }
+        if (AIMED.has(String(a.action))) void follow();
+      }
+      const r = await runOne(a, ap);
+      if (ap && r.changed) void follow();
+      if (r.changed && a.action !== "wait") run.acted = true;
+      if (r.changed) run.changed = true;
+      say(r.text);
+      run.last = { action: String(a.action), changed: !!r.changed, waited: !!r.waited };
+      if (r.halt) run.over = "failed";
     } catch (err) {
-      return text(`Copilot stopped: ${(err as Error).message}. Do not continue on screen; tell the user what was done.`, { failed: true });
-    }
-    let changed = false;
-    let acted = false;
-    let stoppedEarly = false;
-    let failed = false;
-    for (let i = 0; i < list.length; i++) {
-      const a = list[i] ?? {};
-      try {
-        if (ap) {
-          await autopilot!.ready();
-          if (!spoken && AIMED.has(String(a.action)) && (await theirTurn(i === 0))) {
-            done.push(list.length > 1 ? `${i + 1}. ${THEIR_TURN}` : THEIR_TURN);
-            changed = true;
-            stoppedEarly = false;
-            break;
-          }
-        }
-        if (ap && AIMED.has(String(a.action))) void follow();
-        const r = await runOne(a, ap);
-        if (ap && r.changed) void follow();
-        if (r.changed && a.action !== "wait") acted = true;
-        done.push(list.length > 1 ? `${i + 1}. ${r.text}` : r.text);
-        if (r.changed) changed = true;
-        if (r.halt) {
-          failed = true;
-          stoppedEarly = i < list.length - 1;
-          break;
-        }
-        // A click needs a moment to move the keyboard focus before anything is typed.
-        const next = list[i + 1]?.action;
-        if (ap && next && r.changed && a.action !== "wait" && a.action !== "open") await sleep(a.action === "type" ? 30 : next === "type" || next === "key" ? 90 : 60);
-      } catch (err) {
-        const msg = err instanceof AutopilotStopped
+      if (err instanceof NotYet) throw err; // nothing was done: it runs with the rest of its call
+      say(
+        err instanceof AutopilotStopped
           ? `Copilot stopped: ${err.message}. Do not continue on screen; tell the user what was done.`
           : err instanceof UserFacing || err instanceof RangeError
             ? (err as Error).message
-            : `That action did not run: ${(err as Error).message}`;
-        done.push(list.length > 1 ? `${i + 1}. ${msg}` : msg);
-        failed = true;
-        stoppedEarly = i < list.length - 1;
-        // Something was done before this failed, or the screen isn't what the model
-        // thinks: either way it needs to see it to go on.
-        if (ap && !(err instanceof AutopilotStopped)) changed = true;
-        break;
-      }
+            : `That action did not run: ${(err as Error).message}`,
+      );
+      run.over = "failed";
+      // Something was done before this failed, or the screen isn't what the model
+      // thinks: either way it needs to see it to go on.
+      if (ap && !(err instanceof AutopilotStopped)) run.changed = true;
     }
-    if (stoppedEarly) done.push("The remaining actions were not run.");
+    run.ran++;
+  }
+
+  /** The call the model made right after saying something, with no other beside it. */
+  let spokeWith: string | undefined;
+
+  /**
+   * Is the task plainly done, so that the turn can end without asking the model again? That
+   * last call only ever said "done", and took as long as all the steps before it. The model
+   * says which call finishes the task; this is the check on it. Anything in doubt goes back
+   * to the model with the screen, as every call used to.
+   */
+  function plainlyDone(was: { mark?: string; dialog?: string }, now: ElementsResult | undefined): boolean {
+    return !!now && was.mark !== undefined && fingerprint(now) !== was.mark && !now.browser?.loading && (now.dialog === undefined || was.dialog !== undefined);
+  }
+
+  // ─── Starting before the model has finished writing ─────────────────────────
+  //
+  // A call of five steps takes the model seconds to write, and the first is plain as soon
+  // as the second has begun. Each step runs once it is complete, so the app is already open
+  // by the time the rest of the call arrives, and `execute` carries on from there.
+
+  let early: { id: string; run: Run; list: Record<string, any>[]; closed: boolean; going: boolean } | undefined;
+  /** An early step is running: one that needs a yes is put off instead of asked about. */
+  let hasty = false;
+  /** Steps done for a call that never came to anything. The model must hear of them. */
+  let leftover: string[] | undefined;
+  const asks = (c: { level: string }): boolean => {
+    if (hasty && c.level !== "none") throw new NotYet();
+    return c.level !== "none";
+  };
+
+  /** The model's message so far. */
+  function streamed(message: any, ctx: any): void {
+    if (!armed() || autopilot!.mode === "teach" || leftover || !Array.isArray(message?.content)) return;
+    // Only the first tool call: whatever comes before a later one hasn't been done yet.
+    const call = message.content.find((b: any) => b?.type === "toolCall");
+    if (call?.name !== "computer_control" || !call.id) return;
+    const actions = Array.isArray(call.arguments?.actions) ? call.arguments.actions : [call.arguments];
+    // Half a name is no name: "win" may yet be `window`, which needs nothing uncovered.
+    const first = String(actions[0]?.action ?? "");
+    if (!(ACTIONS as readonly string[]).includes(first) || actions.length > MAX_BATCH) return;
+    if (early?.id !== call.id) {
+      if (early || !may.early?.()) return;
+      modelOf(ctx);
+      early = { id: call.id, run: newRun(), list: [], closed: false, going: false };
+    }
+    const e = early!;
+    if (e.closed) return;
+    // The last one is still being written, unless a comma says there is another to come.
+    const whole = actions.length - (listEndsHere(call.partialArgs ?? call.partialJson) ? 0 : 1);
+    for (let i = e.list.length; i < whole; i++) e.list.push(structuredClone(actions[i]));
+    const uncover = !e.run.uncovered && first !== "window" && first !== "browser";
+    if (!e.going && (uncover || e.run.ran < e.list.length)) void hurry(e, uncover);
+  }
+
+  /** `uncover`: get Privateer's window out of the way now. It takes most of a second, at the start of nearly every task. */
+  async function hurry(e: NonNullable<typeof early>, uncover: boolean): Promise<void> {
+    e.going = true;
+    try {
+      if (uncover) {
+        await autopilot!.exclusive(async () => {
+          if (e.closed) return;
+          await clearTheWay();
+          e.run.uncovered = true;
+        });
+      }
+      while (!e.closed && !e.run.over && e.run.ran < e.list.length) {
+        const a = e.list[e.run.ran];
+        if (!mayRunEarly(a)) {
+          e.closed = true;
+          break;
+        }
+        await autopilot!.exclusive(async () => {
+          if (e.closed) return;
+          hasty = true;
+          try {
+            await step(e.run, a, true, true);
+          } catch {
+            e.closed = true; // NotYet
+          } finally {
+            hasty = false;
+          }
+        });
+      }
+    } catch {
+      e.closed = true; // stopped while the person was busy: the call itself will say so
+    } finally {
+      e.going = false;
+    }
+  }
+
+  /** The call being run early will never be made: it broke off, or was refused. */
+  function abandon(): void {
+    const e = early;
+    if (!e) return;
+    early = undefined;
+    e.closed = true;
+    void autopilot!.exclusive(async () => {
+      if (e.run.changed) leftover = e.run.done;
+    });
+  }
+  const takeLeftover = (): string | undefined => {
+    const l = leftover;
+    leftover = undefined;
+    return l && ["Your last call broke off, but this part of it had already been done:", ...l].join("\n");
+  };
+
+  async function runActions(list: Record<string, any>[], ap: boolean, lookAfter: boolean, ctx: any, spoken = false, run = newRun(), last = false) {
+    const avail = helper.availability();
+    if (!avail.available) return text(`Cannot control the screen.\n${avail.reason}`, { failed: true });
+    const broke = ap && !spoken ? takeLeftover() : undefined;
+    if (broke) {
+      run.done.push(broke, "So nothing was run this time: go on from the screen as it is now.");
+      run.changed = true;
+      run.over = "theirs";
+    }
+    while (!run.over && run.ran < list.length) await step(run, list[run.ran] ?? {}, list.length > 1, ap, spoken);
+    const { done, changed } = run;
+    const failed = run.over === "failed";
+    if (failed && run.ran < list.length) done.push("The remaining actions were not run.");
     if (!lookAfter || !changed || (ap && autopilot!.state === "off")) {
       if (!ap) done.push("Capture the screen to see the result.");
       return text(done.join("\n"), { failed });
@@ -1104,7 +1284,14 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
       const display = ap ? await workDisplay() : resolveDisplay(await listDisplays(), lastDisplayId);
       if (!display) return text(done.join("\n"));
       const edge = ap ? AUTOPILOT_MAX_EDGE : plans.get(display.id) ? Math.max(plans.get(display.id)!.width, plans.get(display.id)!.height) : DEFAULT_MAX_EDGE;
-      const blocks = await look(display, edge, { elements: ap, words: sight === "described", after: { expectChange: acted } });
+      const was = { mark: seen.get(display.id), dialog: lastRead.get(display.id)?.dialog };
+      const blocks = await look(display, edge, { elements: ap, words: sight === "described", after: { expectChange: run.acted && !run.last?.waited } });
+      if (ap && last && run.acted && !run.over && autopilot!.isArmed() && plainlyDone(was, lastRead.get(display.id))) {
+        // The model never saw this screen, so nothing may be called "the same as" it or aimed at by its numbers.
+        sent.delete(display.id);
+        elementsByDisplay.delete(display.id);
+        return { ...text([...done, "Every step worked, so the turn ended here."].join("\n")), details: { ended: true }, terminate: true };
+      }
       return { content: [{ type: "text" as const, text: done.join("\n") }, ...blocks], details: {} };
     } catch (err) {
       done.push(`(The screenshot after the actions failed: ${(err as Error).message})`);
@@ -1112,8 +1299,11 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
     }
   }
 
-  /** Run one action. `halt` stops a batch (a refusal or a denial), `changed` asks for a look. */
-  async function runOne(a: Record<string, any>, ap: boolean): Promise<{ text: string; changed?: boolean; halt?: boolean }> {
+  /**
+   * Run one action. `halt` stops a batch (a refusal or a denial), `changed` asks for a look,
+   * `waited` says the screen has already had its time to react and didn't.
+   */
+  async function runOne(a: Record<string, any>, ap: boolean): Promise<{ text: string; changed?: boolean; halt?: boolean; waited?: boolean }> {
     const action = String(a?.action ?? "");
     const teach = ap && autopilot!.mode === "teach";
 
@@ -1215,7 +1405,7 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
           return { text: "Keyboard focus is in Privateer's own window, so nothing was typed. Click into the app you mean first.", halt: true };
         }
         const verdict = assessAction({ action, keys, text: t, intent: a?.intent, target }, typedSinceReturn);
-        if (verdict.level !== "none") {
+        if (asks(verdict)) {
           const decision = await autopilot!.hold(verdict);
           if (decision === "deny") {
             return { text: `Not done — the user stopped it: ${verdict.reason}. Do not retry; ask them what to do.`, halt: true };
@@ -1234,8 +1424,8 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
       const before = ap && enter ? await page() : undefined;
       await giveWay(ap, () => helper.key({ action: "press", keys }));
       if (enter) typedSinceReturn = "";
-      if (before) await arrived(before.display, before.read, MIGHT_LEAD_MS);
-      return { text: `Pressed ${keys}.`, changed: true };
+      const waited = before ? !(await arrived(before.display, before.read, MIGHT_LEAD_MS)) : false;
+      return { text: `Pressed ${keys}.`, changed: true, waited };
     }
 
     // Everything below is a pointer action and needs a resolved coordinate space.
@@ -1274,7 +1464,7 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
         const other = assessAction({ action, intent: a?.intent, target: listed });
         if (verdict.level === "none" || (verdict.level === "review" && other.level === "confirm")) verdict = other;
       }
-      if (verdict.level !== "none") {
+      if (asks(verdict)) {
         autopilot!.pointer(from.displayId, from.device.x, from.device.y, "aim");
         const decision = await autopilot!.hold(verdict);
         if (decision === "deny") {
@@ -1303,13 +1493,14 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
     const pointerAction = action === "move" ? "move" : action === "double_click" ? "double_click" : "click";
     const before = ap && pointerAction === "click" && button === "left" ? await page(from.displayId) : undefined;
     await giveWay(ap, () => helper.pointer({ action: pointerAction, display: from.displayId, x: from.device.x, y: from.device.y, button, glideMs }));
+    let waited = false;
     if (before) {
       const limit = leadsAway(from.element, target, before.read);
-      if (limit) await arrived(before.display, before.read, limit, limit === LEADS_AWAY_MS ? LINK_LOOSE_MS : 0);
+      if (limit) waited = !(await arrived(before.display, before.read, limit, limit === LEADS_AWAY_MS ? LINK_LOOSE_MS : 0));
     }
     const what = action === "move" ? "Moved the pointer to" : action === "double_click" ? "Double-clicked" : action === "right_click" ? "Right-clicked" : "Clicked";
     const label = target?.label ?? from.element?.label;
-    return { text: `${what} ${where}${label && JSON.stringify(label) !== where ? ` (“${label}”)` : ""} on display ${from.displayId}.`, changed: action !== "move" };
+    return { text: `${what} ${where}${label && JSON.stringify(label) !== where ? ` (“${label}”)` : ""} on display ${from.displayId}.`, changed: action !== "move", waited };
   }
 
   /** The browser window in front as it is now, or undefined when that isn't what is in front. */
@@ -1405,7 +1596,7 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
     if (dest && ap) {
       // Going somewhere is reading, unless the address carries something out with it.
       const verdict = assessAction({ action: "open", text: dest.kind === "address" ? dest.url : undefined, intent: a?.intent });
-      if (verdict.level !== "none" && (await autopilot!.hold(verdict)) === "deny") {
+      if (asks(verdict) && (await autopilot!.hold(verdict)) === "deny") {
         return { text: `Not done — the user stopped it: ${verdict.reason}. Do not retry; ask them what to do.`, halt: true };
       }
     }
@@ -1496,7 +1687,7 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
     if (url && !/^https?:\/\//i.test(what)) return { text: "Only http and https addresses can be opened.", halt: true };
     if (ap) {
       const verdict = assessAction({ action: "open", text: what, intent: a?.intent });
-      if (verdict.level !== "none" && (await autopilot!.hold(verdict)) === "deny") {
+      if (asks(verdict) && (await autopilot!.hold(verdict)) === "deny") {
         return { text: `Not done — the user stopped it: ${verdict.reason}. Do not retry; ask them what to do.`, halt: true };
       }
       autopilot!.step("open", path ? what.replace(/\/+$/, "").split("/").pop() : url ? what.replace(/^https?:\/\//i, "").split(/[/?#]/, 1)[0] : what);
@@ -1551,7 +1742,7 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
     }
     if (ap) {
       const verdict = assessAction({ action: "click", intent: a?.intent, target: { ...target, label: target.label ?? path[path.length - 1] } });
-      if (verdict.level !== "none") {
+      if (asks(verdict)) {
         if ((await autopilot!.hold(verdict)) === "deny") {
           return { text: `Not done — the user stopped it: ${verdict.reason}. Do not retry; ask them what to do.`, halt: true };
         }
@@ -1627,14 +1818,19 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
       "While Copilot is on, get around Privateer itself, the app the user is talking to you through. Instant; use it instead of the mouse. " +
       "go: open one of its screens by name (agents, library, charts, cargo, inbox, routines, projects, audio, studio, sprites, 3d, settings, or a settings page such as models, voice, appearance, security, connectors, usage). " +
       "models: the models you can think with, matching `name` if given. model: think with the one called `name` from your next step. " +
-      "voices: your voices. voice: speak with the one called `name`.",
+      "voices: your voices. voice: speak with the one called `name`. tools: wake sleeping tools, `name` says which.",
     parameters: Type.Object({
-      do: Type.Union((["go", "models", "model", "voices", "voice"] as const).map((v) => Type.Literal(v))),
+      do: Type.Union((["go", "models", "model", "voices", "voice", "tools"] as const).map((v) => Type.Literal(v))),
       name: Type.Optional(Type.String()),
     }),
     async execute(_id: string, params: Record<string, any>) {
       if (!armed()) return text("Copilot is not on.");
       const ap = autopilot!;
+      if (params?.do === "tools") {
+        const up = focus?.wake(String(params?.name ?? "")) ?? [];
+        const rest = focus?.sleeping ?? [];
+        return text(up.length ? `Awake from your next step: ${up.join(", ")}.` : `Nothing asleep goes by that name.${rest.length ? ` Asleep: ${rest.join(", ")}.` : " Every tool you have is awake."}`);
+      }
       const request: AppRequest = { do: params?.do, ...(params?.name ? { name: String(params.name).trim().slice(0, 120) } : {}) };
       if ((request.do === "go" || request.do === "model" || request.do === "voice") && !request.name) return text("Say which one in `name`.");
       let answer = await ap.app(request);
@@ -1672,6 +1868,9 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
     }
   }
 
+  /** Which tools ride along (computer/focus.ts). */
+  let focus: ToolFocus | undefined;
+
   const register = (pi: { registerTool?: (def: unknown) => void; on?: (event: string, fn: (...a: any[]) => any) => void }): void => {
     pi.registerTool?.(computerCapabilitiesToolDefinition);
     pi.registerTool?.(screenCaptureToolDefinition);
@@ -1683,14 +1882,36 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
     // turn, so arming mid-conversation takes effect on the next prompt without a rebuild.
     if (autopilot) {
       offThinking?.();
+      const tools = (focus = new ToolFocus(pi as any));
+      let on = autopilot.isArmed();
       offThinking = autopilot.on((ev) => {
-        if (ev.type === "state") thinkFast(pi as any, ev.state !== "off");
+        if (ev.type !== "state") return;
+        thinkFast(pi as any, ev.state !== "off");
+        if (on === (ev.state !== "off")) return;
+        on = !on;
+        // Nothing is put to sleep until the next message: a turn may be under way.
+        if (on) tools.all();
+        else tools.set(false);
       });
+      pi.on?.("message_update", (event: any, ctx: any) => streamed(event?.message, ctx));
+      pi.on?.("message_end", (event: any) => {
+        const content = event?.message?.role === "assistant" && Array.isArray(event.message.content) ? event.message.content : undefined;
+        const calls = content?.filter((b: any) => b?.type === "toolCall") ?? [];
+        // Its words are all the person will hear, so without any the turn can't end there.
+        if (content) spokeWith = calls.length === 1 && content.some((b: any) => b?.type === "text" && b.text?.trim()) ? calls[0].id : undefined;
+        if (event?.message?.role === "assistant" && /^(error|aborted|length)$/.test(event.message.stopReason ?? "")) abandon();
+      });
+      // Its call was never made: refused, or malformed.
+      pi.on?.("message_start", (event: any) => {
+        if (event?.message?.role === "assistant") abandon();
+      });
+      pi.on?.("agent_end", () => abandon());
       // Another model comes with its own level.
       pi.on?.("model_select", () => {
         if (autopilot.isArmed()) thinkFast(pi as any, true);
       });
       pi.on?.("before_agent_start", async (event: any, ctx: any) => {
+        tools.set(autopilot.isArmed(), autopilot.isArmed() ? toolsUsed(ctx) : []);
         if (!autopilot.isArmed() || typeof event?.systemPrompt !== "string") return;
         toldMode = autopilot.mode;
         thinkFast(pi as any, true);
@@ -1698,8 +1919,11 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
         const screen = event.messageType === "custom" ? undefined : await glanceInTime(ctx);
         // Stopped while we looked: the screen is no longer ours to show.
         if (!autopilot.isArmed()) return;
+        // They see where things stand, whatever an earlier call left behind.
+        if (screen) leftover = undefined;
         return {
-          systemPrompt: `${event.systemPrompt}\n\n${autopilotInstructions(autopilot.mode, autopilot.startedFrom, !!screen)}`,
+          // Pi's own manuals are about two thousand characters, and no help on screen.
+          systemPrompt: `${event.systemPrompt.replace(/\n*<docs>\n[^]*?<\/docs>/, "")}\n\n${autopilotInstructions(autopilot.mode, autopilot.startedFrom, !!screen, tools.sleeping)}`,
           ...(screen ? { message: { customType: GLANCE_TYPE, content: screen, display: false } } : {}),
         };
       });

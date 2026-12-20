@@ -104,7 +104,8 @@ export function transcriptSnapshot(entries: readonly any[]): SnapshotEntry[] {
         break;
       }
       case "toolResult": {
-        midTurn = true;
+        // `ended`: Copilot finished the task with this call (tools/computer.ts), so nothing is owed.
+        midTurn = m.details?.ended !== true;
         const at = toolAt.get(String(m.toolCallId));
         const text = partsText(m.content);
         if (at === undefined) break; // a result whose call was compacted away
