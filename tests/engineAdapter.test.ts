@@ -95,3 +95,15 @@ test("a manual compaction outside a run does not open a turn in the app", () => 
   settle(a);
   assert.deepEqual(a.toEngineEvents({ type: "compaction_start", reason: "manual" }), []);
 });
+
+test("a run that ends on a tool call still finishes as done", () => {
+  // Copilot's `last` ends the turn on the call itself. "toolUse" made the app keep the
+  // turn open for two minutes, waiting for a next step that never came.
+  const reason = (stopReason: string) => {
+    const a = createEngineEventAdapter();
+    end(a, stopReason);
+    return settle(a).map((e) => (e.type === "finish" ? e.finishReason : e.type));
+  };
+  assert.deepEqual(reason("toolUse"), ["stop"]);
+  assert.deepEqual(reason("length"), ["length"]);
+});

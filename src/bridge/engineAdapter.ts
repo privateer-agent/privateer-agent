@@ -167,7 +167,11 @@ export function createEngineEventAdapter() {
           }];
         }
         if (msg?.stopReason === "aborted") return [{ type: "aborted" }];
-        return [{ type: "finish", usage: sessionTotal, finishReason: msg?.stopReason ?? "stop" }];
+        // The whole run is over, even when its last message was a tool call (a tool that ends
+        // the turn itself: Copilot's `last`). The app reads a "toolUse" finish as an older
+        // agent's step and held the turn open for two minutes.
+        const reason = String(msg?.stopReason ?? "stop");
+        return [{ type: "finish", usage: sessionTotal, finishReason: /^tool/i.test(reason) ? "stop" : reason }];
       }
 
       case "compaction_start":
