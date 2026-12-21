@@ -32,6 +32,8 @@ export interface SendFileBridge {
   isConnected(): boolean;
   /** Someone has this session open in the app. Optional: without it, connected counts. */
   hasController?(): boolean;
+  /** A file sent while the app is away is kept and fetched when it is back. */
+  keepsFiles?(): boolean;
   sendFile(file: { name: string; mediaType: string; base64: string; size: number }): Promise<{ ok: boolean; reason?: string }>;
 }
 
@@ -45,10 +47,12 @@ export async function sendFileFromDisk(
   abs: string,
   shown = abs,
 ): Promise<{ ok: boolean; text: string }> {
-  if (!bridge.isConnected()) {
+  // The app fetches what it missed (remoteBridge keepsFiles): nobody need be there now.
+  const keeps = bridge.keepsFiles?.() === true;
+  if (!keeps && !bridge.isConnected()) {
     return { ok: false, text: "Cannot send: this session isn't connected to the Privateer app right now. Ask the person to open it in the app, then try again." };
   }
-  if (bridge.hasController && !bridge.hasController()) {
+  if (!keeps && bridge.hasController && !bridge.hasController()) {
     return { ok: false, text: "Cannot send: nobody has this session open in the Privateer app right now, so the file would be lost. Say where the file is instead, or try again once the person opens this agent in the app." };
   }
   if (!existsSync(abs)) return { ok: false, text: `File not found: ${shown}` };
@@ -61,6 +65,9 @@ export async function sendFileFromDisk(
   const bytes = readFileSync(abs);
   const mediaType = mediaTypeForPath(abs);
   const res = await bridge.sendFile({ name: basename(abs), mediaType, base64: bytes.toString("base64"), size: bytes.length });
+  if (res.ok && keeps && bridge.hasController && !bridge.hasController()) {
+    return { ok: true, text: `${basename(abs)} (${bytes.length} bytes, ${mediaType}) is waiting for the person: they aren't in the app right now, and it appears in this chat when they open it. Say so.` };
+  }
   return res.ok
     ? { ok: true, text: `Sent ${basename(abs)} (${bytes.length} bytes, ${mediaType}) to the Privateer app.` }
     : { ok: false, text: `Couldn't send ${basename(abs)}: ${res.reason ?? "unknown error"}. Is the app currently connected?` };

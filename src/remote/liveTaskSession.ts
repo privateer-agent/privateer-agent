@@ -259,6 +259,7 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
     // session can sit for hours (spawnLifetime.ts), and until then the answer
     // existed only in a feed nobody was attached to. Cleared afterwards so stop()
     // doesn't file the same answer a second time.
+    onResultSeen: () => { lastAnswer = ""; },
     onUnwatchedResult: ({ prompt, content }) => {
       if (!deps.onResult || !content.trim()) return;
       lastAnswer = "";

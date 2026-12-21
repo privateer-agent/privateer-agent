@@ -413,6 +413,7 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
     // sit for hours first (spawnLifetime.ts) — and clear it so shutdown doesn't file
     // the same answer twice. Only a harbor spawn passes onResult; a session started
     // in a terminal has the terminal.
+    onResultSeen: () => { lastAnswer = ""; },
     onUnwatchedResult: ({ content }) => {
       if (!opts.onResult || !content.trim()) return;
       lastAnswer = "";

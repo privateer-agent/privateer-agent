@@ -11,6 +11,7 @@
 // within approvalTimeoutMs all resolve it to "deny". Nothing is ever allowed without
 // an answer.
 
+import { HeldFiles } from "./heldFiles.ts";
 import { randomUUID } from "node:crypto";
 import { noQuarterActive, noQuarterAtLaunch, setNoQuarter } from "../permissions/noQuarter.ts";
 // Pure env-var accessors (see config/privacyDisabled.ts) — no Pi, no node builtins,
@@ -84,7 +85,10 @@ export interface RelayLike {
   // transport built against an older shape still satisfies the interface; the
   // bridge's callers all treat a missing echo as "filter on", which is the safe read.
   sendPrivacy?(off: boolean): void;
-  sendFile(file: { name: string; mediaType: string; base64: string; size: number }): Promise<{ ok: boolean; reason?: string }>;
+  sendFile(file: { id?: string; name: string; mediaType: string; base64: string; size: number }): Promise<{ ok: boolean; reason?: string }>;
+  // What is held for the app (heldFiles.ts); it asks for what it lacks. Optional: a
+  // transport without it sends files once, as before.
+  sendFilesHeld?(files: { id: string; name: string; mediaType: string; size: number }[]): void;
   sendNotice(text: string): void;
   sendCommands(commands: { name: string; description?: string }[]): void;
   requestSelect(id: string, req: SelectRequest): void;
@@ -231,6 +235,11 @@ export interface RemoteBridgeConfig {
   // it to the account outbox → the app's Inbox). Called once per unwatched turn, after
   // the turn settles; `prompt` is what was asked, `content` the reply as streamed.
   onUnwatchedResult?: (result: { prompt: string; content: string }) => void;
+  // The app says the turn's reply reached a person's screen. The owner has nothing left to
+  // deliver: its closing answer must not go to the Inbox when the session ends later.
+  onResultSeen?: () => void;
+  // How long the app has to say so before the reply counts as unseen. Tests shorten it.
+  seenGraceMs?: number;
   onStatus?: (text: string) => void;
   // A file finished transferring down from the app. The owner registers it (e.g. into
   // an AttachmentStore) so the save_attachment tool can persist it.
@@ -302,6 +311,16 @@ export class RemoteBridge {
   // threw into a catch that only printed locally) with no terminal event, and the
   // driver watched a spinner nothing would ever clear. settleTurn closes the gap.
   private turnTerminalSent = false;
+  // Being attached is not being there: a phone put away keeps its socket for ~10s, and a
+  // reply finishing in that window counted as watched, so nobody was told (2026-12-21).
+  // An app that says `receipts` with its prompt confirms each reply it shows
+  // (`turn_seen`); without that inside seenGraceMs the reply is delivered as unwatched.
+  // Older apps confirm nothing and are read as before.
+  private turnReceipts = false;
+  private turnSeen = false;
+  private unseen?: { timer: ReturnType<typeof setTimeout>; prompt: string; content: string };
+  private readonly held = new HeldFiles();
+  private appAsksForFiles = false;
 
   // Unsubscribes the privacy watcher below. Held so a bridge that outlives its window
   // (the desktop builds one per window, in one process) stops writing to a transport
@@ -324,6 +343,10 @@ export class RemoteBridge {
     if (this.questionGrace) clearTimeout(this.questionGrace);
     this.questionGrace = undefined;
     if (this.waitingTimer) clearTimeout(this.waitingTimer);
+    // The owner files its closing answer itself on the way out; not twice.
+    if (this.unseen) clearTimeout(this.unseen.timer);
+    this.unseen = undefined;
+    this.held.clear();
     this.relay = undefined;
   }
 
@@ -337,8 +360,10 @@ export class RemoteBridge {
   // (including the ones RelayCallbacks marks optional) is defined — the bridge wires
   // them all.
   readonly callbacks: Required<RelayCallbacks> = {
-    onPrompt: (text) => {
+    onPrompt: (text, meta) => {
       this.remote = true; // a remote turn is now in flight → gate relays each action
+      // Whoever sends the next message has the last reply in front of them.
+      if (meta) { this.replySeen(); this.turnReceipts = meta.receipts === true; this.appAsksForFiles = this.turnReceipts; }
       // A message typed while a question is open IS the answer to it. The app shows the
       // question as a sheet over the composer, and people answer by typing anyway — the
       // turn is blocked on the question, so the text has nowhere else useful to go.
@@ -352,11 +377,15 @@ export class RemoteBridge {
         this.turnPrompt = text;
         this.turnText = "";
         this.turnTerminalSent = false;
+        this.turnSeen = false;
       }
       const attachments = this.pendingAttachments;
       this.pendingAttachments = [];
       this.cfg.onPrompt(text, attachments);
     },
+    onTurnSeen: () => { this.turnSeen = true; this.replySeen(); },
+    onFileWant: (ids) => void this.sendHeld(ids),
+    onFilesKept: (ids) => this.held.kept(ids),
     onInterrupt: () => this.cfg.onInterrupt?.(),
     onTerminate: () => this.cfg.onTerminate?.(),
     onRevoked: () => this.cfg.onRevoked?.(),
@@ -483,6 +512,11 @@ export class RemoteBridge {
       if (!changed) this.relay?.sendPrivacy?.(off);
     },
     onControllerAttached: () => {
+      // Someone just asked for the transcript (a phone back from sleep, another device that
+      // was watching): the reply is in what they are about to be sent.
+      this.replySeen();
+      // Ahead of the transcript, so the app knows a reply it is catching up on had files.
+      if (this.held.list().length) this.relay?.sendFilesHeld?.(this.held.list());
       if (this.getNoQuarter()) {
         this.relay?.sendNoQuarter(true);
       }
@@ -516,6 +550,8 @@ export class RemoteBridge {
     // `remote`) survives the departure.
     onControllerDetached: () => {
       this.remote = false;
+      // Gone without confirming the last reply: no need to wait out the rest.
+      this.replyUnseen();
       if (!this.cfg.holdApprovals) this.rejectAllPending();
       else if (this.pending.size) requestAttentionPush();
       this.holdOpenQuestions();
@@ -742,12 +778,34 @@ export class RemoteBridge {
     this.turnPrompt = "";
     this.turnText = "";
     this.turnTerminalSent = false;
+    const receipts = this.turnReceipts;
+    const seen = this.turnSeen;
+    this.turnReceipts = false;
     if (!driven || !content) return;
     // Unknown (a relay that can't report presence) counts as watched: better to skip
     // delivery than to duplicate something the app already showed in its feed.
     const watched = this.relay?.hasController ? this.relay.hasController() : !!this.relay?.isConnected();
-    if (watched) return;
-    this.cfg.onUnwatchedResult?.({ prompt, content });
+    if (!watched) { this.cfg.onUnwatchedResult?.({ prompt, content }); return; }
+    if (!receipts) return;
+    if (seen) { this.cfg.onResultSeen?.(); return; }
+    const timer = setTimeout(() => this.replyUnseen(), this.cfg.seenGraceMs ?? 8_000);
+    timer.unref?.();
+    this.unseen = { timer, prompt, content };
+  }
+
+  private replySeen(): void {
+    if (!this.unseen) return;
+    clearTimeout(this.unseen.timer);
+    this.unseen = undefined;
+    this.cfg.onResultSeen?.();
+  }
+
+  private replyUnseen(): void {
+    const u = this.unseen;
+    if (!u) return;
+    clearTimeout(u.timer);
+    this.unseen = undefined;
+    this.cfg.onUnwatchedResult?.({ prompt: u.prompt, content: u.content });
   }
 
   // Forward an EngineEvent up to the app. Safe to call for every event of every
@@ -779,7 +837,26 @@ export class RemoteBridge {
   // Stream a file up to the connected app (the send_file_to_client tool).
   async sendFile(file: { name: string; mediaType: string; base64: string; size: number }): Promise<{ ok: boolean; reason?: string }> {
     if (!this.relay) return { ok: false, reason: "remote access is not enabled" };
-    return this.relay.sendFile(file);
+    if (!this.keepsFiles()) return this.relay.sendFile(file);
+    const id = randomUUID();
+    this.held.hold({ id, ...file });
+    if (!this.hasController()) return { ok: true };
+    const res = await this.relay.sendFile({ id, ...file });
+    // Held: a link lost half way only means it goes again when the app is back.
+    return res.ok || this.held.get(id) ? { ok: true } : res;
+  }
+
+  // The app that sent the last prompt asks for files it missed, and this transport can say
+  // what is held: a file sent now arrives even if nobody is there yet.
+  keepsFiles(): boolean {
+    return this.appAsksForFiles && !!this.relay?.sendFilesHeld;
+  }
+
+  private async sendHeld(ids: readonly string[]): Promise<void> {
+    for (const id of ids) {
+      const f = this.held.get(id);
+      if (f) await this.relay?.sendFile(f);
+    }
   }
 
   // Hand an artifact to the app to encrypt and store as Cargo (the save_cargo tool),

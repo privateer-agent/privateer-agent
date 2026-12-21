@@ -189,7 +189,12 @@ export type AutopilotCommand =
 
 export interface RelayCallbacks {
   // A prompt arrived from the app — feed it into the turn loop (tagged remote).
-  onPrompt: (text: string) => void;
+  // `meta`: from the app over the relay. `receipts`: that app confirms the replies it shows
+  // and fetches files it missed (remoteBridge turnReceipts, heldFiles.ts).
+  onPrompt: (text: string, meta?: { receipts: boolean }) => void;
+  onTurnSeen?: () => void;
+  onFileWant?: (ids: string[]) => void;
+  onFilesKept?: (ids: string[]) => void;
   // The app asked to interrupt the in-flight turn.
   onInterrupt: () => void;
   // The app asked to turn remote access OFF entirely (the in-app "End remote
@@ -972,7 +977,7 @@ export class RelayClient {
         // its signed ts strictly increasing, so two real sends never share one.
         if (typeof frame.text !== "string") break;
         if (this.inboundFrame("prompt", { text: frame.text }, frame, { strict: true }) === "refused") break;
-        this.cb.onPrompt(frame.text);
+        this.cb.onPrompt(frame.text, { receipts: (frame as { receipts?: unknown }).receipts === true });
         // Tell every attached app what was asked, the moment it is taken: a device
         // watching while another drives saw the answer stream in with no question
         // above it until the turn ended and the transcript caught it up. The sender
@@ -980,6 +985,20 @@ export class RelayClient {
         // clipped: that is where the person's own words are (after any recap).
         this.rawSend({ type: "prompt_seen", text: frame.text.length > PROMPT_SEEN_MAX ? frame.text.slice(-PROMPT_SEEN_MAX) : frame.text });
         break;
+      // Presence and housekeeping, not control: unsigned, like the attach itself. The worst
+      // a relay can do with them is what it can do by dropping frames.
+      case "turn_seen":
+        this.cb.onTurnSeen?.();
+        break;
+      case "file_want":
+      case "files_kept": {
+        const ids = (frame as { ids?: unknown }).ids;
+        if (!Array.isArray(ids)) break;
+        const list = ids.filter((x): x is string => typeof x === "string").slice(0, 16);
+        if (frame.type === "file_want") this.cb.onFileWant?.(list);
+        else this.cb.onFilesKept?.(list);
+        break;
+      }
       case "interrupt":
         this.cb.onInterrupt();
         break;
@@ -1690,6 +1709,7 @@ export class RelayClient {
   // binary, so no redactSecrets (it would corrupt the bytes) — the caller decides
   // what's safe to send.
   async sendFile(file: {
+    id?: string;
     name: string;
     mediaType: string;
     base64: string;
@@ -1700,7 +1720,7 @@ export class RelayClient {
       return { ok: false, reason: `exceeds the ${Math.round(MAX_ATTACH_BYTES / (1024 * 1024))} MB relay limit` };
     }
     this.flushDeltas(); // land the file in order relative to buffered text
-    const id = randomUUID();
+    const id = file.id ?? randomUUID();
     this.rawSend({ type: "file_begin", id, name: file.name, mediaType: file.mediaType, size: file.size });
     for (let off = 0, seq = 0; off < file.base64.length; off += FILE_CHUNK_CHARS, seq++) {
       if (!this.isConnected()) return { ok: false, reason: "connection lost mid-transfer" };
@@ -1712,6 +1732,11 @@ export class RelayClient {
     if (!this.isConnected()) return { ok: false, reason: "connection lost mid-transfer" };
     this.rawSend({ type: "file_end", id });
     return { ok: true };
+  }
+
+  /** The files held for the app (heldFiles.ts): it answers with `file_want`. */
+  sendFilesHeld(files: { id: string; name: string; mediaType: string; size: number }[]): void {
+    this.rawSend({ type: "files_held", files });
   }
 
   // Echo the no-quarter (unattended auto-approve) state up to the controller so
