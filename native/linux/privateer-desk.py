@@ -1351,8 +1351,10 @@ def parent_relative(frame):
     """GTK 4 places each element within its parent and knows nothing of the screen (it was
     made for Wayland, where no app does). Its boxes are added up from the window down."""
     try:
-        name = (frame.get_toolkit_name() or "").lower()
-        version = frame.get_toolkit_version() or ""
+        # Asked of the app: a window doesn't say.
+        app = frame.get_application() or frame
+        name = (app.get_toolkit_name() or "").lower()
+        version = app.get_toolkit_version() or ""
     except Exception:
         return False
     return name.startswith("gtk") and version.split(".")[0] == "4"
@@ -1649,7 +1651,8 @@ def take(g, v):
                 g.word_count += len(t)
                 # What is inside says the same words again, unless it is a control.
                 in_control = role in ("label", "static", "caption", "status bar", "heading")
-    if role in LEAVES or (role == "combo box" and v.in_page):
+    # In a page a label holds its field ("<label>Name <input></label>").
+    if (role in LEAVES and not (v.in_page and role in ("label", "static", "text"))) or (role == "combo box" and v.in_page):
         return []
     c = v.clip
     if r is not None and role in ("document web", "document frame", "list", "list box", "tree", "tree table", "table",
@@ -1670,6 +1673,19 @@ def rank(e):
     if "label" not in e:
         return 3
     return 2 if e["role"] == "Link" else 1
+
+
+def dump(acc, depth, most):
+    """Diagnostics: a window's first levels, when nothing could be read from it."""
+    try:
+        note("%s%s %r states %s box %s, %d children" % ("  " * depth, rname(acc), name_of(acc)[:40], sorted(states(acc)),
+                                                        extents(acc), acc.get_child_count()))
+    except Exception as e:  # noqa: BLE001
+        note("%s(%s)" % ("  " * depth, e))
+        return
+    if depth < most:
+        for k in kids(acc, 6):
+            dump(k, depth + 1, most)
 
 
 def elements(req):
@@ -1813,6 +1829,8 @@ def elements(req):
         result["dialog"] = g.dialog
     if truncated:
         result["truncated"] = True
+    if DEBUG and frame is not None and not g.out:
+        dump(frame, 0, 4)
     note("read %s: %d controls in %d ms%s" % (main.cls or "window", len(g.out), (time.monotonic() - started) * 1000,
                                                ", gave up" if g.late else ""))
     return result
@@ -2253,28 +2271,33 @@ def focused_in(frame, deadline):
 
 
 def hit(frame, w, gx, gy, deadline):
-    """The deepest showing element whose box holds the point, its boxes added up from the
-    window down (GTK 4, which can't answer "what is at this point" on the screen)."""
-    best = None
-    stack = [(frame, origin_of(w), 0)]
-    while stack and time.monotonic() < deadline:
-        acc, origin, depth = stack.pop()
-        if depth > 0:
-            if S("SHOWING") not in states(acc):
+    """The deepest showing element whose box holds the point, the last drawn first. Asked
+    of the boxes, not the app: Firefox answers "what is here" with its window, and GTK 4
+    can't answer it at all (its boxes are added up from the window down)."""
+    relative = parent_relative(frame)
+
+    def inside(acc, origin, depth):
+        if depth > 60 or time.monotonic() > deadline:
+            return None
+        for k in reversed(kids(acc)):
+            if S("SHOWING") not in states(k):
                 continue
-            rel = extents(acc, True)
-            if rel is None:
+            if relative:
+                rel = extents(k, True)
+                r = [origin[0] + rel[0], origin[1] + rel[1], rel[2], rel[3]] if rel else None
+            else:
+                r = extents(k)
+            if r is None:
+                # A wrapper with no box of its own: what is inside it may still be here.
+                found = inside(k, origin, depth + 1)
+                if found is not None:
+                    return found
                 continue
-            r = [origin[0] + rel[0], origin[1] + rel[1], rel[2], rel[3]]
-            if not (r[0] <= gx < r[0] + r[2] and r[1] <= gy < r[1] + r[3]):
-                continue
-            best, inner = acc, (r[0], r[1])
-        else:
-            inner = origin
-        if depth < 60:
-            # Last drawn is on top: looked at first.
-            stack.extend((k, inner, depth + 1) for k in kids(acc))
-    return best
+            if r[0] <= gx < r[0] + r[2] and r[1] <= gy < r[1] + r[3]:
+                return inside(k, (r[0], r[1]), depth + 1) or k
+        return None
+
+    return inside(frame, origin_of(w), 0)
 
 
 def inspect_target(req):
@@ -2307,22 +2330,7 @@ def inspect_target(req):
     main = main_of(w.id, all_wins) or w
     if f is None:
         return {"app": app_json(main.app)}
-    if parent_relative(f):
-        return describe(hit(f, w, gx, gy, deadline) or f, main)
-    el, here = f, None
-    for _ in range(40):
-        if time.monotonic() > deadline:
-            break
-        try:
-            nxt = Atspi.Component.get_accessible_at_point(el, gx, gy, Atspi.CoordType.SCREEN)
-        except Exception:
-            nxt = None
-        if nxt is None:
-            break
-        if here is not None and nxt == here:
-            break
-        here = el = nxt
-    return describe(here or f, main)
+    return describe(hit(f, w, gx, gy, deadline) or f, main)
 
 
 def inspect_op(req):

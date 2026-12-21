@@ -227,7 +227,7 @@ await step("open the check page in Chrome, the browser in front", () => helper.o
   /chrome/i.test(r.app?.bundleId ?? "") ? undefined : `${r.app?.bundleId} came in front`);
 await sleep(2500);
 await picture("chrome", display);
-const chromeRead = await step("read Chrome's window: page, address, link, fields", () => helper.elements(display.id, 120, 400, true), (r) => {
+await step("read Chrome's window: page, address, link, fields", () => helper.elements(display.id, 120, 400, true), (r) => {
   if (!r.browser) return `no browser state; app ${r.app?.bundleId}`;
   if (!(r.browser.url ?? "").startsWith(`${origin}/a`)) return `the address is ${JSON.stringify(r.browser.url)}`;
   if (!r.elements.some((e) => e.role === "Link" && !e.bar && e.label === "Next page" && /\/b$/.test(e.url ?? ""))) return "the link is not listed with its address";
@@ -235,10 +235,6 @@ const chromeRead = await step("read Chrome's window: page, address, link, fields
   if (!r.browser.tabs.some((t) => t.active)) return "no tab is showing";
   return undefined;
 });
-if (!chromeRead?.browser?.url) {
-  // What AT-SPI sees of Chrome, to tell an empty tree from a missing one.
-  console.log(`     AT-SPI apps: ${show(await (helper as unknown as { call: (r: object) => Promise<unknown> }).call({ op: "apps" }).catch((e) => String(e)))}`);
-}
 await step("read Chrome's page as text", () => helper.page(), (p) => {
   const all = p.lines.join("\n");
   if (!/^## Privateer check page$/m.test(all)) return "no heading line";
