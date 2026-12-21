@@ -38,7 +38,11 @@ import subprocess
 import sys
 import time
 import unicodedata
+import warnings
 from urllib.parse import urlsplit
+
+# PyGObject marks some AT-SPI calls deprecated on stderr, once per call site: noise in the log.
+warnings.simplefilter("ignore", DeprecationWarning)
 
 DEBUG = os.environ.get("PRIVATEER_COMPUTER_DEBUG") == "1"
 
@@ -976,6 +980,8 @@ def open_url(url):
         raise Exception("only http and https addresses can be opened")
     before = before_now()
     f = front_window()
+    # A browser starting from cold takes seconds to show its first window.
+    cold = front_browser() is None
     # Someone working in one browser does not want the page in another.
     if f is not None and is_browser(f.app) and f.app.entry is not None:
         launch_entry(f.app.entry, url)
@@ -986,7 +992,7 @@ def open_url(url):
         if e is None:
             raise Exception("no browser was found on this computer")
         launch_entry(e, url)
-    wait_front(before, 5, True)
+    wait_front(before, 20 if cold else 5, True)
     return opened()
 
 
@@ -1000,7 +1006,7 @@ def open_browser():
         raise Exception("no browser was found on this computer")
     before = before_now()
     launch_entry(e)
-    wait_front(before, 10, True)
+    wait_front(before, 20, True)
     return opened()
 
 
@@ -1104,7 +1110,7 @@ def open_app(name):
         raise Exception('no app called "%s" was found on this computer' % name)
     before = before_now()
     launch_entry(pick)
-    wait_front(before, 10)
+    wait_front(before, 20)
     return opened()
 
 
@@ -1230,9 +1236,9 @@ def parent_of(acc):
         return None
 
 
-def extents(acc):
+def extents(acc, relative=False):
     try:
-        e = Atspi.Component.get_extents(acc, Atspi.CoordType.SCREEN)
+        e = Atspi.Component.get_extents(acc, Atspi.CoordType.PARENT if relative else Atspi.CoordType.SCREEN)
     except Exception:
         return None
     if e is None or e.width <= 0 or e.height <= 0 or e.width > 30000 or e.height > 30000:
@@ -1341,15 +1347,20 @@ def frame_for(w, tops=None):
     return showing[0] if len(showing) == 1 else None
 
 
-def offset_for(frame, w):
-    """GTK 4 answers in window coordinates whatever it is asked for: its window at (0, 0)
-    while X has it elsewhere. Then every box in it is moved by where the window is."""
-    r = extents(frame)
-    if r is None or w is None:
-        return (0, 0)
-    if abs(r[0]) <= 1 and abs(r[1]) <= 1 and (abs(w.client[0]) > 4 or abs(w.client[1]) > 4):
-        return (w.client[0], w.client[1])
-    return (0, 0)
+def parent_relative(frame):
+    """GTK 4 places each element within its parent and knows nothing of the screen (it was
+    made for Wayland, where no app does). Its boxes are added up from the window down."""
+    try:
+        name = (frame.get_toolkit_name() or "").lower()
+        version = frame.get_toolkit_version() or ""
+    except Exception:
+        return False
+    return name.startswith("gtk") and version.split(".")[0] == "4"
+
+
+def origin_of(w):
+    """Where a parent-relative window's (0, 0) is: the top left of what is seen of it."""
+    return (w.r[0], w.r[1])
 
 
 # --- Roles -------------------------------------------------------------------------------
@@ -1526,26 +1537,31 @@ def tab_title(t):
 
 
 class Visit(object):
-    __slots__ = ("acc", "clip", "in_page", "in_control", "in_dialog", "up_role", "root")
+    __slots__ = ("acc", "clip", "in_page", "in_control", "in_dialog", "up_role", "root", "origin")
 
-    def __init__(self, acc, clip_r, in_page, in_control, in_dialog, up_role=None, root=False):
+    def __init__(self, acc, clip_r, in_page, in_control, in_dialog, up_role=None, root=False, origin=None):
         self.acc, self.clip, self.in_page, self.in_control, self.in_dialog = acc, clip_r, in_page, in_control, in_dialog
-        self.up_role, self.root = up_role, root
+        self.up_role, self.root, self.origin = up_role, root, origin
 
 
 class Reading(object):
-    def __init__(self, d, browser, texts, deadline, offset):
-        self.d, self.browser, self.texts, self.deadline, self.offset = d, browser, texts, deadline, offset
+    def __init__(self, d, browser, texts, deadline, relative):
+        self.d, self.browser, self.texts, self.deadline, self.relative = d, browser, texts, deadline, relative
         self.out, self.words, self.tabs, self.pages = [], [], [], []
         self.word_count = 0
         self.dialog = None
         self.late = False
 
 
-def shifted(g, r):
-    if r is None or g.offset == (0, 0):
-        return r
-    return [r[0] + g.offset[0], r[1] + g.offset[1], r[2], r[3]]
+def box_of(g, acc, origin):
+    """An element's box on the screen, and where its children's boxes are counted from."""
+    if not g.relative:
+        return extents(acc), origin
+    rel = extents(acc, True)
+    if rel is None or origin is None:
+        return None, origin
+    r = [origin[0] + rel[0], origin[1] + rel[1], rel[2], rel[3]]
+    return r, (r[0], r[1])
 
 
 def take(g, v):
@@ -1563,7 +1579,13 @@ def take(g, v):
     st = states(acc)
     if not v.root and S("SHOWING") not in st:
         return []
-    r = shifted(g, extents(acc))
+    if v.root and g.relative:
+        # A window, counted from where X has it: its own box is the window's.
+        er = extents(acc, True)
+        r = [v.origin[0], v.origin[1], er[2], er[3]] if er else None
+        inner = v.origin
+    else:
+        r, inner = box_of(g, acc, v.origin)
     in_control, in_dialog = v.in_control, v.in_dialog
     if r is not None:
         if shared(r, v.clip) == 0 or r[2] < 2 or r[3] < 2:
@@ -1571,7 +1593,8 @@ def take(g, v):
     n = Node(acc, role, st, r)
     if g.browser and not v.in_page:
         if role == "document web":
-            g.pages.append((v, n))
+            pv = Visit(acc, v.clip, False, False, v.in_dialog, v.up_role, False, (r[0], r[1]) if (g.relative and r) else v.origin)
+            g.pages.append((pv, n))
             return []
         if role == "page tab":
             tab = {"title": tab_title(n.nm())}
@@ -1632,7 +1655,7 @@ def take(g, v):
     if r is not None and role in ("document web", "document frame", "list", "list box", "tree", "tree table", "table",
                                   "scroll pane", "viewport", "layered pane", "panel", "page tab list", "tool bar"):
         c = cut(r, v.clip)
-    return [Visit(k, c, v.in_page, in_control, in_dialog, role) for k in kids(acc)]
+    return [Visit(k, c, v.in_page, in_control, in_dialog, role, False, inner) for k in kids(acc)]
 
 
 CHROME_CONTROLS = 30
@@ -1683,7 +1706,8 @@ def elements(req):
             except Exception:
                 pass
             time.sleep(0.25)
-    g = Reading(d, browser, texts, started + limit, offset_for(frame, main) if frame is not None else (0, 0))
+    relative = frame is not None and parent_relative(frame)
+    g = Reading(d, browser, texts, started + limit, relative)
     queue = []
     # What the last click opened first, then the window itself, breadth first, as a person scans it.
     for dw in above(main, all_wins):
@@ -1692,7 +1716,7 @@ def elements(req):
             continue
         if g.dialog is None:
             g.dialog = clip(dw.title, 80) or ""
-        queue.append(Visit(df, dw.r, False, False, True, None, True))
+        queue.append(Visit(df, dw.r, False, False, True, None, True, origin_of(dw)))
     for t in tops:
         # An open menu is a window of its own in GTK.
         if t is frame or frame is None:
@@ -1701,12 +1725,19 @@ def elements(req):
             role = rname(t)
         except Exception:
             continue
-        if role in ("window", "menu", "popup menu") and S("SHOWING") in states(t):
-            tr = shifted(g, extents(t))
+        if role in ("window", "menu", "popup menu") and S("SHOWING") in states(t) and not relative:
+            tr = extents(t)
             if tr is not None:
                 queue.append(Visit(t, tr, False, False, False, None, True))
     if frame is not None:
-        queue.append(Visit(frame, main.r, False, False, False, None, True))
+        queue.append(Visit(frame, main.r, False, False, False, None, True, origin_of(main)))
+        if DEBUG:
+            try:
+                note("frame of %s: %r %r, %d children, toolkit %s %s, states %s" % (
+                    main.cls, rname(frame), name_of(frame), frame.get_child_count(), frame.get_toolkit_name(),
+                    frame.get_toolkit_version(), sorted(states(frame))))
+            except Exception as e:  # noqa: BLE001
+                note("frame of %s: %s" % (main.cls, e))
     else:
         note("%s shows nothing to assistive tools (started before they were turned on?)" % (main.app.name or main.cls))
     truncated = frame is None
@@ -1730,7 +1761,7 @@ def elements(req):
         g.out = []
         g.pages.sort(key=lambda p: -shared(p[1].r, p[0].clip))
         for (pv, pn) in g.pages[:1]:
-            stack = list(reversed(take(g, Visit(pn.acc, pv.clip, True, False, pv.in_dialog, None, True))))
+            stack = list(reversed(take(g, Visit(pn.acc, pv.clip, True, False, pv.in_dialog, None, True, pv.origin))))
             while stack:
                 if len(g.out) >= most * 3:
                     truncated = True
@@ -2221,7 +2252,32 @@ def focused_in(frame, deadline):
     return found[0] if found else None
 
 
-def inspect_op(req):
+def hit(frame, w, gx, gy, deadline):
+    """The deepest showing element whose box holds the point, its boxes added up from the
+    window down (GTK 4, which can't answer "what is at this point" on the screen)."""
+    best = None
+    stack = [(frame, origin_of(w), 0)]
+    while stack and time.monotonic() < deadline:
+        acc, origin, depth = stack.pop()
+        if depth > 0:
+            if S("SHOWING") not in states(acc):
+                continue
+            rel = extents(acc, True)
+            if rel is None:
+                continue
+            r = [origin[0] + rel[0], origin[1] + rel[1], rel[2], rel[3]]
+            if not (r[0] <= gx < r[0] + r[2] and r[1] <= gy < r[1] + r[3]):
+                continue
+            best, inner = acc, (r[0], r[1])
+        else:
+            inner = origin
+        if depth < 60:
+            # Last drawn is on top: looked at first.
+            stack.extend((k, inner, depth + 1) for k in kids(acc))
+    return best
+
+
+def inspect_target(req):
     if Atspi is None or X is None:
         raise Exception("what is on screen can't be asked here")
     all_wins = windows(True)
@@ -2233,10 +2289,10 @@ def inspect_op(req):
             return {}
         tops = toplevels_of(w.pid, w.title)
         f = frame_for(w, tops)
-        if f is None:
-            return {"app": app_json(w.app)}
-        el = focused_in(f, deadline)
         main = main_of(w.id, all_wins) or w
+        if f is None:
+            return {"app": app_json(main.app)}
+        el = focused_in(f, deadline)
         return describe(el, main) if el is not None else {"app": app_json(main.app)}
     all_screens = screens()
     d = pick_screen(all_screens, req.get("display"))
@@ -2251,14 +2307,14 @@ def inspect_op(req):
     main = main_of(w.id, all_wins) or w
     if f is None:
         return {"app": app_json(main.app)}
-    off = offset_for(f, w)
-    px, py = gx - off[0], gy - off[1]
+    if parent_relative(f):
+        return describe(hit(f, w, gx, gy, deadline) or f, main)
     el, here = f, None
     for _ in range(40):
         if time.monotonic() > deadline:
             break
         try:
-            nxt = Atspi.Component.get_accessible_at_point(el, px, py, Atspi.CoordType.SCREEN)
+            nxt = Atspi.Component.get_accessible_at_point(el, gx, gy, Atspi.CoordType.SCREEN)
         except Exception:
             nxt = None
         if nxt is None:
@@ -2267,6 +2323,10 @@ def inspect_op(req):
             break
         here = el = nxt
     return describe(here or f, main)
+
+
+def inspect_op(req):
+    return {"target": inspect_target(req)}
 
 
 def reveal_op(req):
@@ -2298,6 +2358,18 @@ def reveal_op(req):
 # --- Dispatch ----------------------------------------------------------------------------
 
 
+def apps_op(_req):
+    """What AT-SPI sees: for the check script's diagnostics."""
+    out = []
+    for a in atspi_apps():
+        try:
+            out.append({"name": name_of(a), "pid": pid_of(a), "toolkit": "%s %s" % (a.get_toolkit_name(), a.get_toolkit_version()),
+                        "windows": [[rname(k), name_of(k), k.get_child_count()] for k in kids(a, 10)]})
+        except Exception as e:  # noqa: BLE001
+            out.append({"error": str(e)})
+    return {"apps": out}
+
+
 def hello(_req):
     if Atspi is not None:
         turn_on_assistive_tools()
@@ -2317,6 +2389,7 @@ OPS = {
     "windows": windows_json,
     "window": place_window,
     "reveal": reveal_op,
+    "apps": apps_op,
 }
 
 

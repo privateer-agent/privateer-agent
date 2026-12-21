@@ -466,8 +466,14 @@ function keyAction(req) {
     if (!text) return;
     if (isWayland) return ydo(['type', text]);
     // --clearmodifiers so a modifier the user is physically holding does not turn the
-    // typed text into a stream of shortcuts.
-    return xdo(['type', '--clearmodifiers', '--delay', '6', text]);
+    // typed text into a stream of shortcuts. A new line is the Return key: xdotool's own
+    // typing of one never reached GTK 4's editor.
+    const lines = text.split(/\r\n|\r|\n/);
+    lines.forEach((line, i) => {
+      if (i) xdo(['key', '--clearmodifiers', 'Return']);
+      if (line) xdo(['type', '--clearmodifiers', '--delay', '6', line]);
+    });
+    return;
   }
   if (req.action !== 'press') throw new Error('unknown key action');
 
@@ -602,7 +608,7 @@ function watch(on) {
 // a screen reader. One long-lived child, started with the first `hello`; a request it
 // can't answer in time ends it, and the next request starts a fresh one.
 
-const DESK_OPS = new Set(['elements', 'inspect', 'tabs', 'tab', 'page', 'open', 'aside', 'windows', 'window', 'reveal']);
+const DESK_OPS = new Set(['elements', 'inspect', 'tabs', 'tab', 'page', 'open', 'aside', 'windows', 'window', 'reveal', 'apps']);
 let desk = null;
 let deskHello = null;
 

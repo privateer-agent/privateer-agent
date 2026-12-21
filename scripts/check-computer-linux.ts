@@ -86,11 +86,10 @@ const display = displays.find((d) => d.primary) ?? displays[0];
 
 // ─── An ordinary app: GNOME's text editor (GTK 4) ───────────────────────────
 const EDITOR = /gnome-text-edit/i;
-const opened = await step("open the app \"Text Editor\" by name", () => helper.open({ app: "Text Editor" }), (r) =>
+await step("open the app \"Text Editor\" by name", () => helper.open({ app: "Text Editor" }), (r) =>
   EDITOR.test(r.app?.bundleId ?? "") ? undefined : `the editor is not in front (${r.app?.bundleId})`);
 await sleep(1500);
 await picture("editor", display);
-const editorPid = opened?.app?.pid;
 await step("type two lines with an accent", () => helper.key({ action: "type", text: "Hello café\nsecond line" }));
 await sleep(300);
 await step("read the editor's controls with their words", () => helper.elements(display.id, 120, 400, true), (r) => {
@@ -102,6 +101,24 @@ await step("read the editor's controls with their words", () => helper.elements(
   if (!/second line/.test(field.value ?? "") || /café ?second/.test(field.value ?? "")) return `the line break was lost: ${JSON.stringify(field.value)}`;
   return undefined;
 });
+// GTK 4 places each element within its parent: the boxes must still land on the screen.
+const editorRead = await step("the editor's boxes are where they are on screen", async () => {
+  const [r, wins] = await Promise.all([helper.elements(display.id, 120, 400, false), helper.windows()]);
+  return { r, win: wins.find((w) => /text editor/i.test(w.app)) };
+}, ({ r, win }) => {
+  const area = r.elements.find((e) => e.role === "TextArea");
+  const close = r.elements.find((e) => e.label === "Close");
+  if (!area || !close || !win) return "no text area, Close button or window";
+  if (close.x <= area.x + 50) return `the Close button (x ${close.x}) is not right of the text (x ${area.x})`;
+  if (area.y <= close.y) return `the text (y ${area.y}) is not below the Close button (y ${close.y})`;
+  if (area.x < (win.x ?? 0) || area.x + area.w > (win.x ?? 0) + win.w + 2) return "the text is outside its window";
+  return undefined;
+});
+await step("inspect the middle of the text: the text area", async () => {
+  const area = editorRead?.r.elements.find((e) => e.role === "TextArea");
+  if (!area) throw new Error("no text area to aim at");
+  return helper.inspect({ display: display.id, x: area.x + area.w / 2, y: area.y + area.h / 2 });
+}, (t) => (t.role === "TextArea" ? undefined : `under the middle is ${t.role} ${t.label ?? ""}`));
 await step("inspect what has the keyboard", () => helper.inspect({ focused: true }), (t) =>
   /TextArea|TextField/.test(String(t.role)) && EDITOR.test(t.app?.bundleId ?? "") ? undefined : "not the editor's text box");
 await step("press keys by name: ctrl+a, then ctrl+plus", async () => {
@@ -120,12 +137,6 @@ await step("minimise the editor, then bring it back", async () => {
   await helper.placeWindow("Text Editor", "minimize", []);
   return helper.placeWindow("Text Editor", "front", []);
 }, (r) => (r.window?.minimized ? "still minimised" : undefined));
-if (editorPid) {
-  await step("step aside: with the editor named as ours, something else comes in front", async () => {
-    await helper.aside([editorPid]);
-    return helper.grants();
-  }, (g) => (g.frontmostPid === editorPid ? "the editor is still in front" : undefined));
-}
 
 // ─── A browser, on pages served here ─────────────────────────────────────────
 // Our own pages, not a public site: example.com changed under the first runs of this check.
@@ -216,7 +227,7 @@ await step("open the check page in Chrome, the browser in front", () => helper.o
   /chrome/i.test(r.app?.bundleId ?? "") ? undefined : `${r.app?.bundleId} came in front`);
 await sleep(2500);
 await picture("chrome", display);
-await step("read Chrome's window: page, address, link, fields", () => helper.elements(display.id, 120, 400, true), (r) => {
+const chromeRead = await step("read Chrome's window: page, address, link, fields", () => helper.elements(display.id, 120, 400, true), (r) => {
   if (!r.browser) return `no browser state; app ${r.app?.bundleId}`;
   if (!(r.browser.url ?? "").startsWith(`${origin}/a`)) return `the address is ${JSON.stringify(r.browser.url)}`;
   if (!r.elements.some((e) => e.role === "Link" && !e.bar && e.label === "Next page" && /\/b$/.test(e.url ?? ""))) return "the link is not listed with its address";
@@ -224,6 +235,10 @@ await step("read Chrome's window: page, address, link, fields", () => helper.ele
   if (!r.browser.tabs.some((t) => t.active)) return "no tab is showing";
   return undefined;
 });
+if (!chromeRead?.browser?.url) {
+  // What AT-SPI sees of Chrome, to tell an empty tree from a missing one.
+  console.log(`     AT-SPI apps: ${show(await (helper as unknown as { call: (r: object) => Promise<unknown> }).call({ op: "apps" }).catch((e) => String(e)))}`);
+}
 await step("read Chrome's page as text", () => helper.page(), (p) => {
   const all = p.lines.join("\n");
   if (!/^## Privateer check page$/m.test(all)) return "no heading line";
@@ -231,6 +246,13 @@ await step("read Chrome's page as text", () => helper.page(), (p) => {
   if (!/Apple \| 3/.test(all)) return "the table is not in rows";
   return undefined;
 });
+const chromePid = (await helper.grants()).frontmostPid;
+if (chromePid) {
+  await step("step aside: with Chrome named as ours, something else comes in front", async () => {
+    await helper.aside([chromePid]);
+    return helper.grants();
+  }, (g) => (g.frontmostPid === chromePid ? "Chrome is still in front" : undefined));
+}
 server.close();
 
 // ─── Files ───────────────────────────────────────────────────────────────────
