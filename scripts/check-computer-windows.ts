@@ -11,6 +11,7 @@
  */
 
 import { mkdirSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ComputerHelper } from "../src/computer/helper.ts";
@@ -124,33 +125,87 @@ if (notepadPid) {
   }, (g) => (g.frontmostPid === notepadPid ? "Notepad is still in front" : undefined));
 }
 
-// ─── A browser ───────────────────────────────────────────────────────────────
-await step("open https://example.com", () => helper.open({ url: "https://example.com/" }), (r) => (r.app?.bundleId ? undefined : "nothing came in front"));
-await sleep(4000);
+// ─── A browser, on pages served here ─────────────────────────────────────────
+// Our own pages, not a public site: example.com changed under the first runs of this check.
+const PAGES: Record<string, string> = {
+  "/a": `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Privateer check page</title></head><body>
+<h1>Privateer check page</h1>
+<p>Some words to read. <a href="/b">Next page</a></p>
+<p><label>Your name <input id="name"></label></p>
+<p><label>Password <input type="password" id="pw"></label></p>
+<p><label>Message <textarea rows="5" cols="40"></textarea></label></p>
+<p><button>Send</button></p>
+<ul><li>First point</li><li>Second point</li></ul>
+<table><tr><th>Fruit</th><th>Price</th></tr><tr><td>Apple</td><td>3</td></tr></table>
+<div style="height:3000px"></div>
+<p><button>Far down button</button></p>
+</body></html>`,
+  "/b": `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Second check page</title></head><body><h1>Second check page</h1><p>Nothing else.</p></body></html>`,
+};
+const server = createServer((req, res) => {
+  const body = PAGES[req.url ?? ""];
+  res.writeHead(body ? 200 : 404, { "content-type": "text/html; charset=utf-8" });
+  res.end(body ?? "not here");
+});
+await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+await step("open the check page", () => helper.open({ url: `${origin}/a` }), (r) => (r.app?.bundleId ? undefined : "nothing came in front"));
+await sleep(3000);
 await picture("browser", display);
 const page = await step("read the browser window: page, address, tabs", () => helper.elements(display.id, 120, 400, true), (r) => {
   if (!r.browser) return `no browser state; app ${r.app?.bundleId}`;
-  if (!/example\.com/.test(r.browser.url ?? "")) return `the address is ${JSON.stringify(r.browser.url)}`;
-  if (!r.browser.tabs.length) return "no tabs";
-  if (!r.elements.some((e) => e.role === "Link" && !e.bar)) return "no link in the page";
+  if (!(r.browser.url ?? "").startsWith(`${origin}/a`)) return `the address is ${JSON.stringify(r.browser.url)}`;
+  if (!r.browser.tabs.some((t) => t.active && /Privateer check page/.test(t.title))) return "the tab is not listed as showing";
+  const link = r.elements.find((e) => e.role === "Link" && !e.bar && e.label === "Next page");
+  if (!link) return "the link is not listed";
+  if (!/\/b$/.test(link.url ?? "")) return `the link goes to ${link.url}`;
+  if (!r.elements.some((e) => e.role === "TextField" && /Your name/.test(e.label ?? ""))) return "the name field is not listed";
+  if (!r.elements.some((e) => e.secure)) return "the password field is not marked secure";
+  if (!r.elements.some((e) => e.role === "TextArea" && /Message/.test(e.label ?? ""))) return "the message box is not a TextArea";
+  if (!r.elements.some((e) => e.role === "Button" && e.label === "Send" && !e.bar)) return "the Send button is not listed";
   if (!r.elements.some((e) => e.bar)) return "none of the browser's own controls";
+  if (r.elements.some((e) => e.label === "Far down button")) return "a button out of view was listed";
+  if (!r.texts?.some((t) => /Privateer check page/.test(t.text))) return "the heading is not among the words";
   return undefined;
 });
-if (page?.texts) console.log(`     words on the page: ${show(page.texts.slice(0, 8))}`);
-await step("read the whole page as text", () => helper.page(), (p) => (p.lines.some((l) => /Example Domain/.test(l)) ? undefined : "the page's heading is not in it"));
+await step("read the whole page as text", () => helper.page(), (p) => {
+  const all = p.lines.join("\n");
+  if (!/^## Privateer check page$/m.test(all)) return "no heading line";
+  if (!all.includes("[Next page](/b)")) return "the link is not written with its address";
+  if (!/Fruit \| Price/.test(all) || !/Apple \| 3/.test(all)) return "the table is not in rows";
+  if (!/^- First point$/m.test(all)) return "the list is not in points";
+  if (!/\{button "Far down button"\}/.test(all)) return "what is out of view is missing";
+  return undefined;
+});
 await step("inspect the link's centre", async () => {
   const link = page?.elements.find((e) => e.role === "Link" && !e.bar);
   if (!link) throw new Error("no link to aim at");
   return helper.inspect({ display: display.id, x: link.x + link.w / 2, y: link.y + link.h / 2 });
-}, (t) => (t.role === "Link" ? undefined : `under the link is a ${t.role}`));
-await step("open a second page, in the same browser", () => helper.open({ url: "https://www.iana.org/help/example-domains" }));
-await sleep(4000);
-await step("list the browser's tabs", () => helper.tabs(), (r) => (r.tabs.length >= 2 ? undefined : `${r.tabs.length} tab(s)`));
-await step("go to the first tab by its title", () => helper.tab("Example Domain"), (t) => (/Example Domain/i.test(t) ? undefined : t));
+}, (t) => (t.role === "Link" && t.label === "Next page" ? undefined : `under the link is ${t.role} ${t.label}`));
+await step("click the name field and type in it", async () => {
+  const field = page?.elements.find((e) => e.role === "TextField" && /Your name/.test(e.label ?? ""));
+  if (!field) throw new Error("no field to aim at");
+  await helper.pointer({ action: "click", display: display.id, x: field.x + field.w / 2, y: field.y + field.h / 2 });
+  await sleep(200);
+  await helper.key({ action: "type", text: "Ana Ñúñez" });
+  await sleep(200);
+  return (await helper.elements(display.id, 120, 400, true)).elements.find((e) => e.focused);
+}, (e) => (e?.value === "Ana Ñúñez" ? undefined : `the focused field holds ${JSON.stringify(e?.value)}`));
+await step("inspect the focused field: a browser's text field", () => helper.inspect({ focused: true }), (t) =>
+  t.role === "TextField" && /msedge|chrome/.test(t.app?.bundleId ?? "") ? undefined : `${t.role} in ${t.app?.bundleId}`);
+await step("bring the far-down button into view by its name", () => helper.reveal("Far down button"), (found) => (found ? undefined : "not found"));
 await sleep(500);
-await step("the address followed", () => helper.elements(display.id, 60, 400, false), (r) => (/example\.com/.test(r.browser?.url ?? "") ? undefined : `the address is ${r.browser?.url}`));
-await step("bring something of that name into view", () => helper.reveal("More information..."));
+await step("it is on screen now", () => helper.elements(display.id, 120, 400, false), (r) => (r.elements.some((e) => e.label === "Far down button") ? undefined : "still out of view"));
+await step("open a second page, in the same browser", () => helper.open({ url: `${origin}/b` }));
+await sleep(2500);
+await step("list the browser's tabs", () => helper.tabs(), (r) => (r.tabs.length >= 2 ? undefined : `${r.tabs.length} tab(s)`));
+await step("go to the first tab by its title", () => helper.tab("Privateer check"), (t) => (/Privateer check page/.test(t) ? undefined : t));
+await sleep(500);
+await step("the address followed", () => helper.elements(display.id, 60, 400, false), (r) => ((r.browser?.url ?? "").endsWith("/a") ? undefined : `the address is ${r.browser?.url}`));
+await refused("a tab name that matches nothing is refused with the list", () => helper.tab("no such tab anywhere"));
 await step("open the browser in use", () => helper.open({ browser: true }));
+server.close();
 
 // ─── Files ───────────────────────────────────────────────────────────────────
 const folder = join(tmpdir(), "privateer check folder");
