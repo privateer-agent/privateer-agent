@@ -97,8 +97,8 @@ export function agentCopilotRefusal(reason: AgentCopilotReason): string {
   switch (reason) {
     case "app-closed": return "Copilot runs in the Privateer desktop app, which isn't open on this computer. Ask the person to open it.";
     case "old-app": return "The Privateer desktop app on this computer is too old for this. Ask the person to update it.";
-    case "screen-control-off": return "Screen control is off on this computer. The person can turn it on in Privateer's Settings, Security.";
-    case "permissions": return "This computer hasn't given Privateer permission to see the screen or use the mouse. The person can fix that in Privateer's Settings, Security.";
+    case "screen-control-off": return "Screen control is off on this computer. Privateer shows the person what to switch on there (also in its Settings, Security). Tell them, and try again once they say it is done.";
+    case "permissions": return "macOS hasn't given Privateer permission to see the screen or use the mouse. Privateer shows the person how to allow it there (also in its Settings, Security). Tell them, and try again once they say it is done.";
     case "busy": return "Copilot is already on for another chat or agent on this computer, and there can be one at a time. Don't try again until it's off.";
     case "declined": return "The person said no to Copilot. Don't try again unless they ask.";
     case "unanswered": return "The person was asked on this computer's screen and didn't answer in time. They can let agents start Copilot without being asked in Privateer's Settings, Security, on this computer.";
