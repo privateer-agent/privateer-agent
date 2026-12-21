@@ -29,7 +29,7 @@ let failed = 0;
 let shot = 0;
 
 function show(v: unknown): string {
-  const s = JSON.stringify(v);
+  const s = JSON.stringify(v) ?? String(v);
   return s.length > 1500 ? `${s.slice(0, 1500)}… (${s.length} chars)` : s;
 }
 
@@ -167,5 +167,14 @@ await refused("refuse a network path", () => helper.open({ path: "\\\\example.co
 await step("put everything away", () => helper.placeWindow(undefined, "show_desktop", []));
 await picture("end", display);
 helper.dispose();
+
+// The compiled C# is kept after the first start, so a new helper process starts quickly.
+const again = new ComputerHelper();
+await step("a second helper starts from the compiled copy", async () => {
+  const start = performance.now();
+  await again.supports("elements");
+  return Math.round(performance.now() - start);
+}, (ms) => (ms > 3000 ? `${ms} ms: it compiled again` : undefined));
+again.dispose();
 console.log(`\n${failed ? `${failed} step(s) failed` : "every step passed"}. Pictures in ${shots}`);
 process.exit(failed);

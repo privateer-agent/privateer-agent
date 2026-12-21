@@ -28,6 +28,12 @@ jobs:
           node-version: "22.19.0"
           cache: npm
       - run: npm ci --ignore-scripts
+      # A fresh runner's Edge opens its welcome pages instead of the address asked for.
+      - name: Skip the browser's first-run pages
+        shell: pwsh
+        run: |
+          New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' -Force | Out-Null
+          Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' -Name HideFirstRunExperience -Value 1 -Type DWord
       - name: Drive the helper
         run: node --import tsx scripts/check-computer-windows.ts shots
         env:

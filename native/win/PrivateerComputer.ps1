@@ -52,7 +52,45 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
+# Compiling the C# below took five to seven seconds at every start on a hosted runner, paid
+# again by every new agent process before Copilot's first look. So each block is compiled
+# once into a DLL named by a hash of its source (and of this .NET and bitness), kept in
+# LOCALAPPDATA, and loaded from there afterwards. Anything going wrong with the cache
+# (a read-only profile, two helpers racing, a damaged file) falls back to compiling in
+# memory, which is what this always did.
+function Add-Compiled([string]$name, [string]$source, [string[]]$refs, [string]$typeName) {
+    $root = $env:LOCALAPPDATA
+    if (-not $root) { $root = [System.IO.Path]::GetTempPath() }
+    $dir = Join-Path $root 'Privateer\computer'
+    $key = $source + '|' + ($refs -join ',') + '|' + [Environment]::Version + '|' + [IntPtr]::Size
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $hash = -join ($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($key))[0..7] | ForEach-Object { $_.ToString('x2') })
+    $dll = Join-Path $dir "$name-$hash.dll"
+    try {
+        if (-not (Test-Path -LiteralPath $dll)) {
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            $tmp = Join-Path $dir ("$name-$hash-" + [guid]::NewGuid().ToString('n') + '.tmp')
+            try {
+                Add-Type -TypeDefinition $source -ReferencedAssemblies $refs -OutputAssembly $tmp -OutputType Library
+                Move-Item -LiteralPath $tmp -Destination $dll -Force
+            } finally {
+                if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+            }
+            # Earlier versions' copies. One still loaded by a running helper stays until next time.
+            Get-ChildItem -Path $dir -Filter "$name-*.dll" -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -ne $dll } | Remove-Item -Force -ErrorAction SilentlyContinue
+        }
+        if (-not ($typeName -as [type])) { Add-Type -Path $dll }
+        if ($typeName -as [type]) { return }
+    } catch {
+        [Console]::Error.WriteLine("privateer-computer: compiled copy of $name unusable, compiling in memory: " + $_.Exception.Message)
+        # A damaged copy would be tried, and fail, at every start: let the next one make a new one.
+        if (-not ($typeName -as [type])) { Remove-Item -LiteralPath $dll -Force -ErrorAction SilentlyContinue }
+    }
+    Add-Type -TypeDefinition $source -ReferencedAssemblies $refs
+}
+
+$pcompSource = @'
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -504,6 +542,7 @@ public class PComp {
     }
 }
 '@
+Add-Compiled 'pcomp' $pcompSource @('System.Drawing') 'PComp'
 
 # BEFORE any screen call. See the header — getting this wrong is invisible from inside.
 [PComp]::DeclareDpiAwareness()
@@ -536,7 +575,7 @@ try {
         [System.Windows.Automation.Provider.IRawElementProviderSimple].Assembly.Location,
         [System.Windows.Rect].Assembly.Location
     )
-    Add-Type -ReferencedAssemblies $deskRefs -TypeDefinition @'
+    $deskSource = @'
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -1227,6 +1266,10 @@ public static class PDesk {
         return app == "{}" ? "{}" : "{\"app\":" + app + "}";
     }
 
+    /// Diagnostics, on stderr: the client shows them only with PRIVATEER_COMPUTER_DEBUG=1,
+    /// because they carry window class names from whatever is on screen.
+    static void Note(string s) { try { Console.Error.WriteLine("privateer-computer: " + s); } catch {} }
+
     // ── Keys ─────────────────────────────────────────────────────────────
     /// The key for a character on the person's own layout, and the shift it needs (bit 1),
     /// or -1. So ctrl+/ and ctrl+plus mean the same keys a person would press here.
@@ -1256,6 +1299,20 @@ public static class PDesk {
         public bool Enabled = true, Focus, Pwd, Focusable, Editable;
         public int Toggle = -1, Selected = -1; public double Range = double.NaN;
         public List<N> Kids = new List<N>(); public N Up;
+        public AutomationElement E;
+    }
+
+    /// What a text box holds when it offers no value, only its text (Notepad's, Word's, a
+    /// multi-line edit's): asked live, of the box itself.
+    static string LiveText(N n) {
+        if (n.E == null || n.Pwd) return null;
+        var e = n.E;
+        bool late;
+        return Within<string>(800, delegate() {
+            object pat;
+            if (!e.TryGetCurrentPattern(TextPattern.Pattern, out pat)) return null;
+            return ((TextPattern)pat).DocumentRange.GetText(100000);
+        }, out late);
     }
 
     static readonly AutomationProperty[] PROPS = {
@@ -1314,6 +1371,7 @@ public static class PDesk {
     static N Snap(AutomationElement e, N up, ref int budget, int depth) {
         var n = Read(e, true);
         n.Up = up;
+        n.E = e;
         if (depth >= 200 || budget <= 0) return n;
         AutomationElementCollection kids = null;
         try { kids = e.CachedChildren; } catch {}
@@ -1331,11 +1389,15 @@ public static class PDesk {
         System.Windows.Automation.Condition filter = onlyShown
             ? (System.Windows.Automation.Condition)new AndCondition(Automation.ControlViewCondition, new PropertyCondition(AutomationElement.IsOffscreenProperty, false))
             : Automation.ControlViewCondition;
-        return Within<N>(ms, delegate() {
-            var root = AutomationElement.FromHandle(hwnd).GetUpdatedCache(Request(filter, AutomationElementMode.None));
+        var clock = Stopwatch.StartNew();
+        // Full, not None: a text box that holds its words only as text is asked for them live.
+        N tree = Within<N>(ms, delegate() {
+            var root = AutomationElement.FromHandle(hwnd).GetUpdatedCache(Request(filter, AutomationElementMode.Full));
             int budget = 20000;
             return Snap(root, null, ref budget, 0);
         }, out late);
+        Note("tree of " + ClassOf(hwnd) + ": " + clock.ElapsedMilliseconds + " ms" + (late ? ", gave up" : ""));
+        return tree;
     }
 
     static bool IsHeading(N n) { return n.Lct != null && n.Lct.IndexOf("heading", StringComparison.OrdinalIgnoreCase) >= 0; }
@@ -1452,7 +1514,7 @@ public static class PDesk {
         public List<object> Words = new List<object>();
         public List<Dictionary<string, object>> Tabs = new List<Dictionary<string, object>>();
         public List<Visit> Pages = new List<Visit>();
-        public int WordCount; public string Dialog;
+        public int WordCount, LiveReads; public string Dialog;
     }
 
     /// List one element and return what to look at inside it.
@@ -1495,7 +1557,15 @@ public static class PDesk {
                 if (n.Focus) item["focused"] = true;
                 if (inDialog) item["dialog"] = true;
                 if (n.T == ControlType.Hyperlink && g.Browser) { string u = ShortUrl(n.Value, 160); if (u != null) item["url"] = u; }
-                if (g.Texts) { string val = ValueOf(n); if (!string.IsNullOrEmpty(val) && val != label) item["value"] = val; }
+                if (g.Texts) {
+                    string val = ValueOf(n);
+                    if (val == null && n.Value == null && IsEntry(n) && !n.Pwd && g.LiveReads < 3 && (n.Focus || role == "TextArea")) {
+                        g.LiveReads++;
+                        n.Value = LiveText(n);
+                        val = ValueOf(n);
+                    }
+                    if (!string.IsNullOrEmpty(val) && val != label) item["value"] = val;
+                }
                 g.Out.Add(item);
             } else if (g.Texts && !inControl && (v.InPage || inDialog || !g.Browser) && n.T == ControlType.Text) {
                 // Not the browser's own words: its status bubble comes and goes and looked like the page answering.
@@ -1544,7 +1614,9 @@ public static class PDesk {
         g.D = d; g.Texts = texts; g.Browser = IsBrowser(win.App.Process);
         scale = d.Scale > 0 ? d.Scale : 1;
         var clock = Stopwatch.StartNew();
-        int limit = g.Browser ? Math.Max(1500, Math.Min(4000, budgetMs * 5)) : Math.Max(900, Math.Min(2500, budgetMs * 3));
+        // All or nothing per window, so generous: Explorer took over a second for one folder on
+        // a hosted runner, and giving up returned no list at all.
+        int limit = g.Browser ? Math.Max(2500, Math.Min(5000, budgetMs * 6)) : Math.Max(2000, Math.Min(4000, budgetMs * 5));
         bool truncated = false, late;
 
         // A browser builds its accessibility tree the first time something asks for it.
@@ -2028,6 +2100,7 @@ public static class PDesk {
     }
 }
 '@
+    Add-Compiled 'pdesk' $deskSource $deskRefs 'PDesk'
     $script:Desk = $true
 } catch {
     [Console]::Error.WriteLine('privateer-computer: reading the screen is unavailable here: ' + $_.Exception.Message)
@@ -2037,7 +2110,11 @@ public static class PDesk {
 # Only keys whose position is fixed. Letters and digits are here for CHORDS only
 # (ctrl+s), where every application's shortcut table is written against the US
 # position; literal characters go through TypeText, which is layout-independent.
-$VK = @{
+#
+# NAMED SO THAT NOTHING ELSE CAN BE: PowerShell variable names ignore case. These tables
+# were $VK and $MODS, and the key handler's own $vk and $mods overwrote them on the first
+# press, so every `key` action on Windows failed until this was found on a real machine.
+$KeyCodes = @{
     'return' = 0x0D; 'enter' = 0x0D; 'tab' = 0x09; 'space' = 0x20
     'backspace' = 0x08; 'delete' = 0x2E; 'forwarddelete' = 0x2E
     'escape' = 0x1B; 'esc' = 0x1B
@@ -2050,7 +2127,7 @@ $VK = @{
     'plus' = 0xBB; 'equal' = 0xBB; 'minus' = 0xBD; 'comma' = 0xBC; 'period' = 0xBE
     'volumeup' = 0xAF; 'volumedown' = 0xAE; 'mute' = 0xAD; 'playpause' = 0xB3
 }
-$MODS = @{
+$ModifierCodes = @{
     'ctrl' = 0x11; 'control' = 0x11
     'alt' = 0x12; 'option' = 0x12; 'opt' = 0x12
     'shift' = 0x10
@@ -2356,13 +2433,13 @@ while ($null -ne ($line = $stdin.ReadLine())) {
                         $bad = $null
                         for ($i = 0; $i -lt $parts.Length - 1; $i++) {
                             $p = $parts[$i]
-                            if ($MODS.ContainsKey($p)) { $mods += [uint16]$MODS[$p] }
+                            if ($ModifierCodes.ContainsKey($p)) { $mods += [uint16]$ModifierCodes[$p] }
                             else { $bad = $p; break }
                         }
                         if ($bad) { Send-Fail $id ("unknown modifier `"" + $bad + "`" in `"" + $spec + "`""); continue }
                         $vk = $null
                         if ($last -eq '' -and $spec.EndsWith('+')) { $last = '+' } # "ctrl++"
-                        if ($VK.ContainsKey($last)) { $vk = $VK[$last] }
+                        if ($KeyCodes.ContainsKey($last)) { $vk = $KeyCodes[$last] }
                         elseif ($last.Length -eq 1 -and $last -match '[a-z0-9]') {
                             $vk = [int][char]([string]$last).ToUpper()
                         }
