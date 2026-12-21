@@ -460,6 +460,29 @@ const XDO_MODS = {
   cmd: 'super', command: 'super', meta: 'super', super: 'super', win: 'super',
 };
 
+/**
+ * One line through xdotool. Its older releases (Ubuntu 24.04's among them) type a capital
+ * letter that is not on the keyboard in lower case ("Ñúñez" came out "ñúñez"): those are
+ * pressed as their key with shift.
+ */
+function typeLine(line) {
+  let run = '';
+  const flush = () => {
+    if (run) xdo(['type', '--clearmodifiers', '--delay', '6', run]);
+    run = '';
+  };
+  for (const ch of line) {
+    const cp = ch.codePointAt(0);
+    if (cp > 0x7f && ch !== ch.toLowerCase() && ch.toLowerCase().toUpperCase() === ch) {
+      flush();
+      xdo(['key', '--clearmodifiers', `shift+U${cp.toString(16).toUpperCase().padStart(4, '0')}`]);
+    } else {
+      run += ch;
+    }
+  }
+  flush();
+}
+
 function keyAction(req) {
   if (req.action === 'type') {
     const text = String(req.text ?? '');
@@ -471,7 +494,7 @@ function keyAction(req) {
     const lines = text.split(/\r\n|\r|\n/);
     lines.forEach((line, i) => {
       if (i) xdo(['key', '--clearmodifiers', 'Return']);
-      if (line) xdo(['type', '--clearmodifiers', '--delay', '6', line]);
+      typeLine(line);
     });
     return;
   }

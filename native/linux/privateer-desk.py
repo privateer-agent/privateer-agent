@@ -887,11 +887,12 @@ def has_gio_launch():
 FIELD_CODES = re.compile(r"%[fFuUdDnNickvm]")
 
 
-def launch_entry(e, uri=None):
-    if has_gio_launch():
-        return spawn(["gio", "launch", e.path] + ([uri] if uri else []))
-    if shutil.which("gtk-launch") and not uri:
-        return spawn(["gtk-launch", e.id[:-8]])
+CHROMIUM = re.compile(r"^(chrome|chromium(-browser)?|google-chrome(-stable|-beta|-unstable)?|microsoft-edge(-stable|-beta|-dev)?|"
+                      r"brave(-browser)?(-stable)?|vivaldi(-stable)?|opera|thorium(-browser)?|helium)$")
+
+
+def exec_parts(e, uri=None):
+    """The launcher's command, its field codes filled in (the desktop entry spec's rules)."""
     try:
         parts = shlex.split(e.exec)
     except ValueError:
@@ -907,7 +908,48 @@ def launch_entry(e, uri=None):
             cmd.append(p)
     if not cmd:
         raise Exception("%s can't be started: its launcher is empty" % e.name)
-    spawn(cmd)
+    return cmd
+
+
+def chromium_based(cmd):
+    """Chromium and the apps built on it (Chrome, Edge, Brave, VS Code, Slack...): they keep
+    their controls from assistive tools unless started with a flag. A Chromium build has its
+    .pak files beside the program."""
+    if not cmd or cmd[0] in ("flatpak", "snap", "env"):
+        return False
+    if CHROMIUM.match(os.path.basename(cmd[0])):
+        return True
+    path = shutil.which(cmd[0])
+    if not path:
+        return False
+    real = os.path.realpath(path)
+    for d in (os.path.dirname(real), os.path.dirname(os.path.dirname(real))):
+        if os.path.exists(os.path.join(d, "chrome_100_percent.pak")) or os.path.exists(os.path.join(d, "resources.pak")):
+            return True
+    try:
+        with open(real, "rb") as fh:
+            head = fh.read(4096)
+        # A wrapper script (google-chrome is one) naming where the real program is.
+        if head.startswith(b"#!"):
+            m = re.search(rb"(/opt/[\w./-]+|/usr/lib\w*/[\w./-]+)", head)
+            if m and os.path.exists(os.path.join(os.path.dirname(m.group(1).decode()), "chrome_100_percent.pak")):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def launch_entry(e, uri=None):
+    cmd = exec_parts(e, uri) if not e.terminal else None
+    if cmd and chromium_based(cmd):
+        # Started here so its controls can be read. An instance already running keeps its
+        # own flags: the page is handed to it, nothing else changes.
+        return spawn([cmd[0], "--force-renderer-accessibility"] + cmd[1:])
+    if has_gio_launch():
+        return spawn(["gio", "launch", e.path] + ([uri] if uri else []))
+    if shutil.which("gtk-launch") and not uri:
+        return spawn(["gtk-launch", e.id[:-8]])
+    spawn(cmd or exec_parts(e, uri))
 
 
 def before_now():
