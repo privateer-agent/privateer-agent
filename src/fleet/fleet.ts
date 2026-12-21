@@ -27,6 +27,9 @@
 //   • Started agents get no fleet tool of their own: one level, so an agent can't start
 //     agents that start agents.
 //   • Bounded: MAX_PER_CALL per call, MAX_LIVE running per parent.
+//   • One may have Copilot (this computer's screen, mouse and keyboard). That agent runs
+//     in the Privateer desktop app, not here, because Copilot's bar and stop controls do,
+//     and the app asks the person itself before it starts (harbor/desktopLink.ts).
 //   • A private parent (the desktop started it for itself) starts private agents, and a
 //     shared one shared agents: read at each start, because the person can share the
 //     parent later and drive it from a phone, which never lists a private agent.
@@ -35,11 +38,14 @@ import { randomBytes } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { homedir } from "node:os";
+import { COPILOT_MODES } from "./agentsTools.mjs";
 
 export const MAX_PER_CALL = 6;
 export const MAX_LIVE = 8;
 const MAX_TASK_CHARS = 20_000;
 const ANSWER_PREVIEW_CHARS = 4000;
+/** The longest one `list` waits: under the minute some harnesses give a tool call. */
+const MAX_WAIT_S = 50;
 
 /** The harness id for Privateer's own agent (every other id is an outside agent's, catalog.ts). */
 export const PRIVATEER_HARNESS = "privateer";
@@ -81,7 +87,11 @@ export interface ChildReport {
   waiting?: boolean;
   /** The session ended. */
   ended?: boolean;
+  /** Why, when there is something to say ("the person closed Copilot"). */
+  endedWhy?: string;
 }
+
+export type CopilotMode = "act" | "teach" | "full";
 
 export interface ChildRequest {
   harness: string;
@@ -89,6 +99,8 @@ export interface ChildRequest {
   title?: string;
   cwd: string;
   model?: string;
+  /** Start it with Copilot on, in this mode. Privateer's own agent only. */
+  copilot?: CopilotMode;
   private: boolean;
   /** The agent that asked, for the new agent's label and log. */
   parentName: string;
@@ -146,7 +158,9 @@ interface Child {
   waiting: boolean;
   failed: boolean;
   ended: boolean;
+  endedWhy: string;
   answer: string;
+  copilot: boolean;
   handle: SpawnedChild;
 }
 
@@ -161,6 +175,7 @@ export interface StartItem {
   title?: string;
   folder?: string;
   model?: string;
+  copilot?: CopilotMode;
 }
 
 export interface FleetResult {
@@ -200,14 +215,20 @@ export function parseStartItems(args: unknown): { ok: true; items: StartItem[] }
     const task = str(o.task).trim();
     if (!task) return { ok: false, error: `Agent ${i + 1} has no task. Each agent needs a \`task\`: what it should do.` };
     if (task.length > MAX_TASK_CHARS) return { ok: false, error: `Agent ${i + 1}'s task is too long (${task.length} characters; the most is ${MAX_TASK_CHARS}).` };
+    const copilot = str(o.copilot).trim().toLowerCase().replace(/[\s-]+/g, "_");
+    if (copilot && !Object.hasOwn(COPILOT_MODES, copilot)) {
+      return { ok: false, error: `Agent ${i + 1}: \`copilot\` is one of ${Object.keys(COPILOT_MODES).map((m) => `"${m}"`).join(", ")}.` };
+    }
     items.push({
       task,
       ...(str(o.harness).trim() ? { harness: str(o.harness).trim().toLowerCase() } : {}),
       ...(str(o.title).trim() ? { title: str(o.title).trim().slice(0, 48) } : {}),
       ...(str(o.folder).trim() ? { folder: str(o.folder).trim() } : {}),
       ...(str(o.model).trim() ? { model: str(o.model).trim() } : {}),
+      ...(copilot ? { copilot: COPILOT_MODES[copilot as keyof typeof COPILOT_MODES] } : {}),
     });
   }
+  if (items.filter((i) => i.copilot).length > 1) return { ok: false, error: "Only one agent at a time can have Copilot: there is one mouse." };
   return { ok: true, items };
 }
 
@@ -217,7 +238,7 @@ function nameOf(id: string, outside: FleetHarness[]): string {
 }
 
 function statusOf(c: Child): string {
-  if (c.ended) return "ended";
+  if (c.ended) return c.endedWhy ? `ended: ${c.endedWhy}` : "ended";
   if (c.waiting) return "waiting for the person";
   if (c.running) return "working";
   if (c.failed) return "stopped on an error";
@@ -232,10 +253,11 @@ function oneLine(s: string, max: number): string {
 /** What the person is asked before a start. Exported for the test and the gate (permissions/classify.ts). */
 export function describeStart(items: StartItem[], harnessName: (id: string) => string): { title: string; detail: string } {
   const n = items.length;
-  const names = [...new Set(items.map((i) => harnessName(i.harness ?? PRIVATEER_HARNESS)))];
+  const named = (i: StartItem) => `${harnessName(i.harness ?? PRIVATEER_HARNESS)}${i.copilot ? " with Copilot" : ""}`;
+  const names = [...new Set(items.map(named))];
   const title = `Start ${n === 1 ? "an agent" : `${n} agents`} (${names.join(", ")})`;
   const detail = items
-    .map((i, k) => `${k + 1}. ${harnessName(i.harness ?? PRIVATEER_HARNESS)}${i.folder ? ` in ${i.folder}` : ""}: ${oneLine(i.title ? `${i.title}. ${i.task}` : i.task, 200)}`)
+    .map((i, k) => `${k + 1}. ${named(i)}${i.copilot ? " (sees this computer's screen, uses its mouse and keyboard)" : ""}${i.folder ? ` in ${i.folder}` : ""}: ${oneLine(i.title ? `${i.title}. ${i.task}` : i.task, 200)}`)
     .join("\n");
   return { title, detail };
 }
@@ -283,8 +305,10 @@ export class AgentFleet {
       case "start":
         return this.start(parent, args);
       case "list":
+        await this.settled(parent, args);
         return this.list(parent, await this.outside());
       case "list+harnesses": {
+        await this.settled(parent, args);
         const outside = await this.outside();
         const mine = this.list(parent, outside);
         const h = this.harnesses(outside);
@@ -342,6 +366,7 @@ export class AgentFleet {
       }
       if (harness !== PRIVATEER_HARNESS) {
         const h = known.get(harness)!;
+        if (item.copilot) return { ok: false, text: `Agent ${i + 1}: only a Privateer agent can have Copilot, not ${h.name}. Leave out \`harness\`.` };
         if (!h.installed) return { ok: false, text: `Agent ${i + 1}: ${h.name} isn't installed on this computer.` };
       }
       const folder = resolveFolder(item.folder, parent.cwd);
@@ -358,30 +383,36 @@ export class AgentFleet {
     const results = await Promise.all(planned.map(async ({ item, harness, cwd }) => {
       const ref = `a${++parent.seq}`;
       const child: Partial<Child> & { ref: string } = { ref };
+      // One in the desktop app can report before its start has been answered.
+      const early: ChildReport[] = [];
+      const report = (r: ChildReport): void => {
+        const c = parent.children.find((x) => x.ref === ref);
+        if (!c) { early.push(r); return; }
+        if (c.ended) return;
+        if (r.running !== undefined) c.running = r.running;
+        if (r.waiting !== undefined) c.waiting = r.waiting;
+        if (r.failed !== undefined) c.failed = r.failed;
+        if (r.answer !== undefined) c.answer = r.answer;
+        if (r.ended) { c.ended = true; c.endedWhy = r.endedWhy ?? ""; c.running = false; c.waiting = false; }
+      };
       try {
         const handle = await this.deps.spawn({
           harness,
           task: item.task,
           ...(item.title ? { title: item.title } : {}),
           ...(item.model ? { model: item.model } : {}),
+          ...(item.copilot ? { copilot: item.copilot } : {}),
           cwd,
           private: typeof parent.private === "function" ? parent.private() : parent.private,
           parentName: parent.name,
-          report: (r) => {
-            const c = parent.children.find((x) => x.ref === ref);
-            if (!c) return;
-            if (r.running !== undefined) c.running = r.running;
-            if (r.waiting !== undefined) c.waiting = r.waiting;
-            if (r.failed !== undefined) c.failed = r.failed;
-            if (r.answer !== undefined) c.answer = r.answer;
-            if (r.ended) { c.ended = true; c.running = false; c.waiting = false; }
-          },
+          report,
         });
         const full: Child = {
           ref, termId: handle.termId, label: handle.label, harness, title: item.title ?? "", cwd,
-          startedAt: Date.now(), running: true, waiting: false, failed: false, ended: false, answer: "", handle,
+          startedAt: Date.now(), running: true, waiting: false, failed: false, ended: false, endedWhy: "", answer: "", copilot: !!item.copilot, handle,
         };
         parent.children.push(full);
+        for (const r of early) report(r);
         this.deps.log?.(`fleet: ${parent.name} (${parent.termId}) started ${harness} ${handle.termId}`);
         return { ok: true as const, child: full };
       } catch (e) {
@@ -395,6 +426,8 @@ export class AgentFleet {
     if (started.length) {
       lines.push(`Started ${started.length} agent${started.length === 1 ? "" : "s"}. They're working now, and each is in the Privateer app's agent list, where the person can open and drive it:`);
       for (const c of started) lines.push(`- ${c.ref}: ${c.label} (${harnessName(c.harness)}, in ${c.cwd})`);
+      const pilot = started.find((c) => c.copilot);
+      if (pilot) lines.push(`${pilot.ref} has Copilot: direct it with message_agent, one clear step or goal at a time, and read what it did with list_agents and its wait option. It answers in words; you don't get the screen. Payments, permanent deletion and passwords wait for the person, who can stop it any time. When you're finished, stop_agents turns Copilot off.`);
       lines.push("Check on them with list_agents, which shows each one's status and latest answer. Tell the person they can open these agents in the app.");
     }
     for (const f of failed) lines.push(`- ${harnessName(f.harness)} didn't start: ${f.error}`);
@@ -403,6 +436,16 @@ export class AgentFleet {
       text: lines.join("\n"),
       data: { started: started.map((c) => ({ id: c.ref, termId: c.termId, label: c.label, harness: c.harness, folder: c.cwd })), failed },
     };
+  }
+
+  /** `wait`: until none of the parent's agents is working, or that many seconds. */
+  private async settled(parent: ParentEntry, args: unknown): Promise<void> {
+    const s = Number((args as { wait?: unknown } | undefined)?.wait);
+    if (!(s > 0)) return;
+    const until = Date.now() + Math.min(s, MAX_WAIT_S) * 1000;
+    while (Date.now() < until && parent.children.some((c) => c.running && !c.waiting && !c.ended)) {
+      await new Promise((r) => setTimeout(r, Math.min(200, until - Date.now())));
+    }
   }
 
   private list(parent: ParentEntry, outside: FleetHarness[]): FleetResult {
@@ -430,7 +473,7 @@ export class AgentFleet {
     const o = (args ?? {}) as Record<string, unknown>;
     const c = this.pick(parent, o.id);
     if (!c) return { ok: false, text: `You didn't start an agent "${str(o.id)}". list_agents shows yours.` };
-    if (c.ended) return { ok: false, text: `${c.ref} has ended.` };
+    if (c.ended) return { ok: false, text: `${c.ref} has ended${c.endedWhy ? `: ${c.endedWhy}. Don't start another unless they ask` : ""}.` };
     const text = str(o.text).trim();
     if (!text) return { ok: false, text: "Give `text`: the message to send." };
     if (text.length > MAX_TASK_CHARS) return { ok: false, text: "That message is too long." };

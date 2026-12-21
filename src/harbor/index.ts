@@ -68,7 +68,7 @@ import { spawnLimits } from "../remote/spawnLifetime.ts";
 import { ATTACH_RESULT_TOOL } from "../tools/attachResult.ts";
 import { postOutbox as sealToOutbox, ensureOutboxPub, type OutboxSource } from "../outbox/cloudOutbox.ts";
 import { redactText, collectSecrets } from "../util/redact.ts";
-import { DesktopLink, type CopilotOpenRequest } from "./desktopLink.ts";
+import { agentCopilotRefusal, DesktopLink, type CopilotOpenRequest } from "./desktopLink.ts";
 import { COPILOT_OPEN, copilotOpenArgs } from "../remote/copilotOpen.ts";
 import { startIpcServer, sendToHarbor, describeRelay, formatDuration, HarborAlreadyRunningError, type IpcRequest, type IpcResponse, type RelayStatus } from "./ipc.ts";
 import { createAccountLease } from "./accountLease.ts";
@@ -1493,6 +1493,7 @@ export class Harbor {
 
   // An agent another agent asked for (fleet/fleet.ts). Private when the asking agent is.
   private async startFleetChild(req: ChildRequest): Promise<SpawnedChild> {
+    if (req.copilot) return this.startFleetCopilot(req, req.copilot);
     const spec: TaskSpec = {
       prompt: req.task,
       cwd: req.cwd,
@@ -1509,6 +1510,33 @@ export class Harbor {
       label: handle.label,
       send: (text) => handle.send?.(text),
       stop: () => handle.stop(),
+    };
+  }
+
+  // One with Copilot runs in the desktop app on this computer, which asks the person first
+  // (desktopLink.ts); it is never one of our live tasks.
+  private async startFleetCopilot(req: ChildRequest, mode: NonNullable<ChildRequest["copilot"]>): Promise<SpawnedChild> {
+    if (isHosted()) throw new Error("This is a hosted Harbor, with no screen to use.");
+    const r = await this.desktop.openForAgent({
+      mode,
+      task: req.task,
+      ...(req.title ? { title: req.title } : {}),
+      cwd: req.cwd,
+      ...(req.model ? { model: req.model } : {}),
+      private: req.private,
+      parentName: req.parentName,
+    }, req.report);
+    log(`Copilot asked for by ${req.parentName}: ${r.ok ? `started (${r.termId})` : r.reason}`);
+    if (!r.ok) throw new Error(agentCopilotRefusal(r.reason));
+    return {
+      termId: r.termId,
+      label: r.label,
+      send: (text) => {
+        void this.desktop.message(r.agent, text).then((ok) => {
+          if (!ok) req.report({ running: false, failed: true, answer: "That message didn't reach it: the Privateer desktop app didn't take it." });
+        });
+      },
+      stop: async () => { await this.desktop.stop(r.agent); },
     };
   }
 
@@ -1784,6 +1812,7 @@ export class Harbor {
       }
       case "desktop": {
         if (req.op === "answer") return { ok: this.desktop.answer(req.id, req.result) };
+        if (req.op === "report") return { ok: this.desktop.report(req.id, req.result) };
         const got = await this.desktop.wait(req.state, gone);
         return { ok: true, ...(got ? { data: got } : {}) };
       }

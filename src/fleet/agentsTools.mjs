@@ -22,6 +22,10 @@ export const FLEET_TOKEN_ENV = "PRIVATEER_FLEET_TOKEN";
  */
 export const FLEET_TOOLS_ENV = "PRIVATEER_FLEET_TOOLS";
 
+/** Who's in control, as the tool names it → Copilot's own mode (computer/autopilot.ts). */
+export const COPILOT_MODES = { together: "act", hands_off: "full", guide: "teach" };
+const COPILOT_MODE_NAMES = Object.keys(COPILOT_MODES);
+
 /**
  * The outside agent's way to hand the person a file in the app. Privateer's own sessions
  * have send_file_to_client (tools/sendFile.ts) and don't get this one.
@@ -82,6 +86,7 @@ function fleetTools(harnesses) {
                 title: { type: "string", description: "Short name for the agent list." },
                 harness: { type: "string", description: `Default "privateer". When the person names another agent, that one, by id or name (e.g. "claude-code").${known}` },
                 folder: { type: "string", description: "Absolute, ~/… or relative to yours." },
+                copilot: { type: "string", enum: COPILOT_MODE_NAMES, description: "Copilot: it sees this computer's screen and uses the mouse and keyboard, directed by you. Privateer only, one at a time. Usually \"together\"; \"guide\" only points." },
               },
               required: ["task"],
             },
@@ -97,6 +102,7 @@ function fleetTools(harnesses) {
         type: "object",
         properties: {
           harnesses: { type: "boolean", description: "Also list harnesses." },
+          wait: { type: "number", description: "Seconds (max 50) to wait for them to finish first." },
         },
       },
     },
@@ -133,7 +139,7 @@ export function fleetRequestFor(name, args) {
   const a = args && typeof args === "object" ? args : {};
   switch (name) {
     case "start_agents": return { op: "start", args: a, timeoutMs: 15 * 60_000 };
-    case "list_agents": return { op: a.harnesses === true ? "list+harnesses" : "list", args: a, timeoutMs: 30_000 };
+    case "list_agents": return { op: a.harnesses === true ? "list+harnesses" : "list", args: a, timeoutMs: 90_000 };
     case "message_agent": return { op: "message", args: a, timeoutMs: 30_000 };
     case "stop_agents": return { op: "stop", args: a, timeoutMs: 60_000 };
     case SEND_FILE_TOOL: return { op: "send_file", args: a, timeoutMs: 120_000 };

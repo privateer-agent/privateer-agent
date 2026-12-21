@@ -201,6 +201,36 @@ and the model calls them through one `call_mcp_tool {ServerName, ToolName, Argum
 marks that call `execute`, so the gate view (`acpGateView`) names it `<server>/<tool>` rather
 than showing it as a shell command.
 
+## Giving an agent Copilot
+
+An outside agent can't use your screen through Privateer itself. It can start a Privateer
+agent that can, and direct it: ask Claude Code to "use Copilot to fill in that form", and it
+calls `start_agents` with `copilot` (`together`, `hands_off` or `guide`), then
+`message_agent` for each next step, `list_agents` with `wait` to read what happened, and
+`stop_agents` to turn Copilot off.
+
+- **You are asked first**, by the desktop app, on that computer's own screen, with the agent
+  and its first instruction named. Nobody answering within five minutes is a no. "Don't ask
+  again" there, or *Let agents start Copilot without asking* in Settings, Security, turns the
+  question off. An agent that asks about its own tool calls (Claude Code, Pi) asks about the
+  start as well.
+- **It needs** the Privateer desktop app open on that computer, Screen control on, and the
+  system's permissions for it. One Copilot runs at a time.
+- **Copilot's own rules hold**: you come first on the mouse and keyboard, paying, deleting
+  for good and passwords wait for you, and Esc twice stops it. Once you close it, the agent
+  that started it can't direct it any more. Its other tools ask in the app as usual, and
+  nothing the directing agent says counts as an answer. *Bypass permissions* for Copilot
+  applies here too if you turned it on.
+- **What leaves**: the outside agent never gets the screen, but it reads Copilot's written
+  answers, which can describe what is on it, and passes them to its own vendor's model.
+- **Not covered**: agents started with `privateer external …` in a terminal, and OpenClaw,
+  which don't get the "Privateer agents" tools.
+
+How it runs: the harbor hands the request to the desktop app over the line the app holds open
+(`src/harbor/desktopLink.ts`, `agent-open` / `agent-message` / `agent-stop`, with `report`s
+coming back). The app asks, opens the agent and runs Copilot (treeview
+`desktop/src/main/copilotFromAgent.mjs`). An older desktop app is never handed one.
+
 ## The desktop tray
 
 Each running host writes `~/.privateer/external/<termId>.json` (`presence.ts`: pid, kind,

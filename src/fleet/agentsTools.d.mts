@@ -3,6 +3,7 @@ export declare const FLEET_TOKEN_ENV: "PRIVATEER_FLEET_TOKEN";
 export declare const FLEET_TOOLS_ENV: "PRIVATEER_FLEET_TOOLS";
 export declare const SEND_FILE_TOOL: "send_file_to_app";
 export declare const MCP_SERVER_NAME: "privateer_agents";
+export declare const COPILOT_MODES: Record<"together" | "hands_off" | "guide", "act" | "teach" | "full">;
 export declare const AGENTS_TOOL_NAMES: string[];
 
 export interface AgentsToolDef {

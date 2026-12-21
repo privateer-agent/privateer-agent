@@ -45,7 +45,9 @@ privateer external openclaw --setup   # once: an OpenClaw agent that asks before
 ```
 
 You can also start one from the app on a machine running the Local Harbor, attach files
-to it, and see and stop it from the desktop app's tray.
+to it, and see and stop it from the desktop app's tray. With the desktop app open, it can
+also start Copilot on that computer and direct it, once you agree on its screen
+([how](../external-agents.md#giving-an-agent-copilot)).
 
 The app marks it everywhere with the vendor's logo and *Outside agent · not covered by
 Privateer privacy*: the agent uses its own model and settings, so none of Privateer's

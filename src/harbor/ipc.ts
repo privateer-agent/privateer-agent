@@ -47,8 +47,9 @@ export type IpcRequest =
   | { cmd: "fleet"; token?: string; op: string; args?: unknown }
   // The Privateer desktop app on this computer (desktopLink.ts): `wait` is held open until
   // the phone asks for Copilot (asked with waitOnHarbor, never sendToHarbor), `answer`
-  // says how that went.
-  | { cmd: "desktop"; op: "wait" | "answer"; state?: unknown; id?: unknown; result?: unknown };
+  // says how that went. `report`: how an agent it runs for one of ours is getting on
+  // (`id` that agent's, `result` a ChildReport).
+  | { cmd: "desktop"; op: "wait" | "answer" | "report"; state?: unknown; id?: unknown; result?: unknown };
 
 /**
  * Why a harbor isn't on the relay, as a code rather than a sentence.

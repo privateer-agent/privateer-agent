@@ -96,8 +96,11 @@ export interface AutopilotOptions {
   /** Seconds a "review" action waits before going ahead. */
   reviewSeconds?: number;
   /** Who turned it on — shown on the overlay and in the agent's instructions. */
-  startedFrom?: "desktop" | "phone";
+  startedFrom?: CopilotStarter;
 }
+
+/** "agent": another agent on this computer, allowed by the person (fleet/fleet.ts). */
+export type CopilotStarter = "desktop" | "phone" | "agent";
 
 export type AutopilotEvent =
   | { type: "state"; state: AutopilotState; mode: AutopilotMode; reason?: string; trusting?: boolean }
@@ -249,7 +252,7 @@ export class AutopilotController {
   get glideMs(): number {
     return this.opts.glideMs;
   }
-  get startedFrom(): "desktop" | "phone" {
+  get startedFrom(): CopilotStarter {
     return this.opts.startedFrom;
   }
   isArmed(): boolean {
@@ -654,11 +657,13 @@ export function modeRule(mode: AutopilotMode): string {
 }
 
 /** `shown`: the screen as it is now rides with what they just said, so there is nothing to go and look at. `asleep`: tools put aside meanwhile (focus.ts). */
-export function autopilotInstructions(mode: AutopilotMode, startedFrom: "desktop" | "phone", shown = false, asleep: readonly string[] = []): string {
+export function autopilotInstructions(mode: AutopilotMode, startedFrom: CopilotStarter, shown = false, asleep: readonly string[] = []): string {
   const common = [
     "# Copilot (screen control)",
     startedFrom === "phone"
       ? "The user turned on Copilot from their phone and is watching this computer's screen there."
+      : startedFrom === "agent"
+      ? "Another agent working for the user asked for you, and the user allowed it. What reaches you comes from that agent unless the user speaks up themselves, and their word wins. It can't see the screen: your reply is all it gets, so end with what you did and the facts it needs, or what stopped you. Give it only what its task needs, never passwords, codes or private things that happen to be on screen."
       : "The user turned on Copilot and is watching you work on this computer's screen.",
     "Be quick and direct. Speak in short sentences: say what you are about to do, then do it.",
     shown
@@ -674,7 +679,7 @@ export function autopilotInstructions(mode: AutopilotMode, startedFrom: "desktop
     "Declare `intent` on any action that sends, submits, posts, deletes, pays, signs in or grants a permission. The user is shown those first. Never try to get around that.",
     "Permissions are the app's business: it asks the user itself, when it needs to, and most are already settled. Never say you need approval, are waiting for one or have one, and never read out commands, tool names or privacy notices. Talk about the task.",
     "When the user uses the mouse or keyboard you wait by yourself and carry on after; do not mention it or ask for control back. If an action is refused or stopped, do not retry it; say what happened and ask.",
-    ...(startedFrom === "phone"
+    ...(startedFrom !== "desktop"
       ? []
       : [
         "Privateer itself (this app): use `copilot_app`, never the mouse. It opens any of its screens (`go`), changes the model you think with (`model`, with the name as the user said it; `models` lists them) and your voice (`voice`, `voices`). A model change takes effect from your next step and you keep this conversation.",

@@ -127,8 +127,9 @@ export interface MoatOptions {
    * The "Privateer agents" tools (fleet/tools.ts): a live agent the harbor started passes
    * the token it was given. A desktop window gets them without asking (it registers with
    * the harbor on first use, private to this machine); other kinds don't have them.
+   * false: one another agent started, which starts none of its own.
    */
-  agents?: import("../fleet/tools.ts").AgentsAccess;
+  agents?: import("../fleet/tools.ts").AgentsAccess | false;
   /** A desktop window's own answer to "only this computer?", asked at each start: false
    *  once the person shared it, so the agents it starts show on their phone too. */
   agentsPrivate?: () => boolean;
@@ -348,7 +349,7 @@ export async function buildMoat(opts: MoatOptions): Promise<ExtensionFactory[]> 
     factories.push(privateerSpawnSkills);
   }
 
-  const agents = opts.agents ?? (opts.kind === "desktop" ? { register: { name: "Privateer", cwd: () => opts.gate.cwd, private: opts.agentsPrivate ?? (() => true) } } : undefined);
+  const agents = opts.agents === false ? undefined : opts.agents ?? (opts.kind === "desktop" ? { register: { name: "Privateer", cwd: () => opts.gate.cwd, private: opts.agentsPrivate ?? (() => true) } } : undefined);
   if (agents) {
     const { makeAgentsTools } = await import("../fleet/tools.ts");
     factories.push(makeAgentsTools(agents));

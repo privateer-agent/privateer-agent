@@ -1870,6 +1870,7 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
         ap.clearPanel();
         return text("The panel is gone.");
       }
+      if (ap.startedFrom === "agent") return text("Another agent is directing you, so a panel would wait on someone who may not be there. Say it in your reply instead.");
       if (ap.startedFrom === "phone") return text("The user is on their phone and can't see panels on this computer. Say it in your reply instead.");
       try {
         const data = asList(params?.data);

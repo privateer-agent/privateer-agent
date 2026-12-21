@@ -351,3 +351,60 @@ test("the start tool says it starts outside harnesses like Claude Code", () => {
   assert.match(start.description, /Claude Code/);
   assert.match(start.description, /harness/);
 });
+
+test("copilot: one Privateer agent may have it, and the person is told which", async () => {
+  const f = fakeFleet();
+  const token = f.fleet.registerParent({ termId: "ext-claude-code-1", name: "Claude Code", cwd: dir, private: false });
+  const start = (agents: unknown[]) => f.fleet.handle(token, "start", { agents });
+  const res = await start([{ task: "Open Notes", title: "Notes", copilot: "together" }, { task: "Review client/" }]);
+  assert.equal(res.ok, true, res.text);
+  assert.deepEqual(f.started.map((r) => r.copilot), ["act", undefined]);
+  assert.match(res.text, /a1 has Copilot: direct it with message_agent/);
+  assert.equal((await start([{ task: "x", copilot: "Hands off" }])).ok, true);
+  assert.equal(f.started.at(-1)!.copilot, "full");
+  // Nothing starts on a bad one.
+  const before = f.started.length;
+  for (const [agents, why] of [
+    [[{ task: "x", copilot: "together" }, { task: "y", copilot: "guide" }], /one mouse/],
+    [[{ task: "x", copilot: "constructor" }], /one of "together", "hands_off", "guide"/],
+    [[{ task: "x", copilot: "together", harness: "claude-code" }], /only a Privateer agent can have Copilot/],
+  ] as const) {
+    const bad = await start(agents as unknown as unknown[]);
+    assert.equal(bad.ok, false);
+    assert.match(bad.text, why);
+  }
+  assert.equal(f.started.length, before);
+  // The asking agent's own gate words it too.
+  const req = classifyToolCall("mcp__privateer_agents__start_agents", { agents: [{ task: "Open Notes", copilot: "together" }] }, { cwd: dir })!;
+  assert.equal(req.title, "Start an agent (Privateer with Copilot)");
+  assert.match(req.detail, /sees this computer's screen, uses its mouse and keyboard/);
+});
+
+test("copilot: closed by the person, the parent hears why and can't talk to it", async () => {
+  const f = fakeFleet();
+  const token = f.fleet.registerParent({ termId: "t", name: "Pi", cwd: dir, private: true });
+  await f.fleet.handle(token, "start", { agents: [{ task: "Open Notes", copilot: "together" }] });
+  f.reports.get("task-1")!({ ended: true, endedWhy: "the person closed Copilot" });
+  f.reports.get("task-1")!({ running: true, answer: "late" });
+  assert.match((await f.fleet.handle(token, "list", {})).text, /ended: the person closed Copilot/);
+  const said = await f.fleet.handle(token, "message", { id: "a1", text: "go on" });
+  assert.equal(said.ok, false);
+  assert.match(said.text, /the person closed Copilot\. Don't start another unless they ask/);
+  assert.equal(f.sent.length, 0);
+});
+
+test("list: `wait` returns as soon as nothing is working, and not before", async () => {
+  const f = fakeFleet();
+  const token = f.fleet.registerParent({ termId: "t", name: "Pi", cwd: dir, private: true });
+  await f.fleet.handle(token, "start", { agents: [{ task: "x" }] });
+  let done = false;
+  const listed = f.fleet.handle(token, "list", { wait: 30 }).then((r) => { done = true; return r; });
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(done, false, "still working");
+  f.reports.get("task-1")!({ running: false, answer: "All done." });
+  assert.match((await listed).text, /done, idle[^]*All done\./);
+  // Out of time, it says where things stand.
+  await f.fleet.handle(token, "message", { id: "a1", text: "more" });
+  assert.match((await f.fleet.handle(token, "list", { wait: 0.3 })).text, /working/);
+  assert.ok(fleetRequestFor("list_agents", { wait: 50 })!.timeoutMs > 50_000);
+});
