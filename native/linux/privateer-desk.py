@@ -992,7 +992,8 @@ def open_url(url):
         if e is None:
             raise Exception("no browser was found on this computer")
         launch_entry(e, url)
-    wait_front(before, 20 if cold else 5, True)
+    # Under the 20 s the agent waits for an answer.
+    wait_front(before, 15 if cold else 5, True)
     return opened()
 
 
@@ -1006,7 +1007,7 @@ def open_browser():
         raise Exception("no browser was found on this computer")
     before = before_now()
     launch_entry(e)
-    wait_front(before, 20, True)
+    wait_front(before, 15, True)
     return opened()
 
 
@@ -1110,7 +1111,7 @@ def open_app(name):
         raise Exception('no app called "%s" was found on this computer' % name)
     before = before_now()
     launch_entry(pick)
-    wait_front(before, 20)
+    wait_front(before, 15)
     return opened()
 
 
@@ -1222,7 +1223,9 @@ def kids(acc, most=1500):
     for i in range(min(n, most)):
         try:
             k = acc.get_child_at_index(i)
-        except Exception:
+        except Exception as e:  # noqa: BLE001
+            if DEBUG:
+                note("child %d of a %s: %s" % (i, rname(acc), e))
             k = None
         if k is not None:
             out.append(k)
