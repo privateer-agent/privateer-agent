@@ -1391,13 +1391,63 @@ public static class PDesk {
             : Automation.ControlViewCondition;
         var clock = Stopwatch.StartNew();
         // Full, not None: a text box that holds its words only as text is asked for them live.
-        N tree = Within<N>(ms, delegate() {
+        // Most of the time for the whole window at once; what is left goes to its parts.
+        N tree = Within<N>(ms * 3 / 5, delegate() {
             var root = AutomationElement.FromHandle(hwnd).GetUpdatedCache(Request(filter, AutomationElementMode.Full));
             int budget = 20000;
             return Snap(root, null, ref budget, 0);
         }, out late);
-        Note("tree of " + ClassOf(hwnd) + ": " + clock.ElapsedMilliseconds + " ms" + (late ? ", gave up" : ""));
+        if (late) {
+            // Explorer on a busy machine: its folder tree alone can take seconds, and giving up
+            // on the whole window returned nothing at all, not even the files in view.
+            AutomationElement root = null;
+            try { root = AutomationElement.FromHandle(hwnd); } catch {}
+            bool cut = false;
+            if (root != null) tree = Split(root, null, filter, clock, ms, 0, ref cut);
+            Note("tree of " + ClassOf(hwnd) + ": " + clock.ElapsedMilliseconds + " ms, " + (tree == null ? "gave up" : cut ? "in parts, some left out" : "in parts"));
+            late = tree == null || cut;
+            return tree;
+        }
+        Note("tree of " + ClassOf(hwnd) + ": " + clock.ElapsedMilliseconds + " ms");
         return tree;
+    }
+
+    /// One part of a window in the time left: whole if it answers in time, else the part itself
+    /// and its parts one by one, so a slow pane costs only itself.
+    static N Split(AutomationElement e, N up, System.Windows.Automation.Condition filter, Stopwatch clock, long until, int level, ref bool cut) {
+        long left = until - clock.ElapsedMilliseconds;
+        if (left < 80) { cut = true; return null; }
+        bool late;
+        N whole = null;
+        try {
+            whole = Within<N>((int)Math.Min(left, Math.Max(300, left / 2)), delegate() {
+                var c = e.GetUpdatedCache(Request(filter, AutomationElementMode.Full));
+                int b = 20000;
+                return Snap(c, up, ref b, 0);
+            }, out late);
+        } catch { return null; }
+        if (whole != null) return whole;
+        if (!late) return null;
+        left = until - clock.ElapsedMilliseconds;
+        if (level >= 6 || left < 80) { cut = true; return null; }
+        var cr = Request(filter, AutomationElementMode.Full);
+        cr.TreeScope = TreeScope.Element | TreeScope.Children;
+        N self = null;
+        try {
+            self = Within<N>((int)Math.Min(left, 800), delegate() {
+                int b = 5000;
+                return Snap(e.GetUpdatedCache(cr), up, ref b, 0);
+            }, out late);
+        } catch { return null; }
+        if (self == null) { cut = true; return null; }
+        var parts = self.Kids;
+        self.Kids = new List<N>();
+        foreach (var k in parts) {
+            // A part that did not answer still stands, without what is inside it.
+            N got = until - clock.ElapsedMilliseconds < 80 ? null : Split(k.E, self, filter, clock, until, level + 1, ref cut);
+            if (got == null) { cut = true; k.Up = self; self.Kids.Add(k); } else self.Kids.Add(got);
+        }
+        return self;
     }
 
     static bool IsHeading(N n) { return n.Lct != null && n.Lct.IndexOf("heading", StringComparison.OrdinalIgnoreCase) >= 0; }
@@ -1616,16 +1666,17 @@ public static class PDesk {
         var clock = Stopwatch.StartNew();
         // All or nothing per window, so generous: Explorer took over a second for one folder on
         // a hosted runner, and giving up returned no list at all.
-        int limit = g.Browser ? Math.Max(2500, Math.Min(5000, budgetMs * 6)) : Math.Max(2000, Math.Min(4000, budgetMs * 5));
+        int limit = g.Browser ? Math.Max(2500, Math.Min(5000, budgetMs * 6)) : Math.Max(3500, Math.Min(5000, budgetMs * 8));
         bool truncated = false, late;
 
         // A browser builds its accessibility tree the first time something asks for it.
         N tree = Tree(main, true, limit, out late);
+        if (late) truncated = true;
         if (g.Browser && tree != null && primed.Add(win.Pid)) {
             for (int i = 0; i < 6 && !HasPage(tree) && clock.ElapsedMilliseconds < 2000; i++) {
                 Thread.Sleep(250);
                 N again = Tree(main, true, limit, out late);
-                if (again != null) tree = again;
+                if (again != null) { tree = again; truncated = late; }
             }
         }
         if (tree == null) truncated = true;
@@ -1636,7 +1687,8 @@ public static class PDesk {
             int left = limit - (int)clock.ElapsedMilliseconds;
             if (left < 200) { truncated = true; break; }
             N t = Tree(h, true, left, out late);
-            if (t == null) { truncated = true; continue; }
+            if (late) truncated = true;
+            if (t == null) continue;
             bool menu = t.T == ControlType.Menu || ClassOf(h) == "#32768";
             if (!menu && g.Dialog == null) g.Dialog = Clip(t.Name ?? TextOf(h), 80) ?? "";
             queue.Add(V(t, Frame(h), false, false, !menu));
@@ -1954,6 +2006,10 @@ public static class PDesk {
             Flush(p);
             p.Line.Append("- ");
             Kids(p, n, depth, true);
+            // Browsers give the list's own mark as text: "- \u2022 First point" reads "- First point".
+            string item = p.Line.ToString();
+            var mark = Regex.Match(item, @"^- \s*(?:[\u2022\u25E6\u25AA\u25AB\u25CF\u25CB\u25A0\u25A1\u2023\u2043\u2219\u00B7]\s*|[*\u2013\u2014-]\s+)");
+            if (mark.Success) { p.Line.Length = 0; p.Line.Append("- ").Append(item.Substring(mark.Length)); }
             Flush(p);
             return;
         }
