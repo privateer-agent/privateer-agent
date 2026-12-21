@@ -33,6 +33,7 @@ import { acpMcpServer, type FleetAccess } from "../fleet/expose.ts";
 import { emptyUsage, type EngineEvent, type UsageTotals } from "../engine/events.ts";
 import type { AgentCommand, AgentControls, AgentModelChoice, DriverHooks, ExternalDriver, ExternalKind, ExternalUi, SwitchableDriver } from "./types.ts";
 import { stopProcessTree, trackProcessTree, treeSpawnOptions } from "./processTree.ts";
+import { askElicitation } from "./elicitation.ts";
 import { LineBuffer } from "./lineBuffer.ts";
 import { resolveLaunch, type Launch } from "./command.ts";
 
@@ -174,6 +175,17 @@ export function pickOption(options: unknown, allow: boolean): string | undefined
   const list = Array.isArray(options) ? options : [];
   const find = (kind: string) => list.find((o: any) => o?.kind === kind && typeof o.optionId === "string")?.optionId;
   return allow ? find("allow_once") : (find("reject_once") ?? find("reject_always"));
+}
+
+/** The tool kinds that do something: a request to run one is always an approval. */
+const ACTING_KINDS = new Set(["read", "edit", "delete", "move", "search", "execute", "fetch"]);
+
+/** The choices of a permission request that is really a question, or null. */
+export function permissionChoices(toolCall: any, options: unknown): { optionId: string; name: string }[] | null {
+  if (ACTING_KINDS.has(toolCall?.kind)) return null;
+  const list = (Array.isArray(options) ? options : []).filter((o: any) => typeof o?.optionId === "string" && typeof o.name === "string" && o.name);
+  if (list.filter((o: any) => o.kind === "allow_once").length < 2) return null;
+  return list.filter((o: any) => o.kind !== "allow_always" && o.kind !== "reject_always").map((o: any) => ({ optionId: o.optionId, name: o.name }));
 }
 
 function contentText(content: unknown, rawOutput?: unknown): string {
@@ -380,7 +392,9 @@ export class AcpDriver implements ExternalDriver, SwitchableDriver {
       protocolVersion: PROTOCOL_VERSION,
       // Nothing offered: the agent works on its own disk with its own tools, and every
       // file or terminal it would route through us is one more thing to gate.
-      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      // Questions, yes: without `elicitation` an agent that can ask one doesn't (it guesses,
+      // or asks in prose). Forms only; see elicitation.ts for why not web pages.
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, elicitation: { form: {} } },
       clientInfo: { name: "privateer", version: "1" },
     }, START_TIMEOUT_MS);
     if (init.error) throw new Error(`${this.opts.name} refused to start: ${rpcErrorText(init.error)}${this.stderrHint()}`);
@@ -642,7 +656,12 @@ export class AcpDriver implements ExternalDriver, SwitchableDriver {
   private onRequest(id: string | number, method: string, params: any): void {
     const reply = (result: unknown) => this.write({ jsonrpc: "2.0", id, result });
     const fail = (code: number, message: string) => this.write({ jsonrpc: "2.0", id, error: { code, message } });
-    if (method !== "session/request_permission") {
+    const elicit = method === "elicitation/create";
+    if (elicit && params?.mode !== undefined && params.mode !== "form") {
+      fail(-32602, "Privateer can show a form, not a web page.");
+      return;
+    }
+    if (method !== "session/request_permission" && !elicit) {
       // fs/* and terminal/* were not offered at initialize; anything else is unknown.
       fail(-32601, `Privateer doesn't provide ${method}.`);
       return;
@@ -653,6 +672,19 @@ export class AcpDriver implements ExternalDriver, SwitchableDriver {
       if (!this.dialogs.delete(id)) return;
       fn();
     };
+    if (elicit) {
+      void (async () => {
+        try {
+          const r = this.aborting
+            ? { action: "cancel" as const }
+            : await askElicitation(this.ui, { from: this.opts.name, message: params?.message, schema: params?.requestedSchema }, ac.signal);
+          finish(() => reply(r));
+        } catch {
+          finish(() => reply({ action: "cancel" }));
+        }
+      })();
+      return;
+    }
     const cancelled = { outcome: { outcome: "cancelled" } };
     void (async () => {
       try {
@@ -675,6 +707,16 @@ export class AcpDriver implements ExternalDriver, SwitchableDriver {
             this.toolNames.set(tc.toolCallId, name);
             this.emit({ type: "tool-call", id: tc.toolCallId, name, input: tc.rawInput ?? {} });
           }
+        }
+        // A question in a permission's clothes: several ways to say yes, for something that
+        // isn't a tool. Approving it would answer with whichever came first.
+        const choices = permissionChoices(tc, params?.options);
+        if (choices) {
+          const picked = await this.ui.ask({ title: String(tc?.title || `${this.opts.name} is asking`), options: choices.map((c) => ({ label: c.name })) }, ac.signal);
+          const optionId = choices.find((c) => c.name === picked?.[0])?.optionId ?? pickOption(params?.options, false);
+          finish(() => reply(optionId ? { outcome: { outcome: "selected", optionId } } : cancelled));
+          if (!picked && typeof tc?.toolCallId === "string") this.closeDenied(tc.toolCallId);
+          return;
         }
         const view = acpGateView(tc, this.opts.name);
         const ok = await this.ui.approveTool(view.name, view.input, ac.signal);

@@ -106,6 +106,9 @@ function redactSecrets(s: string): string {
 /** Longest prompt echoed back to the apps (prompt_seen); well under the 256 KB frame cap. */
 const PROMPT_SEEN_MAX = 32 * 1024;
 
+/** The longest question relayed: room for ask_user_question's folded-in previews. */
+const QUESTION_MAX = 4_000;
+
 function safe(s: string, max: number): string {
   if (s.length <= max + CUT_MARGIN) return clip(redactSecrets(s), max);
   // Only the head survives the clip: filter just it, plus a margin cut at a line end so
@@ -2232,15 +2235,48 @@ export class RelayClient {
   // (resolved by the bridge). Generic so any future prompt reuses one UI.
   requestSelect(
     id: string,
-    req: { title: string; options: { value: string; label: string; hint?: string }[]; current?: string },
+    req: {
+      title: string;
+      options: { value: string; label: string; hint?: string; preview?: string }[];
+      current?: string;
+      header?: string;
+      multi?: boolean;
+      other?: boolean;
+      otherValue?: string;
+      step?: { n: number; of: number };
+      optional?: boolean;
+    },
   ): void {
     this.rawSend({
       type: "select_request",
       id,
-      title: safe(req.title, 200),
-      options: req.options.slice(0, 500).map((o) => ({ value: o.value, label: safe(o.label, 200), hint: o.hint ? safe(o.hint, 200) : undefined })),
+      // A question is a sentence or several, and what is cut off can't be answered.
+      title: safe(req.title, QUESTION_MAX),
+      options: req.options.slice(0, 500).map((o) => ({
+        value: o.value,
+        label: safe(o.label, 300),
+        hint: o.hint ? safe(o.hint, 1_000) : undefined,
+        preview: o.preview ? safe(o.preview, 2_000) : undefined,
+      })),
       current: req.current,
+      ...(req.header ? { header: safe(req.header, 60) } : {}),
+      ...(req.multi ? { multi: true } : {}),
+      ...(req.other ? { other: true } : {}),
+      ...(req.otherValue ? { otherValue: req.otherValue } : {}),
+      ...(req.step ? { step: req.step } : {}),
+      ...(req.optional ? { optional: true } : {}),
     });
+  }
+
+  // A prompt that no longer needs an answer (see RelayLike.closePrompt).
+  closePrompt(id: string): void {
+    this.rawSend({ type: "prompt_closed", id });
+  }
+
+  // Read by the SERVER (it keeps the flag beside this terminal's name), as well as by any
+  // app attached. Content-free: that the agent waits, never what for.
+  sendWaiting(on: boolean): void {
+    this.rawSend({ type: "agent_waiting", on });
   }
 
   // Ask the app for a line of free-form text — a CLI-initiated input prompt. The
@@ -2253,7 +2289,7 @@ export class RelayClient {
     this.rawSend({
       type: "input_request",
       id,
-      title: safe(req.title, 200),
+      title: safe(req.title, QUESTION_MAX),
       placeholder: req.placeholder ? safe(req.placeholder, 200) : undefined,
     });
   }

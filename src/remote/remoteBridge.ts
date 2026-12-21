@@ -22,6 +22,7 @@ import type { PermissionRequest } from "../permissions/gate.ts";
 import type { AskOutcome } from "../permissions/modeGate.ts";
 import type { RelayCallbacks } from "./relayClient.ts";
 import { requestAttentionPush } from "./attentionPush.ts";
+import { readWalkerInput, readWalkerSelect, walkerMultiAnswer, type QuestionOption, type QuestionShape } from "./questionForm.ts";
 import type { CargoSaveRequest, CargoSaveResult } from "./cargoSave.ts";
 import type { LibrarySaveRequest, LibrarySaveResult } from "./librarySave.ts";
 import type { ChartOpRequest, ChartOpResult } from "./chartOps.ts";
@@ -67,6 +68,8 @@ const librarySaveTimeoutMs = (): number => Number(process.env.PRIVATEER_LIBRARY_
 // isn't coming back, so a turn can't sit on a question forever.
 const questionGraceMs = (): number => Number(process.env.PRIVATEER_QUESTION_GRACE_MS) || 10 * 60_000;
 
+const waitingDelayMs = (): number => Number(process.env.PRIVATEER_WAITING_DELAY_MS) || 1_500;
+
 // The outbound surface the bridge needs; RelayClient implements all of it.
 export interface RelayLike {
   requestApproval(id: string, req: PermissionRequest): void;
@@ -86,6 +89,13 @@ export interface RelayLike {
   sendCommands(commands: { name: string; description?: string }[]): void;
   requestSelect(id: string, req: SelectRequest): void;
   requestInput(id: string, req: InputRequest): void;
+  // A question or an approval that no longer needs an answer: given on another device,
+  // withdrawn by the agent, or timed out. Every app still showing it takes it down.
+  closePrompt?(id: string): void;
+  // Whether this agent is stopped on the person (a question or an approval). Nothing about
+  // what it asks: the server keeps it beside the terminal's name, so an app that isn't
+  // attached can say which agent needs them.
+  sendWaiting?(on: boolean): void;
   sendFileMatches(id: string, matches: { path: string; isDir: boolean }[]): void;
   sendExtensions(payload: ExtensionsPayload): void;
   sendSkills(payload: SkillsPayload): void;
@@ -135,8 +145,17 @@ export interface SelectRequest {
   // The answer widens what the agent may do (a permission mode, running without ZDR):
   // an answer that didn't arrive account-signed is treated as no answer.
   requireSigned?: boolean;
-  options: { value: string; label: string; hint?: string }[];
+  options: QuestionOption[];
   current?: string;
+  // The rest of a question's shape (questionForm.ts). An older app ignores them and shows
+  // the options as a plain list.
+  header?: string;
+  multi?: boolean;
+  other?: boolean;
+  otherValue?: string;
+  step?: { n: number; of: number };
+  // Declining it skips it instead of stopping the agent's questions.
+  optional?: boolean;
 }
 
 // A CLI-initiated free-form text prompt relayed to the app (e.g. a skill asking
@@ -224,7 +243,7 @@ export interface RemoteBridgeConfig {
   // hold nobody answers within holdMs is denied.
   holdApprovals?: {
     holdMs?: number;
-    // Approvals are waiting (or no longer are), for the agent's status.
+    // An approval or a question is waiting (or none is any more), for the agent's status.
     onWaiting?: (waiting: boolean) => void;
   };
   // An outside agent's bridge: no-quarter raised here is this session's alone, never the
@@ -304,6 +323,7 @@ export class RemoteBridge {
     this.rejectAllPending();
     if (this.questionGrace) clearTimeout(this.questionGrace);
     this.questionGrace = undefined;
+    if (this.waitingTimer) clearTimeout(this.waitingTimer);
     this.relay = undefined;
   }
 
@@ -483,6 +503,8 @@ export class RemoteBridge {
     // by id — and let the owner resync its feed. Presence is NOT assumed: it is
     // re-learned from the next inbound frame, as before.
     onReconnected: () => {
+      // The server forgot with the old socket.
+      if (this.waitingSent) this.sendWaiting(true);
       this.resendOpenQuestions();
       this.resendOpenApprovals();
       this.cfg.onRelayReconnected?.();
@@ -548,10 +570,12 @@ export class RemoteBridge {
         this.openReqs.delete(id);
         if (timer) clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
+        this.promptClosed(id);
         resolve(d);
       };
       this.pending.set(id, settle);
       this.openReqs.set(id, req);
+      this.noteWaiting();
       if (signal) {
         if (signal.aborted) return onAbort();
         signal.addEventListener("abort", onAbort, { once: true });
@@ -580,18 +604,18 @@ export class RemoteBridge {
         this.openReqs.delete(id);
         if (timer) clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
-        if (!this.pending.size) hold.onWaiting?.(false);
+        this.promptClosed(id);
         resolve(d);
       };
       this.pending.set(id, settle);
       this.openReqs.set(id, req);
+      this.noteWaiting();
       if (signal) {
         if (signal.aborted) return onAbort();
         signal.addEventListener("abort", onAbort, { once: true });
       }
       timer = setTimeout(() => settle("deny"), hold.holdMs ?? approvalHoldMs());
       timer.unref?.();
-      hold.onWaiting?.(true);
       if (this.relay!.isConnected() && this.relay!.hasController?.() !== false) this.relay!.requestApproval(id, req);
       else requestAttentionPush();
     });
@@ -627,18 +651,22 @@ export class RemoteBridge {
   // question is NOT failed by the app going away: it is held, re-sent on reattach,
   // and only gives up after questionGraceMs with nobody back (see holdOpenQuestions).
   // Callers get the chosen `value` or null.
-  selectRemote = (req: SelectRequest, signal?: AbortSignal): Promise<string | null> => {
-    if (!this.relay || !this.relay.isConnected()) return Promise.resolve(null);
+  selectRemote = (asked: SelectRequest, signal?: AbortSignal): Promise<string | null> => {
+    if (!this.canAsk()) return Promise.resolve(null);
+    const shape = asked.multi || asked.other ? null : readWalkerSelect(asked.title, asked.options);
+    const req: SelectRequest = shape ? { ...asked, ...shape } : asked;
     const id = randomUUID();
     return new Promise<string | null>((resolve) => {
       const onAbort = () => settle(null);
       const settle = (v: string | null) => {
-        this.pendingSelects.delete(id);
+        if (!this.pendingSelects.delete(id)) return;
         signal?.removeEventListener("abort", onAbort);
         this.releaseQuestionGrace();
+        this.promptClosed(id);
         resolve(v);
       };
       this.pendingSelects.set(id, { resolve: settle, req });
+      this.noteWaiting();
       if (signal) {
         if (signal.aborted) return onAbort();
         signal.addEventListener("abort", onAbort, { once: true });
@@ -654,17 +682,25 @@ export class RemoteBridge {
   // line. Same posture as selectRemote — null if no controller when asked or on
   // abort, held across a detach. Callers get the submitted string or null.
   inputRemote = (req: InputRequest, signal?: AbortSignal): Promise<string | null> => {
-    if (!this.relay || !this.relay.isConnected()) return Promise.resolve(null);
+    if (!this.canAsk()) return Promise.resolve(null);
+    // A text box that is really a choose-several question: ask it as one, and hand the tool
+    // the answer in the form its box takes.
+    const shape: QuestionShape | null = readWalkerInput(req.title, req.placeholder);
+    if (shape) {
+      return this.selectRemote(shape, signal).then((v) => (v === null ? null : walkerMultiAnswer(v, shape.options.length)));
+    }
     const id = randomUUID();
     return new Promise<string | null>((resolve) => {
       const onAbort = () => settle(null);
       const settle = (v: string | null) => {
-        this.pendingInputs.delete(id);
+        if (!this.pendingInputs.delete(id)) return;
         signal?.removeEventListener("abort", onAbort);
         this.releaseQuestionGrace();
+        this.promptClosed(id);
         resolve(v);
       };
       this.pendingInputs.set(id, { resolve: settle, req });
+      this.noteWaiting();
       if (signal) {
         if (signal.aborted) return onAbort();
         signal.addEventListener("abort", onAbort, { once: true });
@@ -922,6 +958,43 @@ export class RemoteBridge {
   };
 
   /** Is a question (select or text prompt) waiting on the app? */
+  // A question can be put now, or held for someone to come back to. An agent with nobody at
+  // its keyboard holds one through our own socket being down too, as it does an approval:
+  // a blip at that moment used to answer "declined" for the person.
+  private canAsk(): boolean {
+    return !!this.relay && (this.relay.isConnected() || !!this.cfg.holdApprovals);
+  }
+
+  private promptClosed(id: string): void {
+    this.relay?.closePrompt?.(id);
+    this.noteWaiting();
+  }
+
+  private waiting = false;
+  private waitingSent = false;
+  private waitingTimer: ReturnType<typeof setTimeout> | undefined;
+
+  // Say when the agent starts and stops waiting on the person. The relay hears of it a
+  // moment later, so an approval answered at once (a trusted session, someone right there)
+  // never marks the agent on another device.
+  private noteWaiting(): void {
+    const on = this.pending.size > 0 || this.hasOpenQuestion();
+    if (on === this.waiting) return;
+    this.waiting = on;
+    this.cfg.holdApprovals?.onWaiting?.(on);
+    if (this.waitingTimer) clearTimeout(this.waitingTimer);
+    this.waitingTimer = undefined;
+    if (on) {
+      this.waitingTimer = setTimeout(() => this.sendWaiting(true), waitingDelayMs());
+      this.waitingTimer.unref?.();
+    } else if (this.waitingSent) this.sendWaiting(false);
+  }
+
+  private sendWaiting(on: boolean): void {
+    this.waitingSent = on;
+    this.relay?.sendWaiting?.(on);
+  }
+
   hasOpenQuestion(): boolean {
     return this.pendingSelects.size > 0 || this.pendingInputs.size > 0;
   }

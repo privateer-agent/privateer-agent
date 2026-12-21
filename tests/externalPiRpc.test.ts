@@ -38,6 +38,7 @@ function ui(over: Partial<ExternalUi> = {}): ExternalUi & { notices: string[]; a
     confirm: async () => false,
     select: async () => undefined,
     input: async () => undefined,
+    ask: async () => undefined,
     notify: (t) => notices.push(t),
     ...over,
   };

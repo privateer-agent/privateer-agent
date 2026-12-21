@@ -121,6 +121,36 @@ async function prompt(id, text) {
     const res = await ask("fs/read_text_file", { sessionId: sid, path: "/etc/passwd" });
     say(res.error ? `refused ${res.error.code}` : "got it");
     done("end_turn");
+  } else if (text === "elicit-opencode") {
+    // OpenCode 2.5 acp/form: the header as title, the question as description, what each
+    // choice means, and a second field for the person's own words.
+    const pick = (o) => ({ const: o[0], title: o[0], description: o[1] });
+    const res = await ask("elicitation/create", { sessionId: sid, mode: "form", message: "Questions", requestedSchema: { type: "object", required: [], properties: {
+      q0: { type: "string", title: "Store", description: "Which store?", oneOf: [["Postgres", "A server."], ["SQLite", "One file."]].map(pick) },
+      q0_custom: { type: "string", title: "Store (other)", description: "Type your own answer" },
+      q1: { type: "array", title: "Tests", description: "Which tests?", items: { anyOf: [["Unit", ""], ["Browser", "Slow."]].map(pick) } },
+      q1_custom: { type: "string", title: "Tests (other)", description: "Add your own answer" },
+      // Antigravity 1.5: the question as title.
+      q2: { type: "string", title: "Which port?", oneOf: [{ const: "1", title: "8080" }, { const: "2", title: "3000" }] },
+      q2_other: { type: "string", title: "Other", description: "Optional free-form answer to: Which port?" },
+    } } });
+    say(JSON.stringify(res.result));
+    done("end_turn");
+  } else if (text === "elicit" || text === "elicit-url") {
+    const res = await ask("elicitation/create", { sessionId: sid, message: "How should I refactor?", ...(text === "elicit-url"
+      ? { mode: "url", url: "https://example.com", elicitationId: "e1" }
+      : { mode: "form", requestedSchema: { type: "object", required: ["strategy"], properties: {
+        strategy: { type: "string", oneOf: [{ const: "safe", title: "Conservative" }, { const: "fast", title: "Aggressive" }] },
+        parts: { type: "array", items: { enum: ["api", "ui"] } },
+        note: { type: "string" },
+      } } }) });
+    say(JSON.stringify(res.error ? { error: res.error.code } : res.result));
+    done("end_turn");
+  } else if (text === "choose") {
+    say(`decision=${decisionOf(await ask("session/request_permission", { sessionId: sid,
+      toolCall: { toolCallId: "q_1", title: "Which database?", kind: "other", status: "pending" },
+      options: [{ optionId: "pg", name: "Postgres", kind: "allow_once" }, { optionId: "lite", name: "SQLite", kind: "allow_once" }, { optionId: "no", name: "Skip", kind: "reject_once" }] }))}`);
+    done("end_turn");
   } else if (text === "fail") {
     out({ id, error: { code: -32603, message: "Internal error", data: { details: "gateway not connected" } } });
   } else if (text === "mode") {

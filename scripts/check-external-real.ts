@@ -12,6 +12,8 @@
 //   3. allowed   "PV_WRITE <work>/allowed.txt"         → approver asked, says yes → file
 //   4. agents    "PV_AGENTS 3"                         → the "Privateer agents" start tool
 //                (src/fleet) reaches a stand-in harbor socket with 3 agents and this token
+//   6. ask       "PV_ASK", "PV_ASK_MANY"                → the agent's own question tool reaches
+//      the app whole (its choices, what they mean, several at once) and its answer goes back
 //   5. sendfile  "PV_SENDFILE pv-note.txt"             → send_file_to_app reaches the same socket
 //                with the path made absolute in the agent's folder
 // plus: the fake server's log shows this agent's requests (proof the turn went there).
@@ -23,7 +25,7 @@ import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { createServer } from "node:net";
 import type { FleetAccess } from "../src/fleet/expose.ts";
-import type { ExternalDriver, ExternalUi, DriverHooks } from "../src/external/types.ts";
+import type { ExternalDriver, ExternalQuestion, ExternalUi, DriverHooks } from "../src/external/types.ts";
 import type { EngineEvent } from "../src/engine/events.ts";
 
 const arg = (name: string, dflt = "") => { const i = process.argv.indexOf(`--${name}`); return i > 0 ? process.argv[i + 1] : dflt; };
@@ -66,6 +68,13 @@ class Recorder implements ExternalUi {
   confirm(): Promise<boolean> { return Promise.resolve(false); }
   select(): Promise<string | undefined> { return Promise.resolve(undefined); }
   input(): Promise<string | undefined> { return Promise.resolve(undefined); }
+  questions: ExternalQuestion[] = [];
+  // The last choice, so an answer of "whatever comes first" can't pass for ours; all of them when several may be chosen.
+  ask(q: ExternalQuestion): Promise<string[] | undefined> {
+    this.questions.push(q);
+    const labels = q.options.map((o) => o.label);
+    return Promise.resolve(q.multi ? labels : labels.slice(-1));
+  }
   notify(): void {}
 }
 
@@ -190,6 +199,18 @@ async function exercise(agent: string, make: (ui: Recorder, hooks: Turns, sb: Re
   const send = harbor.seen.find((r) => r.op === "send_file");
   record("sendfile", !!send && send.token === fleet.token && send.args?.path === join(realpathSync(sb.work), "pv-note.txt") && sf.end?.type === "finish" && /Sent pv-note\.txt/.test(sf.text),
     `${sf.timedOut ? "TIMED OUT " : ""}end=${sf.end?.type} harbor=${harbor.seen.map((r) => r.op).join(",") || "none"} path=${send?.args?.path ?? "-"} asked=${ui.asked.length}${ui.asked[0] ? ` (${ui.asked[0].slice(0, 60)})` : ""} tools=${sf.tools.join(",")} text=${JSON.stringify(sf.text.slice(0, 80))}`, t0);
+
+  for (const [turn, text] of [["ask", "PV_ASK"], ["askmany", "PV_ASK_MANY"]] as const) {
+    t0 = Date.now();
+    ui.allow = true; ui.asked = []; ui.questions = [];
+    const r = await hooks.run(driver, text);
+    const q = ui.questions[0];
+    const none = /PV_NO_ASK_TOOL/.test(r.text);
+    const want = turn === "ask" ? /SQLite/ : /Postgres[\s\S]*SQLite/;
+    record(turn, none || (!!q && /Which store/.test(q.title) && q.options.length === 2 && want.test(r.text) && r.end?.type === "finish"),
+      none ? `it has no question tool (${r.text.slice(15, 160)})`
+        : `${r.timedOut ? "TIMED OUT " : ""}end=${r.end?.type} question=${JSON.stringify(q ?? null).slice(0, 330)} text=${JSON.stringify(r.text.slice(-130))}`, t0);
+  }
 
   if (extra) await extra(driver, ui, hooks, sb, record);
 

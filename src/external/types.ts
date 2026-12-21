@@ -41,7 +41,25 @@ export interface ExternalUi {
   confirm(title: string, message: string, signal: AbortSignal): Promise<boolean>;
   select(title: string, options: string[], signal: AbortSignal): Promise<string | undefined>;
   input(title: string, placeholder: string | undefined, signal: AbortSignal): Promise<string | undefined>;
+  /**
+   * A question with everything it came with. Resolves with the labels chosen (one, or
+   * several when `multi`), the person's own words among them when `other`; undefined when
+   * they declined.
+   */
+  ask(q: ExternalQuestion, signal: AbortSignal): Promise<string[] | undefined>;
   notify(text: string): void;
+}
+
+export interface ExternalQuestion {
+  title: string;
+  header?: string;
+  options: { label: string; hint?: string; preview?: string }[];
+  multi?: boolean;
+  /** An answer in the person's own words counts too. */
+  other?: boolean;
+  /** Declining leaves it out rather than stopping the agent's question. */
+  optional?: boolean;
+  step?: { n: number; of: number };
 }
 
 /** One slash command an outside agent offers, for the app's command list. */

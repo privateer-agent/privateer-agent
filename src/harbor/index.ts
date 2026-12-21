@@ -397,6 +397,8 @@ export class Harbor {
   // keyed by the select/approval frame id. Resolved when the app answers (onSelectResponse
   // / onApprovalResponse) or when GATE_TIMEOUT_MS elapses (fail-closed → null).
   private readonly pendingGates = new Map<string, (value: string | null) => void>();
+  // What each is asking, to ask again of an app that comes back while it is still open.
+  private readonly gateRequests = new Map<string, { title: string; options: { value: string; label: string }[] }>();
 
   private readonly pushRelay: RelayPusher = (routine, content) => {
     if (this.controllerAttached && this.relay?.sendRoutineResult(routine.name, content)) return "live";
@@ -792,7 +794,14 @@ export class Harbor {
     const resolve = this.pendingGates.get(id);
     if (!resolve) return;
     this.pendingGates.delete(id);
+    this.gateClosed(id);
     resolve(value);
+  }
+
+  private gateClosed(id: string): void {
+    this.gateRequests.delete(id);
+    this.relay?.closePrompt(id);
+    if (!this.gateRequests.size) this.relay?.sendWaiting(false);
   }
 
   // Apply an app channel-save. Defense in depth, all fail-closed:
@@ -867,6 +876,7 @@ export class Harbor {
     this.markActivity(); // hosted: a driver is present — reset the idle timer
 
     this.relay?.sendSnapshot([{ kind: "notice", text: "Privateer routines — results will appear here as they run." }]);
+    for (const [id, req] of this.gateRequests) this.relay?.requestSelect(id, req);
     // Version + this terminal's identity public key (so the app can confirm this is
     // the terminal it PINNED at link time before sealing channel tokens to it). No
     // model/cwd — the routines terminal isn't a single-model session, and cwd is PII.
@@ -1607,16 +1617,17 @@ export class Harbor {
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         this.pendingGates.delete(id);
+        this.gateClosed(id);
         resolve(null);
       }, GATE_TIMEOUT_MS);
       this.pendingGates.set(id, (value) => {
         clearTimeout(timer);
         resolve(value);
       });
-      this.relay!.requestSelect(id, {
-        title: promptText,
-        options: options.map((o) => ({ value: o.name, label: o.description || o.name })),
-      });
+      const req = { title: promptText, options: options.map((o) => ({ value: o.name, label: o.description || o.name })) };
+      this.gateRequests.set(id, req);
+      this.relay!.requestSelect(id, req);
+      this.relay!.sendWaiting(true);
     });
   }
 

@@ -43,6 +43,7 @@ import { ExternalTranscript } from "./transcript.ts";
 import { looksLikeOpenClawApprovalError, looksLikeSignInError, openclawApprovalMessage, signInAdvice } from "./signIn.ts";
 import { dataUseLine, externalDataUse, type ExternalDataUse } from "./googlePlan.ts";
 import { SpawnLifetime } from "../remote/spawnLifetime.ts";
+import { decodeChoices } from "../remote/questionForm.ts";
 import { bypassOn, onBypassChanged, setBypass } from "./bypass.ts";
 import type { ChildReport, FleetParent } from "../fleet/fleet.ts";
 import { fleetAccess, type FleetAccess } from "../fleet/expose.ts";
@@ -514,6 +515,14 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
     async select(title, options, signal) {
       const v = await ask(title, options.map((o) => ({ value: o, label: o })), signal);
       return v ?? undefined;
+    },
+    async ask(q, signal) {
+      const v = await bridge.selectRemote({
+        ...q,
+        options: q.options.map((o) => ({ value: o.label, ...o })),
+        requireSigned: true,
+      }, signal);
+      return v === null ? undefined : q.multi ? decodeChoices(v) : [v];
     },
     async input(title, placeholder, signal) {
       const v = await bridge.inputRemote({ title, placeholder }, signal);

@@ -34,6 +34,7 @@ function ui(over: Partial<ExternalUi> = {}): ExternalUi & { notices: string[]; a
     confirm: async () => false,
     select: async () => undefined,
     input: async () => undefined,
+    ask: async () => undefined,
     notify: (t) => notices.push(t),
     ...over,
   };
@@ -406,6 +407,62 @@ test("an agent that offers neither has no controls", async () => {
   const h = await harness();
   try {
     assert.equal(h.driver.controls(), null);
+  } finally {
+    await h.driver.stop();
+  }
+});
+
+test("a question asked as a form (elicitation) is asked field by field; an optional one can be skipped", async () => {
+  const asked: string[] = [];
+  const h = await harness(ui({
+    ask: async (q) => { asked.push(`${q.title}|${q.multi}|${q.optional}`); return q.multi ? ["ui"] : ["Aggressive"]; },
+    input: async () => undefined,
+  }));
+  try {
+    await h.driver.prompt("elicit");
+    await h.until(() => h.terminals().length > 0);
+    assert.deepEqual(asked, ["How should I refactor?\nstrategy|false|false", "How should I refactor?\nparts|true|true"]);
+    assert.equal(h.text(), '{"action":"accept","content":{"strategy":"fast","parts":["ui"]}}');
+  } finally {
+    await h.driver.stop();
+  }
+});
+
+test("OpenCode's and Antigravity's forms are one question each: its words, what the choices mean, an own answer", async () => {
+  const asked: any[] = [];
+  const h = await harness(ui({ ask: async (q) => { asked.push(q); return q.multi ? ["Browser", "Load tests"] : q.header ? ["MySQL"] : ["3000"]; } }));
+  try {
+    await h.driver.prompt("elicit-opencode");
+    await h.until(() => h.terminals().length > 0);
+    assert.deepEqual(asked.map((q) => [q.header, q.title, q.other, q.step]), [["Store", "Which store?", true, { n: 1, of: 3 }], ["Tests", "Which tests?", true, { n: 2, of: 3 }], [undefined, "Which port?", true, { n: 3, of: 3 }]]);
+    assert.deepEqual(asked[0].options, [{ label: "Postgres", hint: "A server." }, { label: "SQLite", hint: "One file." }]);
+    assert.deepEqual(JSON.parse(h.text()).content, { q0_custom: "MySQL", q1: ["Browser"], q1_custom: "Load tests", q2: "2" });
+  } finally {
+    await h.driver.stop();
+  }
+});
+
+test("a declined form is cancelled, and a web page is refused as unsupported", async () => {
+  const h = await harness();
+  try {
+    await h.driver.prompt("elicit");
+    await h.until(() => h.terminals().length > 0);
+    assert.equal(h.text(), '{"action":"cancel"}');
+    await h.driver.prompt("elicit-url");
+    await h.until(() => h.terminals().length > 1);
+    assert.match(h.text(), /"error":-32602/);
+  } finally {
+    await h.driver.stop();
+  }
+});
+
+test("a permission request with several yeses is a question, never answered with the first", async () => {
+  const picks = ui({ approveTool: async () => true, ask: async (q) => [q.options[1]!.label] });
+  const h = await harness(picks);
+  try {
+    await h.driver.prompt("choose");
+    await h.until(() => h.terminals().length > 0);
+    assert.equal(h.text(), "decision=lite");
   } finally {
     await h.driver.stop();
   }

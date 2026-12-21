@@ -36,6 +36,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { emptyUsage, addUsage, type EngineEvent, type UsageTotals } from "../engine/events.ts";
 import type { AgentCommand, AgentControls, AgentModelChoice, DriverHooks, ExternalDriver, ExternalUi, SwitchableDriver } from "./types.ts";
 import { stopProcessTree, trackProcessTree, treeSpawnOptions } from "./processTree.ts";
+import { askElicitation } from "./elicitation.ts";
 import { LineBuffer } from "./lineBuffer.ts";
 import { resolveLaunch, type Launch } from "./command.ts";
 import { claudeMcpConfig, type FleetAccess } from "../fleet/expose.ts";
@@ -623,9 +624,18 @@ export class ClaudeCodeDriver implements ExternalDriver, SwitchableDriver {
               : { behavior: "deny", message: "Not approved by the person driving this session from the Privateer app." }));
             return;
           }
-          case "elicitation":
-            finish(() => this.respond(id, { action: "decline" }));
+          case "elicitation": {
+            // One of its MCP servers asking the person for something.
+            const server = String(q.mcp_server_name ?? q.server_name ?? "An MCP server");
+            if (q.mode === "url") {
+              this.ui.notify(`${server} asked you to open a web page. That has to be done in Claude Code on the computer, so it was declined here.`);
+              finish(() => this.respond(id, { action: "decline" }));
+              return;
+            }
+            const r = await askElicitation(this.ui, { from: server, server: true, message: q.message, schema: q.requested_schema ?? q.requestedSchema }, ac.signal);
+            finish(() => this.respond(id, r));
             return;
+          }
           case "request_user_dialog":
             // The SDK stays silent on dialogs it can't show; the CLI settles them itself.
             this.dialogs.delete(id);
@@ -654,15 +664,27 @@ export class ClaudeCodeDriver implements ExternalDriver, SwitchableDriver {
     const questions = Array.isArray(input?.questions) ? input.questions : [];
     if (!questions.length) return undefined;
     const answers: Record<string, string> = {};
-    for (const q of questions) {
-      const question = String(q?.question ?? "").trim();
+    const text = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+    for (let i = 0; i < questions.length; i++) {
+      const q = questions[i];
+      const question = text(q?.question);
       if (!question) continue;
-      const labels = Array.isArray(q?.options) ? q.options.map((o: any) => String(o?.label ?? "")).filter(Boolean) : [];
-      const v = labels.length
-        ? await this.ui.select(question, labels, signal)
+      const options = (Array.isArray(q?.options) ? q.options : [])
+        .map((o: any) => ({ label: text(o?.label) ?? "", hint: text(o?.description), preview: text(o?.preview) }))
+        .filter((o: { label: string }) => o.label);
+      const v = options.length
+        ? await this.ui.ask({
+          title: question,
+          header: text(q?.header),
+          options,
+          multi: q?.multiSelect === true,
+          other: true, // Claude Code's own picker always ends with "Other"
+          step: questions.length > 1 ? { n: i + 1, of: questions.length } : undefined,
+        }, signal)
         : await this.ui.input(question, undefined, signal);
       if (v === undefined) return undefined;
-      answers[question] = v;
+      // Several answers go back the way its own picker writes them.
+      answers[question] = typeof v === "string" ? v : v.join(", ");
     }
     return answers;
   }

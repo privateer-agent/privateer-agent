@@ -432,7 +432,8 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
 
   // Relay the extension mid-turn UI (select/confirm/input) to the app when driven, so an
   // extension asking a question doesn't silently cancel. Mirrors cli/chat.ts's uiContext.
-  const driven = (): boolean => bridge.getRemote() && bridge.isConnected();
+  // Not "is the socket up": a question asked during a blip is held for it (the bridge).
+  const driven = (): boolean => bridge.getRemote();
   const uiContext = createUIContext({
     async select(t: string, options: string[], opts?: { signal?: AbortSignal }): Promise<string | undefined> {
       if (!options.length) return undefined;

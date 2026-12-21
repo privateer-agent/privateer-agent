@@ -106,6 +106,19 @@ async function turn(text) {
     const r = res?.response ?? {};
     streamText(`undecided=${undecided} behavior=${r.behavior} answers=${JSON.stringify(r.updatedInput?.answers ?? null)}`);
     result();
+  } else if (text === "ask-many") {
+    const input = { questions: [
+      { question: "Which auth?", header: "Auth", multiSelect: false, options: [{ label: "JWT", description: "Stateless tokens", preview: "Bearer eyJ" }, { label: "Session", description: "Server side" }] },
+      { question: "Which parts?", header: "Scope", multiSelect: true, options: [{ label: "Docs", description: "d" }, { label: "Tests", description: "t" }] },
+    ] };
+    const res = await request({ subtype: "can_use_tool", tool_name: "AskUserQuestion", input, tool_use_id: "toolu_5" });
+    streamText(JSON.stringify(res?.response?.updatedInput?.answers ?? null));
+    result();
+  } else if (text === "elicit") {
+    const res = await request({ subtype: "elicitation", mcp_server_name: "deployer", message: "Where to?", mode: "form", requested_schema: {
+      type: "object", required: ["env", "count"], properties: { env: { type: "string", enum: ["staging", "production"] }, count: { type: "integer", minimum: 1 } } } });
+    streamText(JSON.stringify(res?.response ?? null));
+    result();
   } else if (text === "slow") {
     await new Promise((r) => (interruptWaiter = r));
     out({ type: "user", message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] }, parent_tool_use_id: null, session_id: session });

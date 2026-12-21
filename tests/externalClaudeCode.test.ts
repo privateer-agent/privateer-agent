@@ -20,7 +20,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { ClaudeCodeDriver, claudeChildEnv, claudeCommands, gateViewOf } from "../src/external/claudeCode.ts";
 import { makeExternalApprover } from "../src/external/gate.ts";
-import type { ExternalUi } from "../src/external/types.ts";
+import type { ExternalUi, ExternalQuestion } from "../src/external/types.ts";
 import type { EngineEvent } from "../src/engine/events.ts";
 
 // The no-quarter state lives in the environment (permissions/noQuarter.ts), and this
@@ -41,6 +41,7 @@ function ui(over: Partial<ExternalUi> = {}): ExternalUi & { notices: string[]; a
     confirm: async () => false,
     select: async () => undefined,
     input: async () => undefined,
+    ask: async () => undefined,
     notify: (t) => notices.push(t),
     ...over,
   };
@@ -140,20 +141,51 @@ test("starting a subagent passes without asking; its own calls are what get judg
 });
 
 test("AskUserQuestion is left undecided by the hook and answered from the app", async () => {
-  const asked: { title: string; options: string[] }[] = [];
-  const h = await harness(ui({ select: async (title, options) => { asked.push({ title, options }); return "Blue"; } }));
+  const asked: ExternalQuestion[] = [];
+  const h = await harness(ui({ ask: async (q) => { asked.push(q); return ["Blue"]; } }));
   try {
     await h.driver.prompt("ask");
     await h.until(() => h.terminals().length > 0);
-    assert.deepEqual(asked, [{ title: "Which colour?", options: ["Red", "Blue"] }]);
+    assert.equal(asked.length, 1);
+    assert.equal(asked[0]!.title, "Which colour?");
+    assert.equal(asked[0]!.header, "Colour");
+    assert.equal(asked[0]!.multi, false);
+    assert.equal(asked[0]!.other, true);
+    assert.equal(asked[0]!.step, undefined);
+    assert.deepEqual(asked[0]!.options.map((o) => o.label), ["Red", "Blue"]);
     assert.equal(h.text(), 'undecided=true behavior=allow answers={"Which colour?":"Blue"}');
   } finally {
     await h.driver.stop();
   }
 });
 
+test("several questions arrive whole: descriptions, choose-several, which of how many", async () => {
+  const asked: ExternalQuestion[] = [];
+  const h = await harness(ui({ ask: async (q) => { asked.push(q); return q.multi ? ["Tests", "my own"] : [q.options[1]!.label]; } }));
+  try {
+    await h.driver.prompt("ask-many");
+    await h.until(() => h.terminals().length > 0);
+    assert.deepEqual(asked.map((q) => [q.multi, q.step?.n, q.step?.of]), [[false, 1, 2], [true, 2, 2]]);
+    assert.deepEqual(asked[0]!.options[0], { label: "JWT", hint: "Stateless tokens", preview: "Bearer eyJ" });
+    assert.match(h.text(), /"Which parts\?":"Tests, my own"/);
+  } finally {
+    await h.driver.stop();
+  }
+});
+
+test("an MCP server's form is asked, and its answers go back typed", async () => {
+  const h = await harness(ui({ ask: async (q) => [q.options[0]!.label], input: async () => "3" }));
+  try {
+    await h.driver.prompt("elicit");
+    await h.until(() => h.terminals().length > 0);
+    assert.equal(h.text(), '{"action":"accept","content":{"env":"staging","count":3}}');
+  } finally {
+    await h.driver.stop();
+  }
+});
+
 test("an unanswered question is a deny, not an empty answer", async () => {
-  const h = await harness(ui({ select: async () => undefined }));
+  const h = await harness(ui({ ask: async () => undefined }));
   try {
     await h.driver.prompt("ask");
     await h.until(() => h.terminals().length > 0);

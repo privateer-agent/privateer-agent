@@ -163,7 +163,15 @@ The app and terminal speak a small typed frame set:
 | Direction | Frames |
 |-----------|--------|
 | app → terminal | `prompt`, `interrupt`, `command`, `approval_response`, `select_response`, `input_response`, `no_quarter`, attachments, `extensions_*`, `skills_*`, `routines_*`, `channels_*` |
-| terminal → app | `event` (text/tool/finish), `context` (model/version/**terminalPub**, plus `cwd` from a spawned session), `notice`, `commands`, `select_request`, `input_request`, `extensions`, `skills`, `routines`, `channels`, file transfer |
+| terminal → app | `event` (text/tool/finish), `context` (model/version/**terminalPub**, plus `cwd` from a spawned session), `notice`, `commands`, `select_request`, `input_request`, `prompt_closed`, `agent_waiting`, `extensions`, `skills`, `routines`, `channels`, file transfer |
+
+A question is a `select_request` (or `input_request` for a line of text). Beside `title`
+and `options` it may carry `header`, `multi`, `other`, `step`, `optional`, and a `hint` or
+`preview` per option; every one is optional, so an older app shows the plain list. The
+answer to a `multi` question is a JSON array. `prompt_closed {id}` takes a question or an
+approval down when it was answered elsewhere or withdrawn. `agent_waiting {on}` tells the
+relay only THAT the agent waits for its person, never what it asked, so the account's other
+devices can say "needs you". The shape is built in `src/remote/questionForm.ts`.
 
 `context` stays deliberately thin — the relay hop is our server, so anything
 machine-identifying in it is something the server learns. `cwd` is the one scoped
