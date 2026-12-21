@@ -2173,7 +2173,7 @@ function Open-App([string]$name) {
 if ($Version) { Write-Output 'privateer-computer 2'; exit 0 }
 
 if ($Grants) {
-    Write-Frame ([ordered]@{ ok = $true; grants = (Get-Grants); displays = (Get-Monitors) })
+    Write-Frame ([ordered]@{ ok = $true; grants = (Get-Grants); displays = @(Get-Monitors) })
     exit 0
 }
 
@@ -2212,7 +2212,7 @@ while ($null -ne ($line = $stdin.ReadLine())) {
 
     try {
         switch ($op) {
-            'displays' { Send-Ok $id @{ displays = (Get-Monitors) } }
+            'displays' { Send-Ok $id @{ displays = @(Get-Monitors) } }
 
             'grants' { Send-Ok $id @{ grants = (Get-Grants) } }
 

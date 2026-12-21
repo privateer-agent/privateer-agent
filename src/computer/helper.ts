@@ -617,8 +617,10 @@ class HelperConnection {
   }
 
   async displays(): Promise<Display[]> {
-    const r = await this.call<{ displays: Display[] }>({ op: "displays" });
-    return r.displays ?? [];
+    const r = await this.call<{ displays: Display[] | Display }>({ op: "displays" });
+    // Earlier Windows helpers sent a machine's ONE display as an object, not a
+    // list of one (PowerShell unrolls a single-item array), and every lookup then failed.
+    return Array.isArray(r.displays) ? r.displays : r.displays ? [r.displays] : [];
   }
 
   async grants(): Promise<Grants> {
