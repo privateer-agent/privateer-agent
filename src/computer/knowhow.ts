@@ -36,8 +36,9 @@ export function osKnowHow(platform: string = process.platform): string {
   }
   if (platform === "win32") {
     return (
-      `Windows: ${BY_HAND} cmd is the Windows key: cmd+s, then an app's or setting's name, then return opens it. cmd+left, right, up place a window, alt+tab switches, alt+f4 closes, cmd+e opens Explorer, cmd+i Settings. ` +
-      "In an open or save dialog type the full path as the file name. In Explorer alt+d is the address bar, f2 renames. tab and shift+tab move between fields, alt shows menu letters."
+      "Windows: shortcuts use ctrl, not cmd; cmd is the Windows key, and cmd+l locks the computer. `open` by name starts an app from the Start menu; `window` places one. " +
+      "`menu` doesn't work here: use the app's shortcut, or alt and the underlined letters. alt+tab switches, alt+f4 closes, cmd+e opens Explorer, cmd+i Settings. " +
+      "In an open or save dialog type the full path as the file name. In Explorer alt+d is the address bar, f2 renames. tab and shift+tab move between fields."
     );
   }
   return (
