@@ -41,7 +41,9 @@
  */
 
 import { spawn, spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // ─── Frames ──────────────────────────────────────────────────────────────────
 // stdout carries protocol frames ONLY; diagnostics go to stderr, or the client's line
@@ -437,6 +439,17 @@ const XDO_KEYS = {
   escape: 'Escape', esc: 'Escape',
   left: 'Left', right: 'Right', up: 'Up', down: 'Down',
   home: 'Home', end: 'End', pageup: 'Prior', pagedown: 'Next',
+  insert: 'Insert', capslock: 'Caps_Lock', printscreen: 'Print', menu: 'Menu', apps: 'Menu',
+  plus: 'plus', equal: 'equal', minus: 'minus', comma: 'comma', period: 'period', slash: 'slash',
+  volumeup: 'XF86AudioRaiseVolume', volumedown: 'XF86AudioLowerVolume', mute: 'XF86AudioMute', playpause: 'XF86AudioPlay',
+};
+/** A character in a chord, by its keysym name: xdotool knows "slash", not "/". */
+const XDO_CHARS = {
+  '/': 'slash', '\\': 'backslash', '.': 'period', ',': 'comma', ';': 'semicolon', "'": 'apostrophe', '`': 'grave',
+  '[': 'bracketleft', ']': 'bracketright', '-': 'minus', '=': 'equal', '+': 'plus', '*': 'asterisk', '?': 'question',
+  '!': 'exclam', '@': 'at', '#': 'numbersign', '$': 'dollar', '%': 'percent', '^': 'asciicircum', '&': 'ampersand',
+  '(': 'parenleft', ')': 'parenright', '_': 'underscore', ':': 'colon', '"': 'quotedbl', '<': 'less', '>': 'greater',
+  '|': 'bar', '~': 'asciitilde', '{': 'braceleft', '}': 'braceright',
 };
 const XDO_MODS = {
   ctrl: 'ctrl', control: 'ctrl',
@@ -460,7 +473,8 @@ function keyAction(req) {
 
   const spec = String(req.keys ?? '').toLowerCase().trim();
   if (!spec) throw new Error('empty key combination');
-  const parts = spec.split('+');
+  // "ctrl++" is ctrl and the plus key.
+  const parts = spec.endsWith('++') ? [...spec.slice(0, -2).split('+').filter(Boolean), '+'] : spec.split('+');
   const last = parts[parts.length - 1];
   const mods = [];
   for (const p of parts.slice(0, -1)) {
@@ -469,8 +483,12 @@ function keyAction(req) {
   }
   let key = XDO_KEYS[last];
   if (!key && /^f\d{1,2}$/.test(last)) key = last.toUpperCase();
-  if (!key && last.length === 1) key = last;
+  if (!key && last.length === 1) key = XDO_CHARS[last] ?? last;
   if (!key) throw new Error(`unknown key "${last}" in "${spec}"`);
+  // super+l locks the screen on GNOME, KDE and most others.
+  if (mods.includes('super') && key === 'l') {
+    throw new Error('cmd+l locks the computer, so it was not pressed. In a browser ctrl+l goes to the address bar.');
+  }
 
   const combo = [...mods, key].join('+');
   if (isWayland) return ydo(['key', combo]);
@@ -576,24 +594,114 @@ function watch(on) {
   return 'xinput';
 }
 
+// ─── The reading half ────────────────────────────────────────────────────────
+//
+// What is ON the screen (the controls of the window in front, a browser's page and tabs,
+// the open windows) is published over AT-SPI and EWMH, and privateer-desk.py reads it:
+// Python because AT-SPI's client library is reached from there on every desktop that runs
+// a screen reader. One long-lived child, started with the first `hello`; a request it
+// can't answer in time ends it, and the next request starts a fresh one.
+
+const DESK_OPS = new Set(['elements', 'inspect', 'tabs', 'tab', 'page', 'open', 'aside', 'windows', 'window', 'reveal']);
+let desk = null;
+let deskHello = null;
+
+function startDesk() {
+  if (desk) return desk;
+  if (!have('python3')) return null;
+  const script = join(dirname(fileURLToPath(import.meta.url)), 'privateer-desk.py');
+  if (!existsSync(script)) return null;
+  // stderr straight through: the client shows it with PRIVATEER_COMPUTER_DEBUG=1.
+  const child = spawn('python3', [script], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const d = { child, pending: new Map(), next: 1, buf: '' };
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    d.buf += chunk;
+    let nl;
+    while ((nl = d.buf.indexOf('\n')) >= 0) {
+      const line = d.buf.slice(0, nl);
+      d.buf = d.buf.slice(nl + 1);
+      let m;
+      try { m = JSON.parse(line); } catch { continue; }
+      const p = d.pending.get(m.id);
+      if (!p) continue;
+      d.pending.delete(m.id);
+      clearTimeout(p.timer);
+      p.resolve(m);
+    }
+  });
+  const gone = () => {
+    for (const p of d.pending.values()) { clearTimeout(p.timer); p.resolve({ ok: false, error: 'the screen reader stopped' }); }
+    d.pending.clear();
+    if (desk === d) { desk = null; deskHello = null; }
+  };
+  child.on('exit', gone);
+  child.on('error', gone);
+  child.stdin.on('error', () => {});
+  desk = d;
+  return d;
+}
+
+function askDesk(req, ms = 20000) {
+  const d = startDesk();
+  if (!d) return Promise.resolve({ ok: false, error: 'reading the screen needs python3' });
+  const id = d.next++;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      d.pending.delete(id);
+      resolve({ ok: false, error: 'the screen took too long to answer' });
+      try { d.child.kill(); } catch { /* gone */ }
+    }, ms);
+    d.pending.set(id, { resolve, timer });
+    d.child.stdin.write(`${JSON.stringify({ ...req, id })}\n`);
+  });
+}
+
+/** What the reading half can do here: X11 windows, AT-SPI, a way to open files. */
+function deskFeatures() {
+  if (!deskHello) deskHello = askDesk({ op: 'hello' }, 10000);
+  return deskHello;
+}
+
 // ─── Dispatch ────────────────────────────────────────────────────────────────
 
-function handle(req) {
+async function handle(req) {
   const id = req.id;
   switch (req.op) {
     case 'displays':
       return ok(id, { displays: displays() });
 
-    case 'grants':
-      return ok(id, { grants: grants() });
+    case 'grants': {
+      const g = grants();
+      // The name a person knows the app in front by, from its .desktop file.
+      if (desk && !isWayland) {
+        const f = await askDesk({ op: 'front' }, 5000);
+        if (f.ok && f.frontmostPid) {
+          // The same names `elements` gives, so a consequence check compares like with like.
+          g.frontmostPid = f.frontmostPid;
+          g.frontmostBundleId = f.frontmostBundleId;
+          g.frontmostName = f.frontmostName;
+        }
+      }
+      return ok(id, { grants: g });
+    }
 
     case 'hello': {
       // Beyond the version-1 protocol. "exclude" is not here: X11 and Wayland have no
-      // way to leave a window out of a screenshot.
+      // way to leave a window out of a screenshot. "menu" and "follow" aren't either.
       const features = ['jpeg', 'small'];
       if (!isWayland && have('xdotool')) features.push('glide', 'pointer_at');
       if (!isWayland && have('xinput')) features.push('watch');
-      return ok(id, { version: 2, features });
+      const h = await deskFeatures();
+      if (h.ok) {
+        if (h.open) features.push('open', 'paths');
+        if (h.x11) features.push('windows', 'aside');
+        if (h.atspi && h.x11) features.push('elements', 'texts', 'inspect', 'reveal', 'browser');
+        else if (h.atspi) features.push('browser');
+      } else {
+        process.stderr.write(`privateer-computer: reading the screen is unavailable here: ${h.error}\n`);
+      }
+      return ok(id, { version: 3, features });
     }
 
     case 'watch':
@@ -650,8 +758,11 @@ function handle(req) {
       return ok(id);
     }
 
-    default:
-      return fail(id, `unknown op "${req.op}"`);
+    default: {
+      if (!DESK_OPS.has(req.op)) return fail(id, `unknown op "${req.op}"`);
+      const { id: _own, ok: good, error, ...rest } = await askDesk(req);
+      return good ? ok(id, rest) : fail(id, error || `${req.op} failed`);
+    }
   }
 }
 
@@ -663,7 +774,7 @@ const isMain = import.meta.url === `file://${process.argv[1]}` || /privateer-com
 if (!isMain) { /* library use */ } else {
 
 if (argv.includes('--version')) {
-  process.stdout.write('privateer-computer 2\n');
+  process.stdout.write('privateer-computer 3\n');
   process.exit(0);
 }
 
@@ -679,6 +790,7 @@ if (!argv.includes('--serve')) {
 }
 
 let buffer = '';
+let chain = Promise.resolve();
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => {
   buffer += chunk;
@@ -694,13 +806,20 @@ process.stdin.on('data', (chunk) => {
       fail(null, 'malformed request');
       continue;
     }
-    try {
-      handle(req);
-    } catch (err) {
-      // One bad frame must not take the session's screen control with it.
-      fail(req?.id, err?.message ? String(err.message) : String(err));
-    }
+    // In order, one at a time: a click must not overtake the look it was aimed by.
+    chain = chain.then(async () => {
+      try {
+        await handle(req);
+      } catch (err) {
+        // One bad frame must not take the session's screen control with it.
+        fail(req?.id, err?.message ? String(err.message) : String(err));
+      }
+    });
   }
 });
-process.stdin.on('end', () => { watch(false); process.exit(0); });
+process.stdin.on('end', () => {
+  watch(false);
+  // What was asked is answered before going.
+  chain.then(() => { if (desk) desk.child.kill(); process.exit(0); });
+});
 }

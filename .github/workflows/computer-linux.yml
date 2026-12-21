@@ -1,0 +1,65 @@
+name: computer-linux
+
+# The Linux screen helper (native/linux/) on a real X11 desktop: a window manager on a
+# virtual screen, the GNOME text editor and file manager, Firefox and Chrome. It opens,
+# types, reads controls and pages, switches tabs and moves windows through the agent's own
+# client. Nothing here can be checked on macOS.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "native/linux/**"
+      - "src/computer/helper.ts"
+      - "scripts/check-computer-linux.ts"
+      - ".github/workflows/computer-linux.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  helper:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.19.0"
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: A desktop to drive
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            xvfb xfwm4 xdotool xinput x11-utils x11-xserver-utils imagemagick \
+            at-spi2-core python3-gi gir1.2-atspi-2.0 dbus-x11 libglib2.0-bin xdg-utils \
+            gnome-text-editor nautilus adwaita-icon-theme fonts-dejavu-core
+          # Chrome's sandbox needs user namespaces, which Ubuntu 24.04 keeps from it otherwise.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          # A fresh browser opens its welcome pages instead of the address asked for.
+          sudo mkdir -p /etc/firefox/policies
+          echo '{"policies":{"OverrideFirstRunPage":"","OverridePostUpdatePage":"","DontCheckDefaultBrowser":true,"DisableTelemetry":true}}' | sudo tee /etc/firefox/policies/policies.json >/dev/null
+          mkdir -p "$HOME/.config/google-chrome" && touch "$HOME/.config/google-chrome/First Run"
+          which firefox google-chrome python3 xdotool || true
+          firefox --version || true
+      - name: Drive the helper
+        env:
+          PRIVATEER_COMPUTER_DEBUG: "1"
+          # No GPU on the runner: GTK 4 draws with cairo.
+          GSK_RENDERER: cairo
+        run: |
+          Xvfb :99 -screen 0 1600x1000x24 -nolisten tcp &
+          export DISPLAY=:99
+          sleep 2
+          dbus-run-session -- bash -c '
+            xfwm4 --compositor=off &
+            sleep 2
+            xdg-settings set default-web-browser firefox.desktop || true
+            node --import tsx scripts/check-computer-linux.ts shots
+          '
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: computer-linux-shots
+          path: shots
