@@ -897,7 +897,7 @@ export async function accountPosture(modelId: string): Promise<AccountPosture> {
   // Sealed (EHBP) path. When sealed mode is on and the model has a Node sealed
   // client (tinfoil/*), inference goes through the blind relay with the body
   // HPKE-sealed to the enclave, and we attest that enclave client-side with the SAME
-  // SecureClient that carries the tokens. A green ready() is a quote WE checked,
+  // Tinfoil client that carries the tokens. A green result is a quote WE checked,
   // bound to the HPKE key we seal to — so it earns tee-verified. A failure stays
   // tee-unverified with the reason surfaced (never a silent green). See
   // docs/tee-privateer-tinfoil-ehbp.md.
