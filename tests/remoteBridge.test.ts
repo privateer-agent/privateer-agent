@@ -460,9 +460,11 @@ test("onRevoked forwards through the bridge to the config handler", () => {
 // relay drops every frame with no controller attached, so the answer has to leave
 // by another door (the cloud outbox) instead of evaporating.
 
-test("a driven turn that ends with no controller hands its answer to the owner", () => {
+const graceOver = () => new Promise((r) => setTimeout(r, 20));
+
+test("a driven turn that ends with no controller hands its answer to the owner", async () => {
   const delivered: { prompt: string; content: string }[] = [];
-  const bridge = new RemoteBridge({ onPrompt: () => {}, onUnwatchedResult: (r) => { delivered.push(r); } });
+  const bridge = new RemoteBridge({ onPrompt: () => {}, seenGraceMs: 5, onUnwatchedResult: (r) => { delivered.push(r); } });
   const relay = makeFakeRelay();
   relay.setController(true);
   bridge.attachRelay(relay);
@@ -472,15 +474,16 @@ test("a driven turn that ends with no controller hands its answer to the owner",
   bridge.forwardEvent({ type: "text", text: "the lockfile is stale." });
   relay.setController(false); // app closed while the agent worked
   bridge.settleTurn();
+  await graceOver();
 
   assert.equal(delivered.length, 1);
   assert.equal(delivered[0].prompt, "summarise the build failure");
   assert.equal(delivered[0].content, "The build failed because the lockfile is stale.");
 });
 
-test("a driven turn the app actually watched is NOT re-delivered", () => {
+test("a driven turn the app actually watched is NOT re-delivered", async () => {
   const delivered: unknown[] = [];
-  const bridge = new RemoteBridge({ onPrompt: () => {}, onUnwatchedResult: (r) => { delivered.push(r); } });
+  const bridge = new RemoteBridge({ onPrompt: () => {}, seenGraceMs: 5, onUnwatchedResult: (r) => { delivered.push(r); } });
   const relay = makeFakeRelay();
   relay.setController(true);
   bridge.attachRelay(relay);
@@ -488,13 +491,14 @@ test("a driven turn the app actually watched is NOT re-delivered", () => {
   bridge.callbacks.onPrompt("hello");
   bridge.forwardEvent({ type: "text", text: "hi there" });
   bridge.settleTurn();
+  await graceOver();
 
   assert.equal(delivered.length, 0); // it's already in the app's feed
 });
 
-test("a locally-typed turn is never delivered to the outbox", () => {
+test("a locally-typed turn is never delivered to the outbox", async () => {
   const delivered: unknown[] = [];
-  const bridge = new RemoteBridge({ onPrompt: () => {}, onUnwatchedResult: (r) => { delivered.push(r); } });
+  const bridge = new RemoteBridge({ onPrompt: () => {}, seenGraceMs: 5, onUnwatchedResult: (r) => { delivered.push(r); } });
   const relay = makeFakeRelay();
   relay.setController(false);
   bridge.attachRelay(relay);
@@ -502,13 +506,14 @@ test("a locally-typed turn is never delivered to the outbox", () => {
   // No onPrompt → this turn came from the terminal itself, not the app.
   bridge.forwardEvent({ type: "text", text: "local answer" });
   bridge.settleTurn();
+  await graceOver();
 
   assert.equal(delivered.length, 0);
 });
 
-test("a mid-turn disconnect still delivers — `remote` clears, the driven flag doesn't", () => {
+test("a mid-turn disconnect still delivers — `remote` clears, the driven flag doesn't", async () => {
   const delivered: { prompt: string; content: string }[] = [];
-  const bridge = new RemoteBridge({ onPrompt: () => {}, onUnwatchedResult: (r) => { delivered.push(r); } });
+  const bridge = new RemoteBridge({ onPrompt: () => {}, seenGraceMs: 5, onUnwatchedResult: (r) => { delivered.push(r); } });
   const relay = makeFakeRelay();
   relay.setController(true);
   bridge.attachRelay(relay);
@@ -523,6 +528,7 @@ test("a mid-turn disconnect still delivers — `remote` clears, the driven flag 
   // …but the rest of the reply is still captured and still delivered.
   bridge.forwardEvent({ type: "text", text: "part two" });
   bridge.settleTurn();
+  await graceOver();
 
   assert.equal(delivered.length, 1);
   assert.equal(delivered[0].content, "part one part two");
@@ -540,15 +546,16 @@ test("controller_detached fails pending approvals closed", async () => {
   assert.equal(await decision, "deny");
 });
 
-test("an empty turn is not delivered", () => {
+test("an empty turn is not delivered", async () => {
   const delivered: unknown[] = [];
-  const bridge = new RemoteBridge({ onPrompt: () => {}, onUnwatchedResult: (r) => { delivered.push(r); } });
+  const bridge = new RemoteBridge({ onPrompt: () => {}, seenGraceMs: 5, onUnwatchedResult: (r) => { delivered.push(r); } });
   const relay = makeFakeRelay();
   relay.setController(false);
   bridge.attachRelay(relay);
   bridge.callbacks.onPrompt("nothing to say");
   bridge.forwardEvent({ type: "text", text: "   \n " });
   bridge.settleTurn();
+  await graceOver();
   assert.equal(delivered.length, 0);
 });
 

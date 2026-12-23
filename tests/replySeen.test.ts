@@ -73,10 +73,74 @@ test("confirmed before the owner settles the turn", async () => {
   assert.equal(r.seen(), 1);
 });
 
-test("the app goes before confirming: delivered at once", () => {
+test("the app goes, before the reply ends or after, and stays away: delivered, once", async () => {
+  for (const receipts of [true, false]) {
+    const r = rig({ receipts });
+    r.away();
+    r.turn("done");
+    r.bridge.callbacks.onControllerDetached();
+    await wait(80);
+    assert.deepEqual(r.inbox, ["done"]);
+  }
   const r = rig();
   r.turn("done");
   r.bridge.callbacks.onControllerDetached();
+  await wait(80);
+  assert.deepEqual(r.inbox, ["done"]);
+});
+
+// 2026-12-23: replies the person had read were in the Inbox as well.
+test("a link that drops as the reply ends and is back at once: seen, not delivered", async () => {
+  for (const drops of ["before", "after"] as const) {
+    const r = rig();
+    if (drops === "before") r.away();
+    r.turn("done");
+    r.away();
+    r.bridge.callbacks.onControllerDetached();
+    await wait(10);
+    r.back();
+    r.bridge.callbacks.onControllerAttached();
+    await wait(80);
+    assert.deepEqual(r.inbox, [], drops);
+    assert.equal(r.seen(), 1, drops);
+  }
+});
+
+test("the owner hears a reply was seen whichever way its turn began, and however late", () => {
+  const say = (r: ReturnType<typeof rig>) => { r.bridge.forwardEvent({ type: "text", text: "done" }); r.bridge.settleTurn(); };
+  // The task it was started with: a prompt nobody's `receipts` came with.
+  const task = rig();
+  task.bridge.callbacks.onPrompt("go");
+  say(task);
+  // A slash command: a turn the bridge never saw start.
+  const command = rig();
+  say(command);
+  for (const r of [task, command]) {
+    assert.equal(r.seen(), 0);
+    r.bridge.callbacks.onTurnSeen();
+    r.bridge.callbacks.onTurnSeen();
+    assert.equal(r.seen(), 1);
+  }
+});
+
+test("a confirmation is about what was said before it", async () => {
+  const r = rig();
+  r.bridge.callbacks.onPrompt("go", { receipts: true });
+  r.bridge.forwardEvent({ type: "text", text: "one" });
+  r.bridge.callbacks.onTurnSeen();
+  r.bridge.forwardEvent({ type: "text", text: " two" });
+  assert.equal(r.seen(), 0, "not while the answer is being written: the owner would drop half of it");
+  r.away();
+  r.bridge.settleTurn();
+  await wait(80);
+  assert.deepEqual(r.inbox, ["one two"]);
+});
+
+test("the process going delivers a reply still waiting, once", async () => {
+  const r = rig();
+  r.turn("done");
+  r.bridge.replyUnseen();
+  await wait(80);
   assert.deepEqual(r.inbox, ["done"]);
 });
 

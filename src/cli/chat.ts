@@ -146,6 +146,7 @@ async function main() {
   let session: any = null;
   let relay: any = null;
   let turnActive = false;
+  let delivering: Promise<void> | undefined; // the last unwatched reply, on its way to the Inbox
   // Pi-extension manager for the app's extensions screen (built after services below).
   let extensions: ReturnType<typeof makeExtensionsControl> | null = null;
   // Skills manager for the app's skills screen (built after services below).
@@ -212,7 +213,7 @@ async function main() {
     // the account outbox instead: it lands in the app's Inbox on next open, sealed to
     // a key this terminal can't read back. Same durability contract as a routine's
     // `cloud` delivery — including the on-disk queue when the post can't go out now.
-    onUnwatchedResult: ({ prompt, content }) => void deliverUnwatchedTurn(prompt, content),
+    onUnwatchedResult: ({ prompt, content }) => { delivering = deliverUnwatchedTurn(prompt, content); },
     // The app composer is autocompleting an `@file` mention — list the cwd entries
     // matching the query and reply. Read-only + cwd-constrained (searchFiles never
     // escapes the subtree); resolution of the picked path happens on the prompt turn.
@@ -535,6 +536,9 @@ async function main() {
   async function cleanup(): Promise<void> {
     if (cleanedUp) return;
     cleanedUp = true;
+    // A reply still waiting to be seen has no later: send it while we are signed in.
+    bridge.replyUnseen();
+    await Promise.race([delivering, new Promise((r) => setTimeout(r, 3000))]);
     try { relay?.stop(); } catch { /* already stopped */ }
     try { await priv.revokeLocalSessions(); } catch { /* best effort — server TTL is the fallback */ }
     // Ownership-checked: auth.json is machine-global, so removing an entry another

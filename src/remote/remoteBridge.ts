@@ -238,7 +238,8 @@ export interface RemoteBridgeConfig {
   // The app says the turn's reply reached a person's screen. The owner has nothing left to
   // deliver: its closing answer must not go to the Inbox when the session ends later.
   onResultSeen?: () => void;
-  // How long the app has to say so before the reply counts as unseen. Tests shorten it.
+  // How long the app has to say so, or to come back, before the reply counts as unseen.
+  // Tests shorten it.
   seenGraceMs?: number;
   onStatus?: (text: string) => void;
   // A file finished transferring down from the app. The owner registers it (e.g. into
@@ -316,8 +317,18 @@ export class RemoteBridge {
   // An app that says `receipts` with its prompt confirms each reply it shows
   // (`turn_seen`); without that inside seenGraceMs the reply is delivered as unwatched.
   // Older apps confirm nothing and are read as before.
+  //
+  // The reverse is as wrong: a link that drops for a second as the reply ends is not
+  // somebody gone, and it filed replies the person was looking at (2026-12-23). So a reply
+  // nobody was attached for waits the same time, and an app that (re)attaches inside it,
+  // which is sent the transcript, has seen it.
   private turnReceipts = false;
   private turnSeen = false;
+  // The turn in flight, driven or not, has said something.
+  private turnSaid = false;
+  // A finished reply nobody has confirmed yet: the owner still holds it, to file when the
+  // session ends, so a confirmation that comes any later has to reach the owner too.
+  private ownerHolds = false;
   private unseen?: { timer: ReturnType<typeof setTimeout>; prompt: string; content: string };
   private readonly held = new HeldFiles();
   private appAsksForFiles = false;
@@ -550,8 +561,6 @@ export class RemoteBridge {
     // `remote`) survives the departure.
     onControllerDetached: () => {
       this.remote = false;
-      // Gone without confirming the last reply: no need to wait out the rest.
-      this.replyUnseen();
       if (!this.cfg.holdApprovals) this.rejectAllPending();
       else if (this.pending.size) requestAttentionPush();
       this.holdOpenQuestions();
@@ -779,32 +788,39 @@ export class RemoteBridge {
     this.turnText = "";
     this.turnTerminalSent = false;
     const receipts = this.turnReceipts;
-    const seen = this.turnSeen;
     this.turnReceipts = false;
+    this.ownerHolds = this.turnSaid;
+    this.turnSaid = false;
+    // Every turn, not only one whose prompt promised `receipts`: the task an agent was
+    // started with and a slash command carry no promise, and the app confirms them all the
+    // same. Unheard, their answer was filed again when the session ended, hours after.
+    if (this.turnSeen) { this.turnSeen = false; this.replySeen(); return; }
     if (!driven || !content) return;
     // Unknown (a relay that can't report presence) counts as watched: better to skip
     // delivery than to duplicate something the app already showed in its feed.
     const watched = this.relay?.hasController ? this.relay.hasController() : !!this.relay?.isConnected();
-    if (!watched) { this.cfg.onUnwatchedResult?.({ prompt, content }); return; }
-    if (!receipts) return;
-    if (seen) { this.cfg.onResultSeen?.(); return; }
+    if (watched && !receipts) return;
+    if (this.unseen) { this.replyUnseen(); this.ownerHolds = true; } // an earlier one, still waiting
     const timer = setTimeout(() => this.replyUnseen(), this.cfg.seenGraceMs ?? 8_000);
     timer.unref?.();
     this.unseen = { timer, prompt, content };
   }
 
   private replySeen(): void {
-    if (!this.unseen) return;
-    clearTimeout(this.unseen.timer);
+    if (this.unseen) clearTimeout(this.unseen.timer);
     this.unseen = undefined;
+    if (!this.ownerHolds) return;
+    this.ownerHolds = false;
     this.cfg.onResultSeen?.();
   }
 
-  private replyUnseen(): void {
+  /** Deliver a reply still waiting to be seen, now: its time is up, or the process is going. */
+  replyUnseen(): void {
     const u = this.unseen;
     if (!u) return;
     clearTimeout(u.timer);
     this.unseen = undefined;
+    this.ownerHolds = false;
     this.cfg.onUnwatchedResult?.({ prompt: u.prompt, content: u.content });
   }
 
@@ -815,6 +831,8 @@ export class RemoteBridge {
     // was there to read it. Text only: the outbox item is the answer, not a
     // transcript of every tool call.
     if (ev.type === "finish" || ev.type === "aborted" || ev.type === "error") this.turnTerminalSent = true;
+    // More was said after an earlier `turn_seen`: that one was not about this.
+    if (ev.type === "text") { this.turnSaid = true; this.turnSeen = false; this.ownerHolds = false; }
     if (this.turnDriven && ev.type === "text" && this.turnText.length < MAX_TURN_CAPTURE) {
       this.turnText += String(ev.text ?? "");
     }

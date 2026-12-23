@@ -244,6 +244,8 @@ An open socket is **not** the same as an attached controller. The server holds t
 
 `hasController()` (`src/remote/relayClient.ts:914`) is therefore conservative — it reads true only on positive evidence (a `controller_attached`, or any frame a controller sent us) and is un-learned by `controller_detached` or a dropped socket. Presence is also inferred from traffic itself, because a terminal whose own socket reconnected mid-session never sees the original `controller_attached`.
 
+Nor is a link that drops for a second somebody gone. A reply nobody was attached for waits 8 seconds (`RemoteBridge` `seenGraceMs`): an app that attaches inside them is sent the transcript and has seen it. One the app confirms (`turn_seen`) is not filed again when the session ends, however its turn began.
+
 When there's no audience, the result goes durable instead (`src/outbox/cloudOutbox.ts`):
 
 1. fetch the account's published X25519 outbox key from the (untrusted) server;

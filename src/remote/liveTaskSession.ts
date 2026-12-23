@@ -168,6 +168,7 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
     }
     lifetime.dispose();
     try { relay?.stop(); } catch { /* already stopped */ }
+    bridge.dispose(); // or a reply still waiting to be seen is filed a second time
     if (session) {
       try { await session.abort?.(); } catch { /* nothing in flight */ }
       await closeSession(session); // MCP connections, listeners — see closeSession.ts
