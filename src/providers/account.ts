@@ -30,7 +30,7 @@ import { installGzipRequestBodies } from "../util/gzipRequestBody.ts";
 import { installSealedReroute } from "./sealedReroute.ts";
 import { describeAccountBalanceError, isConnectionFailureText } from "../engine/errors.ts";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { interpretReport, teePosture, tierFromTeePosture, type PrivacyTier } from "pi-privacy";
+import type { PrivacyTier } from "pi-privacy";
 import { ACCOUNT_DEFAULT_MODEL_ID, ACCOUNT_NEAR_MODEL_ID, ensurePiDefaultModel, writePiDefaultModel } from "./defaultModel.ts";
 import {
   describeZdrMiss,
@@ -515,7 +515,7 @@ function normalizeTier(tier: string | undefined, modelId: string): PrivacyTier {
 
 // Baseline tiers for the account catalog, keyed by modelId. Populated by
 // fetchAccountCatalog() so the /models picker can shield each row without re-fetching.
-// A live NEAR attestation (accountPosture) can still upgrade a row to tee-verified.
+// A sealed model's live attestation (accountPosture) can still upgrade a row to tee-verified.
 const accountTierMap = new Map<string, PrivacyTier>();
 
 // Published context windows, keyed by modelId. Unlike the tier map this one IS
@@ -854,9 +854,9 @@ export const privateerOAuthProvider = {
 };
 
 // Confidential-compute prefixes in the account catalog: every model the server serves
-// out of a TEE. `near/` is the one we can attest in full from here (the server
-// proxies a nonce'd quote); `tinfoil/` and `phala/` are equally real enclaves whose
-// attestation we cannot bind to THIS connection through the proxy — see accountPosture.
+// out of a TEE. `tinfoil/` and `phala/` prompts are sealed on this machine to the enclave
+// we checked. `near/` ones aren't yet, so our server reads them on the way — see
+// accountPosture.
 const TEE_PREFIXES = ["near/", "tinfoil/", "phala/"];
 
 // Which privacy channel an account model routes through: confidential compute (TEE)
@@ -869,7 +869,6 @@ export function privateerChannel(modelId: string): "tee" | "zdr" {
 
 export interface AccountPosture {
   tier: PrivacyTier;
-  teePosture?: "green" | "yellow" | "red";
   error?: string;
   // Phala sealed path only: what the verified quote says about the enclave that
   // answered. Evidence about WHICH image it was, not part of the verdict — the tier
@@ -877,13 +876,9 @@ export interface AccountPosture {
   enclaveIdentity?: PhalaEnclaveIdentity;
 }
 
-// Posture for an account-channel model. For NEAR models the attestation is fetched
-// through the SERVER proxy (the account's NEAR key stays server-side): the server
-// mints the nonce and returns the report. A green attestation is trusted as a genuine
-// TEE — promoted to `tee-verified` (green shield "Trusted Execution" in the badge) —
-// so an attested confidential-compute model reads as verified-private. A yellow report
-// stays `tee-unverified` (unconfirmed) and red falls back to `standard`; the raw
-// teePosture is still surfaced for display. ZDR-channel models route to
+// Posture for an account-channel model. Green is only for a prompt sealed on this machine
+// to an enclave we checked. Anything else passes through our server readable, whatever the
+// enclave behind it can prove, so it stays `tee-unverified`. ZDR-channel models route to
 // zero-retention endpoints server-side, which we can't observe here — a policy claim.
 export async function accountPosture(modelId: string): Promise<AccountPosture> {
   if (privateerChannel(modelId) === "zdr") {
@@ -906,32 +901,12 @@ export async function accountPosture(modelId: string): Promise<AccountPosture> {
       ? { tier: "tee-verified", enclaveIdentity: att.enclaveIdentity }
       : { tier: "tee-unverified", error: att.error };
   }
-  // Honest labelling for the non-NEAR enclaves when we are NOT sealing — sealed mode
-  // explicitly disabled (PRIVATEER_SEALED=0), or on but the shim never came up. Tinfoil
-  // and Phala publish real attestations, but the server proxies the inference in
-  // cleartext, so from here we cannot bind a quote to the connection actually carrying
-  // our tokens — only the account's word that it did. That's `tee-unverified` (yellow
-  // "confidential compute, unconfirmed"), never the green tee-verified we reserve for a
-  // quote we checked ourselves. Re-enable sealed mode for the verified shield, or set
-  // TINFOIL_API_KEY and run `tinfoil/*` direct (pi-privacy attests client-side over the
-  // TLS binding).
-  if (!modelId.startsWith("near/")) {
-    return { tier: "tee-unverified" };
-  }
-  try {
-    const res = await authedFetch(
-      `${serverBaseUrl()}/api/models/near/attestation?model=${encodeURIComponent(modelId)}`,
-    );
-    if (!res.ok) return { tier: "tee-unverified", error: `HTTP ${res.status}` };
-    const data = (await res.json()) as { nonce?: string; report?: unknown };
-    const att = interpretReport(modelId, data.nonce ?? "", data.report ?? {});
-    const tp = teePosture(att);
-    // green → tee-verified, yellow → tee-unverified, red → standard.
-    const tier: PrivacyTier = tierFromTeePosture(tp);
-    return { tier, teePosture: tp };
-  } catch (e) {
-    return { tier: "tee-unverified", error: (e as Error).message };
-  }
+  // Not sealed: `near/*` always, the others when sealed mode is off (PRIVATEER_SEALED=0) or
+  // the shim never came up. The enclave is real, but our server handles the prompt in
+  // cleartext on the way, and no quote it hands us changes that. Until 2026-12-23 `near/*`
+  // went green on a report our own server fetched. Use a sealed model for the verified
+  // shield, or your own NEAR or Tinfoil key (pi-privacy checks those over the connection).
+  return { tier: "tee-unverified" };
 }
 
 // A model entry, with a per-model baseUrl override once the sealed shim is listening:

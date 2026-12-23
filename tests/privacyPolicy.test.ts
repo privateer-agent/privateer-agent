@@ -436,3 +436,21 @@ test("PRIVATEER_PRIVACY_OFF env var disables privacy across both factory and dis
   }
 });
 
+
+// The report our own server fetches can't vouch for a prompt our own server reads.
+test("account near/* models never go green, whatever a report says", async () => {
+  const { accountPosture } = await import("../src/providers/account.ts");
+  const real = globalThis.fetch;
+  let asked = 0;
+  globalThis.fetch = (async () => {
+    asked++;
+    const nonce = "ab".repeat(32);
+    return new Response(JSON.stringify({ nonce, report: { signing_address: "0x1", intel_quote: nonce, gpu: "NVIDIA" } }));
+  }) as typeof fetch;
+  try {
+    assert.deepEqual(await accountPosture("near/zai-org/GLM-5.1-FP8"), { tier: "tee-unverified" });
+    assert.equal(asked, 0);
+  } finally {
+    globalThis.fetch = real;
+  }
+});

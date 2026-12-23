@@ -648,17 +648,18 @@ async function main() {
   });
 
   async function showPosture() {
-    // The account channel has its own posture (server-proxy attestation for near/,
-    // ZDR policy otherwise); other providers go through pi-privacy.
+    // The account channel has its own posture (sealed models are attested here, the
+    // rest are a policy claim); other providers go through pi-privacy.
     const res =
       provider === "privateer"
         ? await accountPosture(modelId)
         : await verifyModelPosture(provider, modelId, {
+            baseUrl: model.baseUrl,
             apiKey: provider === "nearai" ? process.env.NEARAI_API_KEY ?? process.env.NEAR_AI_API_KEY : undefined,
           });
     const t = TIERS[res.tier];
     const color = t.posture === "green" ? GREEN : t.posture === "yellow" ? YELLOW : DIM;
-    console.log(`\n${color}⛉ ${t.label}${RESET} ${DIM}(${res.tier}${res.teePosture ? "/" + res.teePosture : ""}) — ${t.blurb}${RESET}${res.error ? `\n${RED}  ${res.error}${RESET}` : ""}`);
+    console.log(`\n${color}⛉ ${t.label}${RESET} ${DIM}(${res.tier}${"teePosture" in res && res.teePosture ? "/" + res.teePosture : ""}) — ${t.blurb}${RESET}${res.error ? `\n${RED}  ${res.error}${RESET}` : ""}`);
     // What the verified quote says about the enclave that answered (Phala today). The
     // ordering here is the point: the self-consistency checks PASSED to get this far,
     // so they are stated as fact; the image identity is only ever "same as last time",

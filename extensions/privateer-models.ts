@@ -32,7 +32,7 @@ interface MouseDispatchResult extends TuiMouseEventResult {
   handled: true;
   target: { component: Component; originX: number; originY: number; width: number; height: number };
 }
-import { TIERS, tierRank, type PrivacyTier } from "pi-privacy";
+import { TIERS, effectiveTier, tierRank, type PrivacyTier } from "pi-privacy";
 import { verifyModelPosture } from "pi-privacy";
 import {
   accountBaselineTier,
@@ -56,6 +56,7 @@ interface TuiLike {
 }
 
 interface ModelLike {
+  baseUrl?: string;
   provider: string;
   id: string;
   name?: string;
@@ -65,6 +66,7 @@ interface Row {
   provider: string;
   id: string;
   name: string;
+  baseUrl?: string;
   model: ModelLike;
   tier: PrivacyTier;
   // true once a live attestation has resolved this row (so we don't re-attest).
@@ -97,7 +99,7 @@ function shield(theme: ThemeLike, tier: PrivacyTier): string {
 }
 
 // Server/prefix baseline tier for a provider+model, before any live attestation.
-function baselineTier(provider: string, id: string): PrivacyTier {
+function baselineTier(provider: string, id: string, baseUrl?: string): PrivacyTier {
   if (provider === "privateer") {
     return (
       accountBaselineTier(id) ??
@@ -105,21 +107,22 @@ function baselineTier(provider: string, id: string): PrivacyTier {
     );
   }
   if (provider === "tinfoil" || provider === "nearai") return "tee-unverified";
-  if (provider === "ollama") return "local";
+  if (provider === "ollama") return effectiveTier(provider, { baseUrl, modelId: id });
   return "standard";
 }
 
 // A row claims a TEE and is therefore worth attesting live (to go green — or to
-// honestly drop to standard if the attestation fails). ZDR/standard rows are left
+// honestly drop to standard if the attestation fails). Our own `near/*` rows can't: those
+// prompts pass our server readable. ZDR/standard rows are left
 // on their server baseline; attesting them would only ever weaken an honest label.
 function isTeeCandidate(row: Row): boolean {
   if (row.tier !== "tee-verified" && row.tier !== "tee-unverified") return false;
-  if (row.provider === "privateer") return row.id.startsWith("near/") || row.id.startsWith("tinfoil/");
+  if (row.provider === "privateer") return row.id.startsWith("phala/") || row.id.startsWith("tinfoil/");
   return row.provider === "tinfoil" || row.provider === "nearai";
 }
 
-// Run the live attestation for one TEE-candidate row. privateer/* goes through the
-// account server-proxy path (accountPosture); other providers use pi-privacy's
+// Run the live attestation for one TEE-candidate row. privateer/* goes through
+// the sealed path's own check (accountPosture); other providers use pi-privacy's
 // direct client attestation. Returns undefined on any failure (keep the baseline).
 async function attestRow(row: Row): Promise<PrivacyTier | undefined> {
   try {
@@ -131,7 +134,7 @@ async function attestRow(row: Row): Promise<PrivacyTier | undefined> {
       row.provider === "nearai"
         ? process.env.NEARAI_API_KEY ?? process.env.NEAR_AI_API_KEY
         : undefined;
-    const res = await verifyModelPosture(row.provider, row.id, { apiKey });
+    const res = await verifyModelPosture(row.provider, row.id, { apiKey, baseUrl: row.baseUrl });
     return res.tier;
   } catch {
     return undefined;
@@ -456,7 +459,7 @@ export default function privateerModels(pi: {
                 return;
               }
               writePiDefaultModel(`${match.provider}/${match.id}`);
-              const tier = baselineTier(match.provider, match.id);
+              const tier = baselineTier(match.provider, match.id, match.baseUrl);
               ui?.notify?.(
                 `Model: ${match.provider}/${match.id}  ·  ${TIERS[tier].label}`,
                 "info",
@@ -477,7 +480,8 @@ export default function privateerModels(pi: {
         id: m.id,
         name: m.name ?? m.id,
         model: m,
-        tier: baselineTier(m.provider, m.id),
+        baseUrl: m.baseUrl,
+        tier: baselineTier(m.provider, m.id, m.baseUrl),
       }));
 
       const chosen: Row | undefined = await ui.custom(

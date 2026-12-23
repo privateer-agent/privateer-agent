@@ -237,6 +237,9 @@ async function verifyHardwareQuote(report: AttestationReport): Promise<PhalaEncl
     throw new Error(`phala: attestation self-consistency failed: ${failed}`);
   }
 
+  // Leaving the log or the software list out would skip a check that editing them fails.
+  if (consistency.skipped.length) throw new Error(`phala: the report leaves out what it needs to be checked (${consistency.skipped.join(", ")})`);
+
   // 6) IDENTITY, as evidence only. TOFU against the stored pin — this can say the image
   //    CHANGED, never that it is the right one (no published registry to check against;
   //    see phala/pin.ts). It moves no verdict and never throws.

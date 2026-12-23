@@ -52,9 +52,12 @@ verify. A model passes when its live posture is `tee-verified` or `local`:
 | Model | Passes? | Why |
 |---|---|---|
 | `privateer/tinfoil/*`, `privateer/phala/*` (signed in) | ✅ | The request body is sealed to the enclave's attested key on this machine, so only that enclave can read it. The strongest option. |
-| `privateer/near/*` (signed in) | ✅ when the quote verifies | NEAR attestation fetched through the account server and checked here. |
+| `privateer/near/*` (signed in) | ❌ | The model runs in an enclave, but these prompts pass through our server readable on the way. Use a sealed model above, or your own NEAR key. |
 | `tinfoil/*` with your own `TINFOIL_API_KEY` | ✅ when the quote verifies | Attested client-side by pi-privacy. |
 | A loopback endpoint (Ollama, LM Studio, llama.cpp on `localhost`) | ✅ | Inference never leaves the machine. |
+| Ollama on another computer, or its `:cloud` models | ❌ | The prompt leaves this machine. |
+| `nearai/*` with your own `NEARAI_API_KEY` | ✅ when the quote verifies | Intel's signature is checked on this machine and tied to your connection. |
+| Phala with your own key, added as a custom provider | ❌ | Nothing checks its enclave on that route. Use `privateer/phala/*`. |
 | OpenRouter, Venice, Fireworks, other ZDR routes | ❌ | Zero retention is a promise, not a proof. |
 | Anthropic, OpenAI, Google, … | ❌ | Standard hosted inference. |
 

@@ -50,6 +50,10 @@ doc is the plan to make that badge honestly green.
 
 ## Why it's yellow today (and why that's currently correct)
 
+> **Superseded for `near/*` (2026-12-23).** A nonce proves the report is fresh, not that
+> the prompt reaches the enclave unread: our server proxies it in cleartext. `near/*` on
+> the account channel is always `tee-unverified` until it is sealed.
+
 Two providers, two different attestation bindings:
 
 - **NEAR** binds to a caller-supplied *nonce* (`report_data = signing_address || nonce`,
