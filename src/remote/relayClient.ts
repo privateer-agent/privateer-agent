@@ -1905,6 +1905,14 @@ export class RelayClient {
     this.rawSend({ type: "notice", text: safe(text, 500) });
   }
 
+  // A `/model` or `/effort` from the app that didn't take, naming the value asked for.
+  // The app shows "switching" until the context or agent_controls frame names the new
+  // one; without this a refusal left it waiting out its whole timeout. An app too old
+  // for the frame ignores it and has the notice.
+  sendSwitchRefused(what: "model" | "effort", value: string, reason: string): void {
+    this.rawSend({ type: "switch_refused", what, value: value.slice(0, 200), reason: safe(reason, 300) });
+  }
+
   // Advertise the terminal's available slash commands (this CLI's built-ins PLUS
   // whatever Pi extensions have registered) so the app's composer can autocomplete
   // them. Pushed on controller attach. NON-PII: command names + descriptions only.

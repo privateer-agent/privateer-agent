@@ -784,11 +784,12 @@ async function main() {
   // change; feedback goes to the console AND (when driven) the app.
   async function switchModel(specArg: string, remote: boolean): Promise<void> {
     const sp = specArg.trim();
+    const refused = (why: string) => { relay?.sendSwitchRefused("model", sp, why); relay?.sendNotice(why); };
     const at = sp.indexOf("/");
-    if (at < 0) { const m = "Usage: /model provider/id"; console.log(`${RED}${m}${RESET}`); if (remote) relay?.sendNotice(m); return; }
+    if (at < 0) { const m = "Usage: /model provider/id"; console.log(`${RED}${m}${RESET}`); if (remote) refused(m); return; }
     const p = sp.slice(0, at), id = sp.slice(at + 1);
     const model = (session.modelRegistry as any).find?.(p, id) ?? (modelRegistryOf(services) as any).find?.(p, id);
-    if (!model) { const m = `Model ${sp} not found — try /models.`; console.log(`${RED}${m}${RESET}`); if (remote) relay?.sendNotice(m); return; }
+    if (!model) { const m = `Model ${sp} not found — try /models.`; console.log(`${RED}${m}${RESET}`); if (remote) refused(m); return; }
     try {
       await session.setModel(model);
       currentSpec = sp;
@@ -804,7 +805,7 @@ async function main() {
     } catch (e) {
       const m = `Couldn't switch model: ${(e as Error).message}`;
       console.log(`${RED}${m}${RESET}`);
-      if (remote) relay?.sendNotice(m);
+      if (remote) refused(m);
     }
   }
 

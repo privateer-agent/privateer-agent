@@ -190,19 +190,20 @@ function availableModelSpecs(): string[] {
 // configured for the target provider.
 async function switchModelRemote(spec: string): Promise<void> {
   const sp = spec.trim();
+  const refused = (why: string) => { relay?.sendSwitchRefused("model", sp, why); relay?.sendNotice(why); };
   const at = sp.indexOf("/");
-  if (at < 0) { relay?.sendNotice("Usage: /model provider/id"); return; }
+  if (at < 0) { refused("Usage: /model provider/id"); return; }
   const p = sp.slice(0, at), id = sp.slice(at + 1);
   const model = modelReg?.find?.(p, id);
-  if (!model) { relay?.sendNotice(`Model ${sp} not found — try /models.`); return; }
+  if (!model) { refused(`Model ${sp} not found — try /models.`); return; }
   try {
     const ok = await piRef?.setModel?.(model);
-    if (ok === false) { relay?.sendNotice(`No API key for ${p} — can't switch to ${sp}.`); return; }
+    if (ok === false) { refused(`No API key for ${p} — can't switch to ${sp}.`); return; }
     currentSpec = sp;
     relay?.sendContext({ model: currentSpec, cwd: process.cwd(), version: agentVersion() }); // banner follows
     relay?.sendNotice(`model → ${sp}`);
   } catch (e) {
-    relay?.sendNotice(`Couldn't switch model: ${(e as Error).message}`);
+    refused(`Couldn't switch model: ${(e as Error).message}`);
   }
 }
 

@@ -85,13 +85,19 @@ export default function privateerPosture(pi: any): void {
   // `/privacy` is no longer the only driver and the CLI's own badge would otherwise
   // sit on "⛉ Trusted Execution" over a session whose filter a phone just took down.
   let lastCtx: any = null;
+  // Neither handler returns the update: Pi awaits every handler inside setModel() and
+  // bindExtensions(), so returning it held each switch and each start until the new
+  // model's attestation was back (1-2 s for an enclave, longer on a slow network) for a
+  // badge that repaints itself. The attestation still runs, which warms the enclave
+  // connection for the first message; nothing is sealed on its word (sealedShim.ts
+  // attests on the request path itself).
   pi.on("model_select", (event: any, ctx: any) => {
     lastCtx = ctx;
-    return update(event?.model?.provider, event?.model?.id, ctx);
+    void update(event?.model?.provider, event?.model?.id, ctx);
   });
   pi.on("session_start", (_event: any, ctx: any) => {
     lastCtx = ctx;
-    return update(ctx?.model?.provider, ctx?.model?.id, ctx);
+    void update(ctx?.model?.provider, ctx?.model?.id, ctx);
   });
   onPrivacyDisabledChange(() => {
     void update(lastCtx?.model?.provider, lastCtx?.model?.id, lastCtx);

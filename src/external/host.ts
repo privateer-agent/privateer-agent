@@ -299,7 +299,7 @@ export async function startExternalAgent(opts: ExternalSessionOptions): Promise<
       value = picked;
     }
     const err = what === "model" ? await sw.setModel(value) : await sw.setEffort(value);
-    if (err) { bridge.sendNotice(err); log(`${YELLOW}✗ ${err}${RESET}`); return; }
+    if (err) { relay?.sendSwitchRefused(what, value, err); bridge.sendNotice(err); log(`${YELLOW}✗ ${err}${RESET}`); return; }
     const now = sw.controls();
     const label = what === "model" ? (now?.models.find((m) => m.id === now.model)?.name ?? value) : (now?.effort ?? value);
     log(`${DIM}⟿ ${what} → ${label}${RESET}`);

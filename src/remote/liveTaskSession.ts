@@ -391,7 +391,8 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
   switchModel = async (want: string): Promise<void> => {
     if (stopped || !session) return;
     if (want === modelSpec) { relay?.sendContext({ model: modelSpec, cwd, version: agentVersion(), keepsRunning: true }); return; }
-    if (turnActive) { bridge.sendNotice("Stop or finish the current turn before switching the model."); return; }
+    const refuse = (why: string) => { relay?.sendSwitchRefused("model", want, why); bridge.sendNotice(why); };
+    if (turnActive) { refuse("Stop or finish the current turn before switching the model."); return; }
     const { provider, modelId } = deps.parseSpec(want);
     try {
       if (!modelId) throw new Error("expected provider/model");
@@ -404,7 +405,7 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
       relay?.sendContext({ model: modelSpec, cwd, version: agentVersion(), keepsRunning: true });
       bridge.sendNotice(`model → ${want}`);
     } catch (e) {
-      bridge.sendNotice(`Couldn't switch model: ${(e as Error).message}`);
+      refuse(`Couldn't switch model: ${(e as Error).message}`);
     }
   };
 

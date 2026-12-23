@@ -694,14 +694,12 @@ export async function resolveAccountModel(
   const registry = modelRegistryOf(services);
   const found = registry.find("privateer", modelId);
   if (found) return found;
-  if (sealedEnabled() && !sealedShimBase()) {
-    try {
-      await ensureSealedShim();
-    } catch {
-      /* no shim → sealed models stay unservable, which the lookup below reports */
-    }
-  }
-  await fetchAccountCatalog();
+  // Together: neither needs the other, and someone is waiting on the switch.
+  await Promise.all([
+    // no shim → sealed models stay unservable, which the lookup below reports
+    sealedEnabled() && !sealedShimBase() ? ensureSealedShim().then(() => {}, () => {}) : undefined,
+    fetchAccountCatalog(),
+  ]);
   const runtime = services?.modelRuntime as
     | { registerProvider?: (name: string, config: unknown) => void }
     | undefined;
