@@ -23,11 +23,14 @@ function badgeLabel(tier: PrivacyTier, p: Palette): string | null {
   return null;
 }
 
-async function badgeFor(provider: string, modelId: string, p: Palette): Promise<string> {
+interface ModelRef { provider?: string; id?: string; baseUrl?: string }
+
+async function badgeFor({ provider, id: modelId, baseUrl }: ModelRef & { provider: string; id: string }, p: Palette): Promise<string> {
   const res =
     provider === "privateer"
       ? await accountPosture(modelId)
       : await verifyModelPosture(provider, modelId, {
+          baseUrl, // where the prompts go, which needn't be the provider's own address
           apiKey: provider === "nearai" ? process.env.NEARAI_API_KEY ?? process.env.NEAR_AI_API_KEY : undefined,
         });
   const shield = badgeLabel(res.tier as PrivacyTier, p);
@@ -36,22 +39,21 @@ async function badgeFor(provider: string, modelId: string, p: Palette): Promise<
   return `${DOT[info.posture] ?? "⚪"} ${info.label}`;
 }
 
-export async function updatePostureBadge(ctx: any, provider?: string, modelId?: string): Promise<void> {
+export async function updatePostureBadge(ctx: any): Promise<void> {
   if (!ctx?.ui?.setStatus) return;
   if (privacyDisabled()) {
     ctx.ui.setStatus("privacy", "⚑ privacy off");
     ctx.ui.setStatus("pi-privacy", undefined);
     return;
   }
-  const p = provider ?? ctx?.model?.provider;
-  const m = modelId ?? ctx?.model?.id;
-  if (!p || !m) {
+  const { provider, id, baseUrl }: ModelRef = ctx.model ?? {};
+  if (!provider || !id) {
     ctx.ui.setStatus("privacy", undefined);
     return;
   }
   try {
     ctx.ui.setStatus("privacy", "⛉ …");
-    const badge = await badgeFor(p, m, paletteFor(ctx?.ui?.theme));
+    const badge = await badgeFor({ provider, id, baseUrl }, paletteFor(ctx?.ui?.theme));
     ctx.ui.setStatus("privacy", badge);
   } catch {
     ctx.ui.setStatus("privacy", undefined);
@@ -61,18 +63,19 @@ export async function updatePostureBadge(ctx: any, provider?: string, modelId?: 
 export default function privateerPosture(pi: any): void {
   // "latest wins" so rapid model cycling (Ctrl+P) doesn't leave a stale badge.
   let seq = 0;
-  const update = async (provider?: string, modelId?: string, ctx?: any) => {
+  const update = async (model?: ModelRef, ctx?: any) => {
     if (!ctx?.ui?.setStatus) return;
     if (privacyDisabled()) {
       ctx.ui.setStatus("privacy", "⚑ privacy off");
       ctx.ui.setStatus("pi-privacy", undefined);
       return;
     }
-    if (!provider || !modelId) return;
+    const { provider, id, baseUrl } = model ?? {};
+    if (!provider || !id) return;
     const mine = ++seq;
     try {
       ctx.ui.setStatus("privacy", "⛉ …"); // immediate placeholder while attesting
-      const badge = await badgeFor(provider, modelId, paletteFor(ctx?.ui?.theme));
+      const badge = await badgeFor({ provider, id, baseUrl }, paletteFor(ctx?.ui?.theme));
       if (mine === seq) ctx.ui.setStatus("privacy", badge);
     } catch {
       if (mine === seq) ctx.ui.setStatus("privacy", undefined);
@@ -93,13 +96,13 @@ export default function privateerPosture(pi: any): void {
   // attests on the request path itself).
   pi.on("model_select", (event: any, ctx: any) => {
     lastCtx = ctx;
-    void update(event?.model?.provider, event?.model?.id, ctx);
+    void update(event?.model, ctx);
   });
   pi.on("session_start", (_event: any, ctx: any) => {
     lastCtx = ctx;
-    void update(ctx?.model?.provider, ctx?.model?.id, ctx);
+    void update(ctx?.model, ctx);
   });
   onPrivacyDisabledChange(() => {
-    void update(lastCtx?.model?.provider, lastCtx?.model?.id, lastCtx);
+    void update(lastCtx?.model, lastCtx);
   });
 }

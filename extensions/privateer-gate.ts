@@ -296,7 +296,7 @@ let uiRef: any = null;
 // The live model, for repainting the privacy badge when no quarter moves the filter —
 // privateer-posture's own watcher sits on ITS copy of privacyDisabled.ts (see
 // noQuarter.ts on per-extension module copies), so a flip from here never reaches it.
-let modelRef: { provider?: string; id?: string } | undefined;
+let modelRef: { provider?: string; id?: string; baseUrl?: string } | undefined;
 // "off" → no indicator; "connecting" → relay starting or reconnecting (yellow);
 // "connected" → socket open, controller reachable (green).
 let remoteState: "off" | "connecting" | "connected" = "off";

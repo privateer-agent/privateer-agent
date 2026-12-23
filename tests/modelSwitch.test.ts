@@ -7,7 +7,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 process.env.PRIVATEER_HOME = mkdtempSync(join(tmpdir(), "privateer-model-switch-"));
-process.env.NEARAI_API_KEY = "test-only"; // so the badge has something to fetch
 
 const { default: privateerPosture } = await import("../extensions/privateer-posture.ts");
 const { RelayClient } = await import("../src/remote/relayClient.ts");
@@ -19,20 +18,20 @@ test("model_select and session_start don't hold Pi up while the badge attests", 
   let release!: () => void;
   const held = new Promise<void>((r) => (release = r));
   let asked = 0;
-  // Every attestation on this path goes out over fetch; hold them all.
+  // This model's attestation goes out over fetch; hold it.
   globalThis.fetch = (async () => { asked++; await held; throw new Error("offline"); }) as typeof fetch;
   try {
     const handlers = new Map<string, (ev: unknown, ctx: unknown) => unknown>();
     privateerPosture({ on: (name: string, fn: (ev: unknown, ctx: unknown) => unknown) => handlers.set(name, fn) });
     const statuses: (string | undefined)[] = [];
-    const model = { provider: "nearai", id: "some-model" };
+    const model = { provider: "privateer", id: "phala/some-model" };
     const ctx = { model, ui: { setStatus: (_k: string, v: string | undefined) => statuses.push(v) } };
     for (const [name, ev] of [["model_select", { model }], ["session_start", {}]] as const) {
       const out = handlers.get(name)!(ev, ctx);
       // Pi awaits whatever comes back: a promise here is the wait we are testing for.
       assert.equal(out, undefined, `${name} hands Pi nothing to wait for`);
     }
-    await tick();
+    for (let i = 0; i < 200 && !asked; i++) await tick();
     assert.ok(asked > 0, "the attestation itself still runs");
     assert.deepEqual(statuses, ["⛉ …", "⛉ …"], "pending until it is back");
     release();
