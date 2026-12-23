@@ -108,6 +108,12 @@ test("resolveDefaultModel: a Tinfoil key means direct (client-attested) Tinfoil"
   );
 });
 
+test("a Phala key on its own is enough to start on, and never displaces another", () => {
+  assert.equal(resolveDefaultModel({ env: { PHALA_API_KEY: "pk" }, signedIn: false }), "phala/google/gemma-4-31b-it");
+  assert.equal(resolveDefaultModel({ env: { PHALA_API_KEY: "pk", OPENAI_API_KEY: "ok" }, signedIn: false }), "openai/gpt-5.5");
+  assert.equal(resolveDefaultModel({ env: { PHALA_API_KEY: "pk" }, signedIn: true }), ACCOUNT_DEFAULT_SPEC);
+});
+
 test("the default is one Tinfoil model, however it's reached", () => {
   // Same model both ways — direct with a key, over the subscription without one.
   // Pinned to the literal on purpose: moving the default is a deliberate, measured

@@ -106,7 +106,7 @@ function baselineTier(provider: string, id: string, baseUrl?: string): PrivacyTi
       (id.startsWith("near/") || id.startsWith("tinfoil/") ? "tee-unverified" : "standard")
     );
   }
-  if (provider === "tinfoil" || provider === "nearai") return "tee-unverified";
+  if (provider === "tinfoil" || provider === "nearai" || provider === "phala") return "tee-unverified";
   if (provider === "ollama") return effectiveTier(provider, { baseUrl, modelId: id });
   return "standard";
 }
@@ -118,7 +118,7 @@ function baselineTier(provider: string, id: string, baseUrl?: string): PrivacyTi
 function isTeeCandidate(row: Row): boolean {
   if (row.tier !== "tee-verified" && row.tier !== "tee-unverified") return false;
   if (row.provider === "privateer") return row.id.startsWith("phala/") || row.id.startsWith("tinfoil/");
-  return row.provider === "tinfoil" || row.provider === "nearai";
+  return row.provider === "tinfoil" || row.provider === "nearai" || row.provider === "phala";
 }
 
 // Run the live attestation for one TEE-candidate row. privateer/* goes through

@@ -85,6 +85,17 @@ test("the privacy extension widens the tinfoil catalog past pi-privacy's seed", 
   assert.ok(ids.length > 1, "more than pi-privacy's single seed model");
 });
 
+test("a Phala key reaches Phala directly, with its whole catalog", () => {
+  const { pi, last } = fakePi();
+  privateerPrivacy(pi);
+  const phala = last("phala");
+  assert.equal(phala?.baseUrl, "https://inference.phala.com/v1", "straight to Phala, never through our server");
+  assert.equal(phala?.apiKey, "${PHALA_API_KEY}");
+  const ids = (phala?.models ?? []).map((m) => m.id);
+  assert.ok(ids.includes("google/gemma-4-31b-it"), "the launcher's Phala default must resolve");
+  assert.ok(ids.length > 20);
+});
+
 // A saved pick that moves to a replacement has to land on something the provider lists.
 test("the own-key list offers every replacement and no delisted id", () => {
   const { pi, last } = fakePi();

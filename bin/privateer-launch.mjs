@@ -872,7 +872,9 @@ else {
             ? "openai/gpt-5.5"
             : haveKey("OPENROUTER_API_KEY")
               ? "openrouter/openai/gpt-4o-mini"
-              : ACCOUNT_MODEL;
+              : haveKey("PHALA_API_KEY")
+                ? "phala/google/gemma-4-31b-it"
+                : ACCOUNT_MODEL;
 
   // Nothing to run with: no model named, no BYO key, not signed in. The TUI still boots
   // (that's where /login lives), but say why up front — a returning user whose login
@@ -1079,7 +1081,7 @@ function haveKey(name) {
 // Any BYO provider key that would make the keyless OpenRouter launch model usable (or at
 // least give the runtime SOME working provider). Mirrors defaultModel.ts's BYO_BY_KEY.
 function haveByoKey() {
-  return ["OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "TINFOIL_API_KEY"]
+  return ["OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "TINFOIL_API_KEY", "PHALA_API_KEY"]
     .some(haveKey);
 }
 
@@ -1141,7 +1143,7 @@ function printAuthStatus(cmd) {
     lines.push("Privateer account: not signed in");
     lines.push(`  Run \`${cmd}\` and type /login, then approve the code in the Privateer app.`);
   }
-  const keys = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "TINFOIL_API_KEY", "PRIVATEER_API_KEY"].filter(haveKey);
+  const keys = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "TINFOIL_API_KEY", "PHALA_API_KEY", "PRIVATEER_API_KEY"].filter(haveKey);
   lines.push(`Provider keys in the environment: ${keys.length ? keys.join(", ") : "none"}`);
   lines.push(`Your account's models are provider \`privateer\`: ${cmd} auth check --provider privateer`);
   if (creds) lines.push(`To run a task non-interactively: ${cmd} -p "<task>"`);

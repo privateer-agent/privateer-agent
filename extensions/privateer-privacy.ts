@@ -12,6 +12,7 @@
 //   - `tinfoil` gets a single seed model, so any other Tinfoil model — notably our
 //     default (TINFOIL_DEFAULT_SPEC) — resolves as a "custom model id" with a startup warning
 //     and never shows in the picker. We re-register it with the current chat catalog.
+//     `phala` is widened the same way.
 //   - `privateer` gets pi-privacy's PUBLIC developer-key channel (api.privateer.pro/v1 +
 //     `${PRIVATEER_API_KEY}`, one seed model), which clobbers the ACCOUNT channel our own
 //     privateer-account extension registers. That is our default model's provider, so the
@@ -42,6 +43,43 @@ const TINFOIL_MODELS = [
   "gpt-oss-safeguard-120b",
   "llama3-3-70b",
 ];
+
+// Phala's chat models that can use tools (inference.phala.com/v1/models, 2026-12-23), with
+// the context window and whether each reads images, as Phala lists them. Two small models
+// that can't write a 32K reply are left out.
+const PHALA_MODELS: [id: string, contextWindow: number, images: boolean][] = [
+  ["phala/kimi-k3.1-pro-uncensored", 1048576, true],
+  ["phala/deepseek-flash-uncensored-latest", 1048576, true],
+  ["phala/deepseek-v4.1-flash-1214-uncensored", 1048576, true],
+  ["deepseek/deepseek-flash-latest", 1048576, true],
+  ["deepseek/deepseek-v4.1-flash-1214", 1048576, true],
+  ["phala/qwen4-35b-a3b-uncensored", 1048576, true],
+  ["qwen/qwen4-35b-a3b", 1048576, true],
+  ["phala/glm-5.3-uncensored", 1048576, false],
+  ["phala/glm-uncensored-latest", 1048576, false],
+  ["phala/deepseek-v4.1-flash-1017-uncensored", 1048576, true],
+  ["moonshotai/kimi-k3.1-pro", 1048576, true],
+  ["moonshotai/kimi-pro-latest", 1048576, true],
+  ["deepseek/deepseek-v4.1-flash-1017", 1048576, true],
+  ["phala/qwen3.8-27b-uncensored", 1048576, true],
+  ["z-ai/glm-5.3", 1048576, false],
+  ["z-ai/glm-5.3-flash", 1048576, true],
+  ["z-ai/glm-flash-latest", 1048576, true],
+  ["qwen/qwen3.8-27b", 1048576, true],
+  ["moonshotai/kimi-k3", 1048576, true],
+  ["z-ai/glm-5.2", 1048576, false],
+  ["qwen/qwen3.6-27b", 262144, true],
+  ["google/gemma-4-31b-it", 262144, true],
+  ["qwen/qwen3.6-35b-a3b", 262144, true],
+  ["phala/gemma-4-26b-a4b-uncensored", 262144, true],
+  ["z-ai/glm-5.1", 202752, false],
+  ["qwen/qwen3.5-27b", 262144, true],
+  ["openai/gpt-oss-120b", 131072, false],
+];
+
+function phalaModel([id, contextWindow, images]: (typeof PHALA_MODELS)[number]) {
+  return { ...tinfoilModel(id), input: images ? ["text", "image"] : ["text"], contextWindow, maxTokens: 32000 };
+}
 
 function tinfoilModel(id: string) {
   return {
@@ -77,6 +115,14 @@ export default async function privateerPrivacy(pi: any): Promise<void> {
     apiKey: "${TINFOIL_API_KEY}",
     authHeader: true,
     models: TINFOIL_MODELS.map(tinfoilModel),
+  });
+  pi.registerProvider?.("phala", {
+    name: "Phala (private TEE inference)",
+    baseUrl: "https://inference.phala.com/v1",
+    api: "openai-completions",
+    apiKey: "${PHALA_API_KEY}",
+    authHeader: true,
+    models: PHALA_MODELS.map(phalaModel),
   });
   // Put the ACCOUNT channel back over pi-privacy's public developer-key `privateer`.
   registerAccountModels(pi);

@@ -145,6 +145,7 @@ const BYO_BY_KEY: Array<{ env: string; spec: string }> = [
   { env: "ANTHROPIC_API_KEY", spec: "anthropic/claude-opus-4-8" },
   { env: "OPENAI_API_KEY", spec: "openai/gpt-5.5" },
   { env: "OPENROUTER_API_KEY", spec: LEGACY_BYO_FALLBACK },
+  { env: "PHALA_API_KEY", spec: "phala/google/gemma-4-31b-it" },
 ];
 
 export interface ResolveDefaultModelOptions {
@@ -202,7 +203,7 @@ export function savedPiDefaultSpec(): string | null {
 //      /models pick actually stick across launches on every entry point
 //   4. Tinfoil key present → the Tinfoil default   — strongest (client-attested) privacy
 //   5. signed into Privateer → the same model over the subscription
-//   6. a BYO provider whose key is present         — anthropic, openai, openrouter
+//   6. a BYO provider whose key is present         — anthropic, openai, openrouter, phala
 //   7. nothing at all → the account default anyway — so the failure names Privateer
 //      and /login is the visible fix, instead of a keyless OpenRouter dead end
 export function resolveDefaultModel(opts: ResolveDefaultModelOptions = {}): string {

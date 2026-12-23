@@ -64,6 +64,7 @@ export const PROVIDERS: ProviderEntry[] = [
   { id: "ollama", source: "pi-privacy" },
   { id: "nearai", source: "pi-privacy" },
   { id: "tinfoil", source: "pi-privacy" },
+  { id: "phala", source: "pi-privacy" },
   { id: "venice", source: "pi-privacy" },
   { id: "custom", source: "pi-privacy" },
   // The in-app account OAuth channel. NOTE: since pi-privacy 0.7 the extension ALSO

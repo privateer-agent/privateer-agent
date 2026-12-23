@@ -91,6 +91,7 @@ export DEEPSEEK_API_KEY=sk-...           # DeepSeek
 export OLLAMA_BASE_URL=http://localhost:11434/v1   # local, keyless (optional: a running Ollama is found on its own)
 export NEAR_AI_API_KEY=...               # verifiable TEE inference (cloud.near.ai)
 export TINFOIL_API_KEY=...               # verifiable TEE inference (tinfoil.sh)
+export PHALA_API_KEY=...                 # verifiable TEE inference (phala.com, formerly RedPill)
 export VENICE_API_KEY=vapi_...           # no-retention inference
 export PRIVATEER_API_KEY=sk-priv-...     # Privateer developer API (privateer.pro)
 ```

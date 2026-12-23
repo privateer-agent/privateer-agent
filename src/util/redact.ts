@@ -57,6 +57,7 @@ export function collectSecrets(providers?: Record<string, { apiKey?: string } | 
     "NEAR_AI_API_KEY",
     "NEARAI_API_KEY",
     "TINFOIL_API_KEY",
+    "PHALA_API_KEY",
     "VENICE_API_KEY",
   ])
     add(process.env[k]);

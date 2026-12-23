@@ -57,7 +57,8 @@ verify. A model passes when its live posture is `tee-verified` or `local`:
 | A loopback endpoint (Ollama, LM Studio, llama.cpp on `localhost`) | ✅ | Inference never leaves the machine. |
 | Ollama on another computer, or its `:cloud` models | ❌ | The prompt leaves this machine. |
 | `nearai/*` with your own `NEARAI_API_KEY` | ✅ when the quote verifies | Intel's signature is checked on this machine and tied to your connection. |
-| Phala with your own key, added as a custom provider | ❌ | Nothing checks its enclave on that route. Use `privateer/phala/*`. |
+| `phala/*` with your own `PHALA_API_KEY` | ✅ when the quote verifies | Intel's signature on Phala's gateway is checked on this machine and tied to your connection. The gateway passes prompts only to other enclaves, some run by other companies, and checks those itself. |
+| Phala added as a custom provider | ❌ | Nothing checks its enclave on that route. Use `phala/*`. |
 | OpenRouter, Venice, Fireworks, other ZDR routes | ❌ | Zero retention is a promise, not a proof. |
 | Anthropic, OpenAI, Google, … | ❌ | Standard hosted inference. |
 
