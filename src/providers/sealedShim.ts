@@ -18,18 +18,18 @@
 // Pi's `openai-completions` adapter does the HTTP itself and exposes no custom-fetch
 // hook, so we can't seal from inside the provider config. Instead we run an
 // in-process loopback HTTP server (this module): Pi POSTs a plain OpenAI request to
-// it, the shim seals the body to the attested enclave via Tinfoil's `SecureClient`,
+// it, the shim seals the body to the attested enclave via Tinfoil's `RouterHTTPClient`,
 // forwards Pi's account bearer + the cleartext `X-Sealed-Model` billing header, and
 // streams the decrypted response back. The provider points the `tinfoil/*` models'
 // per-model `baseUrl` at this shim (account.ts).
 //
-// The one SecureClient per provider is shared by the data plane (the shim) and the
+// The one Tinfoil client is shared by the data plane (the shim) and the
 // posture check (attestSealed), so the green shield reflects the exact client that
 // carries the tokens — the invariant: attest the key we actually seal to.
 
 import http from "node:http";
 import { Readable } from "node:stream";
-import { SecureClient } from "tinfoil";
+import { RouterHTTPClient, attestationRelay, routerAttestationRelay } from "tinfoil";
 import { serverBaseUrl } from "../auth/privateer.ts";
 import { attestPhala, phalaSealedFetch, type PhalaEnclaveIdentity } from "./phalaSeal.ts";
 import { iterateSSE } from "./phala/sse.ts";
@@ -66,43 +66,38 @@ export function sealedProviderFor(modelId: string): SealedProvider | null {
   return null;
 }
 
-// The blind-relay base for a provider — SecureClient fetches `${base}/attestation`
+// The blind-relay base for a provider — the SDK asks it for the attestation too,
 // and we POST `${base}/v1/chat/completions`.
 export function relayBase(provider: SealedProvider): string {
   return `${serverBaseUrl().replace(/\/+$/, "")}/api/sealed/${provider}`;
 }
 
-// ── One SecureClient per provider (shared: data plane + posture) ──────────────
+// ── One Tinfoil client (shared: data plane + posture) ─────────────────────────
 
-const clients = new Map<SealedProvider, SecureClient>();
-const readyPromises = new Map<SealedProvider, Promise<void>>();
+let tinfoilClient: Promise<RouterHTTPClient> | null = null;
 
-function client(provider: SealedProvider): SecureClient {
-  let c = clients.get(provider);
-  if (!c) {
-    const base = relayBase(provider);
-    // attestationBundleURL == base: the SDK appends `/attestation`, which the relay
-    // proxies to Tinfoil's ATC. transport 'ehbp' = HPKE body sealing.
-    c = new SecureClient({ baseURL: base, attestationBundleURL: base, transport: "ehbp" });
-    clients.set(provider, c);
+// A client bound to a router whose V3 attestation we have just verified. The SDK picks
+// the router and re-checks it when the verification expires, all through our relay.
+// transport 'ehbp' = HPKE body sealing, needed because the relay sits in between.
+function tinfoil(): Promise<RouterHTTPClient> {
+  if (!tinfoilClient) {
+    const base = relayBase("tinfoil");
+    const attempt = RouterHTTPClient.create({
+      transport: { kind: "ehbp", proxyURL: base },
+      fetchAttestation: attestationRelay(base),
+      fetchRouterAttestation: routerAttestationRelay(base),
+    });
+    tinfoilClient = attempt;
+    // A failure isn't cached: a later call attests again.
+    attempt.catch(() => dropTinfoil(attempt));
   }
-  return c;
+  return tinfoilClient;
 }
 
-// Attest once and cache; on failure drop the memo so a later call re-attests
-// rather than caching the error (mirrors the treeview provider).
-export function ready(provider: SealedProvider): Promise<void> {
-  let p = readyPromises.get(provider);
-  if (!p) {
-    p = client(provider)
-      .ready()
-      .catch((err) => {
-        readyPromises.delete(provider);
-        throw err as Error;
-      });
-    readyPromises.set(provider, p);
-  }
-  return p;
+// Forget the client, so the next call picks a router afresh. The client is bound to one
+// router for its whole life, and an agent can outlive that router.
+function dropTinfoil(which: Promise<RouterHTTPClient>): void {
+  if (tinfoilClient === which) tinfoilClient = null;
 }
 
 export interface SealedAttestation {
@@ -111,20 +106,21 @@ export interface SealedAttestation {
   error?: string;
   // Phala only: what the verified quote says about the enclave that answered (see
   // phalaSeal.ts). Distinct from `enclave` above, which is Tinfoil's enclave URL —
-  // Tinfoil's SecureClient verifies its enclave internally and exposes no equivalent
+  // Tinfoil's SDK verifies its enclave internally and exposes no equivalent
   // identity, so a green Tinfoil result carries none of this. Absence is not a failure.
   enclaveIdentity?: PhalaEnclaveIdentity;
 }
 
 // Drive the provider's client-side attestation (the SAME client/keyset the shim
 // seals with). A green result is a quote we verified ourselves, bound to the key we
-// encrypt to — that earns tee-verified. Tinfoil: SecureClient.ready() (HPKE-key
-// match). Phala: verifyReportBinding + TDX quote (see phalaSeal.ts).
+// encrypt to — that earns tee-verified. Tinfoil: the SDK's V3 check (HPKE key
+// in the attested key list). Phala: verifyReportBinding + TDX quote (see phalaSeal.ts).
 export async function attestSealed(provider: SealedProvider): Promise<SealedAttestation> {
   if (provider === "phala") return attestPhala();
   try {
-    await ready(provider);
-    return { ok: true, enclave: client(provider).getEnclaveURL() };
+    const c = await tinfoil();
+    await c.ensureVerified();
+    return { ok: true, enclave: `https://${c.enclave}` };
   } catch (e) {
     return { ok: false, error: (e as Error).message };
   }
@@ -270,15 +266,17 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     return;
   }
 
-  // Tinfoil (EHBP): SecureClient.fetch seals/opens transparently, so we just pass the
-  // body through and pipe the decrypted response.
+  // Tinfoil (EHBP): the SDK's fetch seals/opens transparently, so we just pass the body
+  // through and pipe the decrypted response. A refusal from our own relay (out of credits,
+  // a cap) comes back as it is, with its status and reason.
   const plan = buildForward(provider, raw.toString("utf8"), authHeader);
-  await ready(provider);
-  const upstream = await client(provider).fetch(plan.url, {
-    method: "POST",
-    headers: plan.headers,
-    body: plan.body,
-  });
+  const using = tinfoil();
+  const upstream = await (await using)
+    .fetch(plan.url, { method: "POST", headers: plan.headers, body: plan.body })
+    .catch((e: unknown) => {
+      dropTinfoil(using);
+      throw e;
+    });
 
   res.writeHead(upstream.status, {
     "Content-Type": upstream.headers.get("content-type") ?? "application/json",

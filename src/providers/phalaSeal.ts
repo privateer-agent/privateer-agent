@@ -1,7 +1,7 @@
 // Phala (ACI E2EE) sealed transport for the account channel — the Node port of
 // treeview's client PhalaProvider.
 //
-// Where Tinfoil seals the whole body at the transport layer (EHBP via SecureClient),
+// Where Tinfoil seals the whole body at the transport layer (EHBP via its SDK),
 // Phala's Attested Confidential Inference encrypts the request's *content fields*
 // (x25519-aes-256-gcm-hkdf-sha256) to the enclave's attested X25519 key, sends the
 // `X-E2EE-*` headers alongside, and decrypts the response fields. The Privateer relay
