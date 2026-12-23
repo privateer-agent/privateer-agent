@@ -74,10 +74,26 @@ test("a reconnect (not the first connect) asks the owner to resync; no loop", as
     await sleep(100);
     assert.equal(reconnects, 0, "the first connect is not a reconnect");
 
+    // What the account's agents list says of it: idle, working, idle again.
+    const states = () => received.filter((f) => f.type === "agent_waiting").map((f) => f.working);
+    assert.deepEqual(states(), [false], "idle, said on connecting");
+    relay.sendEvent({ type: "text", text: "a" });
+    relay.sendEvent({ type: "tool-call", id: "1", name: "bash", input: {} });
+    relay.sendEvent({ type: "finish", usage: {}, finishReason: "stop" });
+    relay.sendEvent({ type: "tool-result", id: "1", name: "bash", output: "late" });
+    await sleep(100);
+    assert.deepEqual(states(), [false, true, false], "once per change, and a late result is not a turn");
+    relay.sendWaiting(true);
+    relay.sendEvent({ type: "reasoning", text: "b" });
+    await until(() => states().length === 5);
+    assert.deepEqual(received.filter((f) => f.type === "agent_waiting").slice(3).map((f) => [f.on, f.working]), [[true, false], [true, true]]);
+
     sockets[0].terminate();
     relay.reconnectDelay = 50;
     await until(() => sockets.length === 2 && relay.isConnected());
     await until(() => reconnects === 1);
+    await until(() => states().length === 6);
+    assert.equal(states()[5], true, "a new socket is told the agent is still working");
     await until(() => received.some((f) => f.type === "snapshot"));
     const snap = received.find((f) => f.type === "snapshot");
     assert.equal(snap.full, true);

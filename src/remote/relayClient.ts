@@ -563,6 +563,9 @@ function projectEvent(ev: EngineEvent): Record<string, unknown> {
   }
 }
 
+const TURN_STARTS: ReadonlySet<EngineEvent["type"]> = new Set(["text", "reasoning", "tool-call", "retrying", "still-working"] as const);
+const TURN_ENDS: ReadonlySet<EngineEvent["type"]> = new Set(["finish", "aborted", "error"] as const);
+
 export class RelayClient {
   private ws: WebSocket | null = null;
   private closed = false;
@@ -578,6 +581,9 @@ export class RelayClient {
   // no controller is attached, so without this an unwatched turn writes its answer
   // into a socket nobody is reading. See hasController() and the `handle` note.
   private controllerHere = false;
+  // What the account's agents list says of us (sendState), told again on every connect.
+  private waitingOn = false;
+  private workingOn = false;
   // Unsubscribes from the host prompt watch (hostPrompt.ts); set only while a phone is
   // attached, so the Mac's window list is watched only while someone could be told.
   private hostPromptOff: (() => void) | null = null;
@@ -757,6 +763,7 @@ export class RelayClient {
         this.reconnectDelay = RECONNECT_MS; // reachable again — next blip retries fast
         this.connectedAt = Date.now();
         this.startHeartbeat(ws);
+        this.sendState(); // the server forgot with the old socket
         this.settleFirstConnect(); // terminal is live on the relay — awaitRegistered() resolves
         this.cb.onStatus?.("Remote access connected — drive this terminal from the Privateer app.");
         // Frames sent while we were down are gone (a turn's `finish` among them), and an
@@ -1593,6 +1600,7 @@ export class RelayClient {
   }
 
   sendEvent(ev: EngineEvent): void {
+    this.noteWorking(ev);
     if (ev.type === "text") return this.bufferDelta("text", ev.text);
     if (ev.type === "reasoning") return this.bufferDelta("reasoning", ev.text);
     if (ev.type === "tool-progress") return this.sendProgress(ev);
@@ -2309,7 +2317,24 @@ export class RelayClient {
   // Read by the SERVER (it keeps the flag beside this terminal's name), as well as by any
   // app attached. Content-free: that the agent waits, never what for.
   sendWaiting(on: boolean): void {
-    this.rawSend({ type: "agent_waiting", on });
+    this.waitingOn = on;
+    this.sendState();
+  }
+
+  // The agents list says of each agent whether it is working, idle or waiting, on devices
+  // that aren't attached to it. `working` rides the same frame, which an older server reads
+  // as before. A bare yes/no: never what it is working on.
+  private sendState(): void {
+    this.rawSend({ type: "agent_waiting", on: this.waitingOn, working: this.workingOn });
+  }
+
+  // Only what a turn itself produces starts it: a late tool result or a token count after
+  // the end must not leave an idle agent marked as working until its next turn.
+  private noteWorking(ev: EngineEvent): void {
+    const on = TURN_STARTS.has(ev.type) ? true : TURN_ENDS.has(ev.type) ? false : this.workingOn;
+    if (on === this.workingOn) return;
+    this.workingOn = on;
+    this.sendState();
   }
 
   // Ask the app for a line of free-form text — a CLI-initiated input prompt. The

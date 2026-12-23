@@ -171,7 +171,9 @@ and `options` it may carry `header`, `multi`, `other`, `step`, `optional`, and a
 answer to a `multi` question is a JSON array. `prompt_closed {id}` takes a question or an
 approval down when it was answered elsewhere or withdrawn. `agent_waiting {on}` tells the
 relay only THAT the agent waits for its person, never what it asked, so the account's other
-devices can say "needs you". The shape is built in `src/remote/questionForm.ts`.
+devices can say "needs you". The same frame carries `working`: whether a turn is running, sent
+on every connect and when a turn starts or ends, so those devices can say working or idle
+(also a bare yes/no; an agent too old to send it is listed as online). The shape is built in `src/remote/questionForm.ts`.
 
 `context` stays deliberately thin — the relay hop is our server, so anything
 machine-identifying in it is something the server learns. `cwd` is the one scoped
