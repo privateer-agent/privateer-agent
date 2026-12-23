@@ -1769,7 +1769,8 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
     if (!(await helper.supports("open"))) {
       return { text: "Apps can't be opened by name on this computer yet. Use the system's launcher with `key` and `type`.", halt: true };
     }
-    const path = /^(\/|~\/|~$)/.test(what) && (await helper.supports("paths"));
+    // A Windows path too (C:\Users\…, ~\Documents): read as an app's name, it was looked for in the Start menu.
+    const path = /^(\/|~[\\/]|~$|[a-z]:[\\/])/i.test(what) && (await helper.supports("paths"));
     const url = /^[a-z][a-z0-9+.-]*:\/\//i.test(what);
     if (url && !/^https?:\/\//i.test(what)) return { text: "Only http and https addresses can be opened.", halt: true };
     if (ap) {
@@ -1777,7 +1778,7 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
       if (asks(verdict) && (await autopilot!.hold(verdict)) === "deny") {
         return { text: `Not done — the user stopped it: ${verdict.reason}. Do not retry; ask them what to do.`, halt: true };
       }
-      autopilot!.step("open", path ? what.replace(/\/+$/, "").split("/").pop() : url ? what.replace(/^https?:\/\//i, "").split(/[/?#]/, 1)[0] : what);
+      autopilot!.step("open", path ? what.replace(/[\\/]+$/, "").split(/[\\/]/).pop() : url ? what.replace(/^https?:\/\//i, "").split(/[/?#]/, 1)[0] : what);
     }
     const before = url ? await page() : undefined;
     const r = await helper.open(path ? { path: what } : url ? { url: what } : { app: what });

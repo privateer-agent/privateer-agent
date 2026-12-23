@@ -22,12 +22,17 @@ export const BROWSER_KNOW_HOW = [
   "If a page is wrong, empty or an error: read it, then back or reload once, then another way there. Don't press the same thing a third time.",
 ];
 
-/** The helpers there see pixels and send keys; they have no way to ask what is on screen. */
+/** Wayland gives no app the windows of another: there the helper sees pixels and sends keys. */
 const BY_HAND =
   "controls can't be listed here, so `label`, `open` by name, `menu`, `window` and browser read and tab don't work: go by the picture and the keyboard. Browser go, new_tab, close_tab, back, forward and reload do work.";
 
+/** A Wayland desktop, where the Linux helper can't read other apps' windows. */
+export function isWaylandSession(env: NodeJS.ProcessEnv = process.env): boolean {
+  return !!env.WAYLAND_DISPLAY || env.XDG_SESSION_TYPE === "wayland";
+}
+
 /** What is true of the operating system this is running on. */
-export function osKnowHow(platform: string = process.platform): string {
+export function osKnowHow(platform: string = process.platform, wayland: boolean = isWaylandSession()): string {
   if (platform === "darwin") {
     return (
       "Mac: in any open or save dialog cmd+shift+g takes a full path, then return twice. return presses a dialog's blue button, escape cancels. cmd+` goes round an app's windows, cmd+w closes a window or tab. " +
@@ -36,8 +41,17 @@ export function osKnowHow(platform: string = process.platform): string {
   }
   if (platform === "win32") {
     return (
-      `Windows: ${BY_HAND} cmd is the Windows key: cmd+s, then an app's or setting's name, then return opens it. cmd+left, right, up place a window, alt+tab switches, alt+f4 closes, cmd+e opens Explorer, cmd+i Settings. ` +
-      "In an open or save dialog type the full path as the file name. In Explorer alt+d is the address bar, f2 renames. tab and shift+tab move between fields, alt shows menu letters."
+      "Windows: shortcuts use ctrl, not cmd; cmd is the Windows key, and cmd+l locks the computer. `open` by name starts an app from the Start menu; `window` places one. " +
+      "`menu` doesn't work here: use the app's shortcut, or alt and the underlined letters. alt+tab switches, alt+f4 closes, cmd+e opens Explorer, cmd+i Settings. " +
+      "In an open or save dialog type the full path as the file name. In Explorer alt+d is the address bar, f2 renames. tab and shift+tab move between fields."
+    );
+  }
+  if (!wayland) {
+    return (
+      "Linux: shortcuts use ctrl, not cmd; cmd is the super key, and cmd+l locks the computer. `open` by name starts an app; `window` places one. " +
+      "`menu` doesn't work here: use the app's shortcut, or f10 or alt and the underlined letters. alt+tab switches, alt+f4 closes. " +
+      "An app started before Copilot may show no controls: go by the picture, or close and open it again. " +
+      "In an open or save dialog, and in the file manager, ctrl+l takes a full path. tab and shift+tab move between fields."
     );
   }
   return (

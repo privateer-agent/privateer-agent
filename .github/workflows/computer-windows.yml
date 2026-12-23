@@ -1,0 +1,45 @@
+name: computer-windows
+
+# The Windows screen helper (native/win/PrivateerComputer.ps1) on a real Windows desktop:
+# it opens Notepad and a browser, types, reads controls and pages, switches tabs and moves
+# windows through the agent's own client. Nothing here can be checked on macOS or Linux,
+# and the helper once shipped having never run at all.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "native/win/**"
+      - "src/computer/helper.ts"
+      - "scripts/check-computer-windows.ts"
+      - ".github/workflows/computer-windows.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  helper:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.19.0"
+          cache: npm
+      - run: npm ci --ignore-scripts
+      # A fresh runner's Edge opens its welcome pages instead of the address asked for.
+      - name: Skip the browser's first-run pages
+        shell: pwsh
+        run: |
+          New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' -Force | Out-Null
+          Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' -Name HideFirstRunExperience -Value 1 -Type DWord
+      - name: Drive the helper
+        run: node --import tsx scripts/check-computer-windows.ts shots
+        env:
+          PRIVATEER_COMPUTER_DEBUG: "1"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: computer-windows-shots
+          path: shots

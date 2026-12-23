@@ -265,8 +265,12 @@ test("tips go by the exact site, never by what a page calls itself", () => {
 
 test("each system gets its own know-how, and the whole stays small", () => {
   assert.match(osKnowHow("darwin"), /cmd\+shift\+g/);
-  assert.match(osKnowHow("win32"), /don't work: go by the picture/);
-  assert.match(osKnowHow("linux"), /alt\+f2/);
+  assert.match(osKnowHow("win32"), /cmd\+l locks the computer/);
+  assert.doesNotMatch(osKnowHow("win32"), /can't be listed/, "the Windows helper reads controls, pages and tabs now");
+  assert.match(osKnowHow("linux", true), /don't work: go by the picture/, "Wayland: pictures and keys only");
+  assert.match(osKnowHow("linux", true), /alt\+f2/);
+  assert.match(osKnowHow("linux", false), /cmd\+l locks the computer/);
+  assert.doesNotMatch(osKnowHow("linux", false), /can't be listed/, "on X11 the Linux helper reads controls, pages and tabs");
   assert.ok(autopilotInstructions("act", "desktop").length < 9000, "it rides every turn while Copilot is on");
 });
 
