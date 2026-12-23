@@ -844,6 +844,11 @@ function peakAt(cwd: string, file: string, t: number, x: number, y: number, size
   return Math.max(0, ...res.stdout);
 }
 
+/** The same colour, give or take 2: ffmpeg versions round it differently. */
+function assertRgb(got: number[], want: number[], message: string): void {
+  assert.ok(want.every((w, i) => Math.abs(got[i]! - w) <= 2), `${message}: got ${got}, wanted ${want}`);
+}
+
 // Mean red/green/blue of a crop — for asserting WHICH colour landed, not just that
 // something did.
 function meanRgb(cwd: string, file: string, t: number, x: number, y: number, size = 8): [number, number, number] {
@@ -884,7 +889,7 @@ test("overlay_image composites a logo where and when it was asked for", { skip: 
 
     // widthPercent 20 of 640 = 128 wide; the default margin is 3% of 640 = 19. So the
     // mark spans x 493-621, y 19-147 — and (550,70) is inside it.
-    assert.deepEqual(meanRgb(cwd, "logo.mp4", 1, 550, 70), [252, 0, 0], "the mark should be red in its corner");
+    assertRgb(meanRgb(cwd, "logo.mp4", 1, 550, 70), [252, 0, 0], "the mark should be red in its corner");
     assert.equal(peakAt(cwd, "logo.mp4", 1, 300, 200), 0, "and nowhere else");
 
     // A still must be LOOPED for the video's length. Before the fix for this, ffprobe's
@@ -895,7 +900,7 @@ test("overlay_image composites a logo where and when it was asked for", { skip: 
     // The windowed second layer: absent before its cue, and at HALF strength inside it.
     // 10% of 640 = 64 wide at bottom-left → x 19-83, y 277-341.
     assert.equal(peakAt(cwd, "logo.mp4", 1, 40, 300), 0, "not before fromSeconds");
-    assert.deepEqual(meanRgb(cwd, "logo.mp4", 2.5, 40, 300), [127, 0, 0], "opacity 0.5 over black is half red");
+    assertRgb(meanRgb(cwd, "logo.mp4", 2.5, 40, 300), [127, 0, 0], "opacity 0.5 over black is half red");
     assert.equal(peakAt(cwd, "logo.mp4", 3.8, 40, 300), 0, "gone after toSeconds");
 
     // The film must not be truncated to the length of its logo, and its sound is copied.
@@ -904,7 +909,7 @@ test("overlay_image composites a logo where and when it was asked for", { skip: 
     // Art wider than the frame is shrunk to fit rather than silently cropped.
     const wide = await callCompose(cwd, { operation: "overlay_image", input: "in.mp4", output: "wide.mp4", images: ["wide.png"] });
     assert.match(wide, /640px wide/, "a bare string is accepted, and over-wide art is fitted");
-    assert.deepEqual(meanRgb(cwd, "wide.mp4", 1, 300, 30), [0, 0, 254]);
+    assertRgb(meanRgb(cwd, "wide.mp4", 1, 300, 30), [0, 0, 254], "the wide mark should be blue");
 
     // Rejections that must never reach ffmpeg.
     for (const [params, expected] of [
