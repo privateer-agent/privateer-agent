@@ -86,7 +86,7 @@
     "@zed-industries/agent-client-protocol": "0.4.5",
     "patch-package": "8.0.1",
     "pi-background-tasks": "2.6.10",
-    "pi-privacy": "github:privateer-agent/pi-privacy#418139cf74b3a0bf0277900fc04d6a86604d15bd",
+    "pi-privacy": "0.15.0",
     "pi-subagents": "0.78.0",
     "picomatch": "4.0.5",
     "privateer-speak": "0.8.0",
