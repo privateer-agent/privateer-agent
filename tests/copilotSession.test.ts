@@ -33,16 +33,14 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 
 interface Answer { say?: string; args?: any; /** Ms between one action and the next. */ every?: number }
 
-test("in a real session: steps run while the model writes, the last one ends the turn, unrelated tools stay home", async () => {
+type Call = { body: any; written: number };
+
+async function inSession(answers: Answer[], fn: (s: { session: any; calls: Call[]; ap: AutopilotController; dir: string }) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "pv-copilot-session-"));
   writeFileSync(join(dir, "fake.mjs"), FAKE);
   writeFileSync(join(dir, "log"), "");
   const was = process.env[HELPER_PATH_ENV];
   Object.assign(process.env, { [HELPER_PATH_ENV]: join(dir, "fake.mjs"), FAKE_DIR: dir });
-  const answers: Answer[] = [
-    { say: "Opening Notes.", args: { actions: [{ action: "open", text: "Notes" }, { action: "wait", ms: 0 }], last: true }, every: 600 },
-    { say: "You're welcome." },
-  ];
   const calls: Array<{ body: any; written: number }> = [];
   const server = createServer((req, res) => {
     let raw = "";
@@ -94,7 +92,25 @@ test("in a real session: steps run while the model writes, the last one ends the
     session = (await createAgentSessionFromServices({ services, sessionManager: SessionManager.create(dir, join(dir, "saved")), model } as any)).session;
     await session.bindExtensions({});
     ap.arm({ mode: "full", glideMs: 0 });
+    await fn({ session, calls, ap, dir });
+  } finally {
+    computer.dispose();
+    session?.dispose?.();
+    server.closeAllConnections();
+    await new Promise((r) => server.close(r));
+    if (was === undefined) delete process.env[HELPER_PATH_ENV];
+    else process.env[HELPER_PATH_ENV] = was;
+    delete process.env.FAKE_DIR;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
+test("in a real session: steps run while the model writes, the last one ends the turn, unrelated tools stay home", () => {
+  const answers: Answer[] = [
+    { say: "Opening Notes.", args: { actions: [{ action: "open", text: "Notes" }, { action: "wait", ms: 0 }], last: true }, every: 600 },
+    { say: "You're welcome." },
+  ];
+  return inSession(answers, async ({ session, calls, ap, dir }) => {
     await session.prompt("Open Notes");
     const opened = readFileSync(join(dir, "log"), "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((l) => l.op === "open");
     assert.equal(calls.length, 1, "the model is not asked again to say it is done");
@@ -130,14 +146,43 @@ test("in a real session: steps run while the model writes, the last one ends the
     assert.doesNotMatch(JSON.stringify(calls[2].body.messages), /image_url/, "Copilot is off: no picture is left to send");
     const after = calls[2].body.tools.map((t: any) => t.function.name);
     assert.ok(after.includes("video_compose") && !after.includes("copilot_panel"), after.join());
-  } finally {
-    computer.dispose();
-    session?.dispose?.();
-    server.closeAllConnections();
-    await new Promise((r) => server.close(r));
-    if (was === undefined) delete process.env[HELPER_PATH_ENV];
-    else process.env[HELPER_PATH_ENV] = was;
-    delete process.env.FAKE_DIR;
-    rmSync(dir, { recursive: true, force: true });
-  }
+  });
 });
+
+const openNotes = { actions: [{ action: "open", text: "Notes" }, { action: "wait", ms: 0 }] };
+const words = (c: Call) => JSON.stringify(c.body.messages);
+
+test("in a real session: a turn that stops partway goes on by itself, and a finished one is left alone", () =>
+  inSession(
+    [
+      { say: "I'll open Notes for you." }, // and doesn't
+      { say: "Opening it.", args: openNotes },
+      { say: "Notes is open. Shall I go on?" },
+      { say: "All done." },
+      { say: "It is a note." },
+    ],
+    async ({ session, calls }) => {
+      await session.prompt("Open Notes and start a list");
+      assert.equal(calls.length, 4, "sent back twice, and not after it was done");
+      assert.match(words(calls[1]), /turn ended before you did it/);
+      assert.match(words(calls[3]), /already your go-ahead/);
+      await session.prompt("What is this?");
+      assert.equal(calls.length, 5, "an answer is an answer");
+    },
+  ));
+
+test("in a real session: a question only they can answer is asked once more, then waits for them", () =>
+  inSession(
+    [{ say: "Opening it.", args: openNotes }, { say: "Which account?" }, { say: "Which account should it go to?" }],
+    async ({ session, calls }) => {
+      await session.prompt("File this");
+      assert.equal(calls.length, 3);
+    },
+  ));
+
+test("in a real session: with Copilot off, nothing is sent back", () =>
+  inSession([{ say: "I'll open Notes for you." }], async ({ session, calls, ap }) => {
+    ap.stop("stopped");
+    await session.prompt("Open Notes");
+    assert.equal(calls.length, 1);
+  }));

@@ -54,6 +54,7 @@ import {
 import { ToolFocus, toolsUsed } from "../computer/focus.ts";
 import { AutopilotStopped, autopilotInstructions, MODE_NAMES, modeRule, type AppRequest, type AutopilotController, type AutopilotMode } from "../computer/autopilot.ts";
 import { assessAction, DECLARABLE_INTENTS, type TargetInfo } from "../computer/consequence.ts";
+import { FOLLOW_TYPE, FollowThrough } from "../computer/followThrough.ts";
 import { tipFor } from "../computer/knowhow.ts";
 import { GLANCE_TYPE, WAY_HEAD } from "../computer/screenHistory.ts";
 import { marked, ScreenMemory, SMALL_EDGE, unmark } from "../computer/screenMemory.ts";
@@ -62,6 +63,7 @@ import type { ComputerPreviewSink } from "../computer/preview.ts";
 import { acceptsImages, pointsOnGrid } from "../providers/vision.ts";
 import { pickVisionDelegate } from "../providers/visionDelegate.ts";
 import { computerControlDisarmedHint } from "../config/computerControl.ts";
+import { lastAssistant } from "../engine/truncationRecovery.ts";
 import { redactText } from "../util/redact.ts";
 
 /** Autopilot's frames: smaller than the per-action default, because it looks after every batch. */
@@ -937,7 +939,10 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
 
       if (armed()) {
         const ap = autopilot!;
-        return ap.exclusive(() => runActions(list, true, params?.look_after ?? true, ctx, false, begun?.run, params?.last === true && spokeWith === id));
+        const run = begun?.run ?? newRun();
+        const result = await ap.exclusive(() => runActions(list, true, params?.look_after ?? true, ctx, false, run, params?.last === true && spokeWith === id));
+        pursuit.ran({ acted: !!run.acted, failed: run.over === "failed" });
+        return result;
       }
       // Stopped with part of it done: the rest isn't asked for one by one, and nothing is done again.
       if (begun?.run.done.length) return text([...begun.run.done, "Copilot was stopped, so the rest was not run. Do not continue on screen; tell the user what was done."].join("\n"), { failed: true });
@@ -1237,6 +1242,8 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
 
   /** The call the model made right after saying something, with no other beside it. */
   let spokeWith: string | undefined;
+  /** Is what they asked for being carried through (computer/followThrough.ts)? */
+  const pursuit = new FollowThrough();
 
   /**
    * Is the task plainly done, so that the turn can end without asking the model again? That
@@ -1974,6 +1981,7 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
       const tools = (focus = new ToolFocus(pi as any));
       let on = autopilot.isArmed();
       offThinking = autopilot.on((ev) => {
+        if (ev.type === "hold-settled" && ev.decision === "deny") pursuit.no();
         if (ev.type !== "state") return;
         thinkFast(pi as any, ev.state !== "off");
         if (on === (ev.state !== "off")) return;
@@ -1993,8 +2001,15 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
       // Its call was never made: refused, or malformed.
       pi.on?.("message_start", (event: any) => {
         if (event?.message?.role === "assistant") abandon();
+        if (event?.message?.role === "user") pursuit.begin();
       });
-      pi.on?.("agent_end", () => abandon());
+      pi.on?.("agent_end", (event: any) => {
+        abandon();
+        if (!autopilot.isArmed()) return;
+        const more = pursuit.next(lastAssistant(event?.messages), autopilot.mode);
+        // Queued from here, Pi goes on in the same run (as engine/truncationRecovery.ts does).
+        if (more) (pi as any).sendMessage?.({ customType: FOLLOW_TYPE, content: more, display: false }, { deliverAs: "followUp", triggerTurn: true });
+      });
       // Another model comes with its own level.
       pi.on?.("model_select", () => {
         if (autopilot.isArmed()) thinkFast(pi as any, true);
