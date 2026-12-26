@@ -1,7 +1,15 @@
 {
   "$comment": "The banner's What's New list, newest first: the two to four things a returning user should notice, not a changelog. `reviewedFor` is the release this list was last looked at for. A release can't ship until it equals package.json's version (scripts/check-whats-new.mjs, run by `npm test` and by release.yml before anything builds), so every release, patches included, is a deliberate look at this list. If nothing new is worth a line, bumping `reviewedFor` alone is the answer. `since` is the release an entry arrived in. `cmd` is shown in the accent colour.",
-  "reviewedFor": "1.6.0",
+  "reviewedFor": "1.7.0",
   "items": [
+    {
+      "text": "Copilot carries a request through to its end instead of stopping partway to ask. Approvals for paying, sending and deleting are unchanged",
+      "since": "1.7.0"
+    },
+    {
+      "text": "Send files of up to 50 MB to the desktop and web apps. Phones still take 10 MB",
+      "since": "1.7.0"
+    },
     {
       "text": "\"Verified\" now means this computer checked the hardware's own signature, for the address your prompts really go to",
       "since": "1.6.0"
@@ -9,14 +17,6 @@
     {
       "text": "Copilot on Windows and Linux reads buttons, pages and tabs instead of working from pictures alone",
       "since": "1.6.0"
-    },
-    {
-      "text": "Bring your own Phala key (PHALA_API_KEY): prompts go straight to Phala, never through our server",
-      "since": "1.6.0"
-    },
-    {
-      "text": "Copilot understands your screen better: it compares the last few screens and sees what each step changed. Its screenshots are never saved",
-      "since": "1.5.0"
     }
   ]
 }
