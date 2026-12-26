@@ -171,7 +171,13 @@ const TYPING_POLL_MS = 250;
 /** How long the person must leave the mouse and keys alone before the agent uses them. */
 export const QUIET_MS: Record<AutopilotMode, number> = { teach: 0, act: 2500, full: 1200 };
 
+/** …when all they did was move the pointer: enough to see they aren't on their way to something. */
+export const MOVE_QUIET_MS = 700;
+
+/** The glide's length for a move of GLIDE_FULL_PX or more; a shorter move takes its share, down to GLIDE_LEAST. */
 export const DEFAULT_GLIDE_MS = 160;
+const GLIDE_FULL_PX = 1200;
+const GLIDE_LEAST = 0.3;
 export const DEFAULT_REVIEW_SECONDS = 3;
 
 export class AutopilotStopped extends Error {
@@ -207,6 +213,12 @@ export class AutopilotController {
   private lastEscape = 0;
   private nextHold = 1;
   private lastUserInput = 0;
+  /** …that was more than moving the pointer: a click, a key, a scroll, or the drag after one. */
+  private lastUserAct = 0;
+  /** This computer only tells when the pointer moves, so a move may have been a click. */
+  private movesOnly = false;
+  /** Where we last put the pointer, until the person moves it. */
+  private placed?: { display: string; x: number; y: number };
   /** The person clicked, typed or scrolled (not just moved the pointer) since the agent last looked. */
   private touched = false;
   private quietTimer?: ReturnType<typeof setTimeout>;
@@ -274,7 +286,8 @@ export class AutopilotController {
     };
     this._mode = this.opts.mode;
     this._trusting = false;
-    this.lastUserInput = 0;
+    this.lastUserInput = this.lastUserAct = 0;
+    this.placed = undefined;
     this.touched = false;
     this.typing = false;
     if (this.abort.signal.aborted) this.abort = new AbortController();
@@ -333,10 +346,11 @@ export class AutopilotController {
   userInput(kind: string): void {
     if (this._state === "off") return;
     if (kind === "click") this.emit({ type: "person-click" });
+    this.placed = undefined;
     // "Guide me": the person clicking is the whole point, so it holds nothing up (QUIET_MS)
     // and freezes nothing. Only the time is noted, for ready(quietMs).
     if (this._mode === "teach") {
-      this.lastUserInput = Date.now();
+      this.lastUserInput = this.lastUserAct = Date.now();
       return;
     }
     // During a hold, reaching for the mouse means "let me decide": the review stops
@@ -345,8 +359,17 @@ export class AutopilotController {
       for (const h of this.holds.values()) this.freeze(h);
       return;
     }
-    this.lastUserInput = Date.now();
-    if (kind !== "pointer" && kind !== "mouse") this.touched = true;
+    const now = Date.now();
+    const moved = kind === "pointer" || kind === "mouse";
+    // Moving on after a click may be a drag, which must not be cut into: it counts as one.
+    if (!moved || this.movesOnly || now - this.lastUserAct < QUIET_MS[this._mode]) this.lastUserAct = now;
+    this.lastUserInput = now;
+    if (!moved) this.touched = true;
+  }
+
+  /** What the helper can tell of the person's input: everything, or only that the pointer moved. */
+  watching(movesOnly: boolean): void {
+    this.movesOnly = movesOnly;
   }
 
   /** The screen was changed on the person's word, behind the agent's back. */
@@ -362,8 +385,9 @@ export class AutopilotController {
   }
 
   private quietIn(): number {
-    const gap = Math.max(QUIET_MS[this._mode], ...this.waiters.map((w) => w.quiet));
-    return Math.max(this.typing ? TYPING_POLL_MS : 0, this.lastUserInput + gap - Date.now());
+    const now = Date.now();
+    const gap = Math.max(Math.min(MOVE_QUIET_MS, QUIET_MS[this._mode]), ...this.waiters.map((w) => w.quiet));
+    return Math.max(this.typing ? TYPING_POLL_MS : 0, this.lastUserInput + gap - now, this.lastUserAct + QUIET_MS[this._mode] - now);
   }
 
   /** Let the waiting actions go once the person has been still long enough. */
@@ -393,7 +417,7 @@ export class AutopilotController {
   /** Go ahead now: they have been still, or they just told the agent what to do next. */
   resume(): void {
     this.cancelQuiet();
-    this.lastUserInput = 0;
+    this.lastUserInput = this.lastUserAct = 0;
     if (this._state !== "paused") return;
     this._state = "running";
     this.emit({ type: "state", state: "running", mode: this._mode, trusting: this._trusting });
@@ -544,8 +568,15 @@ export class AutopilotController {
 
   // ─── Tools → host (drawing) ──────────────────────────────────────────────
 
-  pointer(display: string, x: number, y: number, action: string): void {
-    this.emit({ type: "pointer", display, x, y, action, glideMs: this.opts.glideMs });
+  /** Say where the pointer is going. → how long it should take: the overlay's marker and the pointer go together. */
+  pointer(display: string, x: number, y: number, action: string): number {
+    const from = this.placed?.display === display ? this.placed : undefined;
+    const far = from ? Math.hypot(x - from.x, y - from.y) : GLIDE_FULL_PX;
+    const glideMs = far < 1 ? 0 : Math.round(this.opts.glideMs * Math.min(1, Math.max(GLIDE_LEAST, far / GLIDE_FULL_PX)));
+    // "aim" only points at it while the person is asked: the pointer itself stays where it is.
+    if (action !== "aim") this.placed = action === "drag" ? undefined : { display, x, y };
+    this.emit({ type: "pointer", display, x, y, action, glideMs });
+    return glideMs;
   }
   step(action: string, label?: string, app?: string): void {
     this.emit({ type: "step", action, label, app });

@@ -357,7 +357,7 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
     if (want === watching) return;
     watching = want;
     try {
-      if (want && (await helper.supports("watch"))) await helper.watch(true);
+      if (want && (await helper.supports("watch"))) autopilot!.watching((await helper.watch(true)) === "poll");
       else if (!want) await helper.watch(false);
     } catch {
       /* no watcher: Stop and the phone still work, and the overlay says input is not watched */
@@ -1160,7 +1160,9 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
     try {
       // A click needs a moment to move the keyboard focus before anything is typed.
       const was = run.last;
-      if (ap && was?.changed && was.action !== "wait" && was.action !== "open") await sleep(was.action === "type" ? 30 : a.action === "type" || a.action === "key" ? 90 : 60);
+      // Not after a step that has done its own waiting: a field is read back once filled, and a
+      // button pressed in a page was given its time to answer.
+      if (ap && was?.changed && !was.waited && !["wait", "open", "fill"].includes(was.action)) await sleep(was.action === "type" ? 30 : a.action === "type" || a.action === "key" ? 90 : 60);
       // Arranging windows needs nothing uncovered, and Privateer's may be the one to move.
       // A spoken step is about whatever they are looking at, Privateer included.
       if (ap && !spoken && !run.uncovered && a.action !== "window" && !(a.action === "browser" && a.to === "read")) {
@@ -1549,6 +1551,7 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
       };
     }
 
+    let glide = 0;
     if (ap) {
       // Both names count: what the system says is under the point, and what the list
       // called the thing being aimed at. The more careful answer wins.
@@ -1566,10 +1569,10 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
         }
         if (changedWhileWaiting(target, await inspectTarget({ display: from.displayId, x: from.device.x, y: from.device.y }))) return { text: MOVED_ON, halt: true };
       }
-      autopilot!.pointer(from.displayId, from.device.x, from.device.y, action);
+      glide = autopilot!.pointer(from.displayId, from.device.x, from.device.y, action);
       autopilot!.step(action, target?.label ?? from.element?.label, target?.app?.name);
     }
-    const glideMs = ap && (await helper.supports("glide")) ? autopilot!.glideMs : undefined;
+    const glideMs = ap && (await helper.supports("glide")) ? glide : undefined;
     const where = from.said;
 
     if (action === "drag") {

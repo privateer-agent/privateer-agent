@@ -3,7 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { assessAction } from "../src/computer/consequence.ts";
-import { AutopilotController, AutopilotStopped, autopilotInstructions, asAutopilotMode, QUIET_MS } from "../src/computer/autopilot.ts";
+import { AutopilotController, AutopilotStopped, autopilotInstructions, asAutopilotMode, MOVE_QUIET_MS, QUIET_MS } from "../src/computer/autopilot.ts";
 import { classifyToolCall } from "../src/permissions/classify.ts";
 import { decideToolCall, type GateController } from "../src/ext/permissionGate.ts";
 
@@ -338,6 +338,46 @@ test("an action waits while the person is busy and goes by itself once they are 
     c.escape();
     assert.equal(c.state, "off");
   }
+});
+
+test("a nudge of the mouse alone holds an action up only briefly, unless a move is all the computer can tell", async () => {
+  for (const mode of ["act", "full"] as const) {
+    const c = new AutopilotController();
+    c.arm({ mode });
+    c.userInput("pointer");
+    let t0 = Date.now();
+    await c.ready();
+    const took = Date.now() - t0;
+    assert.ok(took >= MOVE_QUIET_MS - 30 && took < QUIET_MS[mode] - 200, `${mode}: ${took}`);
+    c.watching(true);
+    c.userInput("pointer");
+    t0 = Date.now();
+    await c.ready();
+    assert.ok(Date.now() - t0 >= QUIET_MS[mode] - 30, `${mode}, moves only: ${Date.now() - t0}`);
+    c.stop();
+  }
+});
+
+test("the pointer glides for as long as the way is far", () => {
+  const c = new AutopilotController();
+  const said: number[] = [];
+  c.on((ev) => { if (ev.type === "pointer") said.push(ev.glideMs); });
+  c.arm({ glideMs: 160 });
+  assert.equal(c.pointer("1", 100, 100, "click"), 160, "from who knows where");
+  assert.equal(c.pointer("1", 130, 100, "click"), 48, "a short hop");
+  assert.equal(c.pointer("1", 130, 700, "click"), 80, "half the way");
+  assert.equal(c.pointer("1", 130, 700, "click"), 0, "already there");
+  c.pointer("1", 900, 700, "aim");
+  assert.equal(c.pointer("1", 130, 710, "click"), 48, "aiming moved nothing");
+  assert.equal(c.pointer("2", 130, 710, "click"), 160, "another screen");
+  c.userInput("pointer");
+  assert.equal(c.pointer("2", 130, 720, "click"), 160, "the person moved it since");
+  c.pointer("2", 130, 720, "drag");
+  assert.equal(c.pointer("2", 130, 720, "click"), 160, "a drag ends elsewhere");
+  assert.equal(said.length, 10, "and the marker is told the same");
+  c.configure({ glideMs: 0 });
+  assert.equal(c.pointer("2", 900, 100, "click"), 0, "Fast is a jump");
+  c.stop();
 });
 
 test("only a click, key or scroll makes it look again; moving the mouse does not", () => {
