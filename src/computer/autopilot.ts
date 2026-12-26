@@ -172,7 +172,7 @@ const TYPING_POLL_MS = 250;
 export const QUIET_MS: Record<AutopilotMode, number> = { teach: 0, act: 2500, full: 1200 };
 
 /** …when all they did was move the pointer: enough to see they aren't on their way to something. */
-export const MOVE_QUIET_MS = 700;
+export const MOVE_QUIET_MS = 500;
 
 /** The glide's length for a move of GLIDE_FULL_PX or more; a shorter move takes its share, down to GLIDE_LEAST. */
 export const DEFAULT_GLIDE_MS = 160;
