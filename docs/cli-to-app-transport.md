@@ -136,7 +136,9 @@ app → agent   attach_begin → attach_chunk* → attach_end     (held for the 
 agent → app   file_begin   → file_chunk*   → file_end       (~135 KB decoded per chunk)
 ```
 
-Backstops on the agent side: 10 MB per file, 8 transfers in flight, and a running byte check in case `size` was absent or lied at begin time.
+Agent → app, the app sets the size: it says the largest file it takes (`fileMax`) with each `prompt` and `file_want` (50 MB on desktop and web, 10 MB on phones), and an app that doesn't say gets 10 MB. One that says also confirms chunks with `file_got {id, seq}` when `file_begin` carries `ack: true`, and the agent keeps at most 8 unconfirmed (`src/remote/fileLimits.ts`). Without that pacing the 67 MB of frames a 50 MB file makes would hold up the keepalive pings until the server dropped the link.
+
+Backstops on the agent side for app → agent: 10 MB per file, 8 transfers in flight, and a running byte check in case `size` was absent or lied at begin time.
 
 **Saving an artifact is a third chunked family, and the only one that exists because of a key the CLI doesn't have.** A Cargo row is `encryptedContent` + `encryptedMetadata`, AES-256-GCM under the account master key, and the terminal holds no master key — the device grant mints a session token and nothing else (`src/crypto/accountVerify.ts`). So `save_cargo` relays the artifact as **plaintext** and the app encrypts it, calling the same `saveCargo()` the chat's Save button and the file importer call:
 

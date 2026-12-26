@@ -11,6 +11,7 @@
 // within approvalTimeoutMs all resolve it to "deny". Nothing is ever allowed without
 // an answer.
 
+import { FILE_MAX_DEFAULT } from "./fileLimits.ts";
 import { HeldFiles } from "./heldFiles.ts";
 import { randomUUID } from "node:crypto";
 import { noQuarterActive, noQuarterAtLaunch, setNoQuarter } from "../permissions/noQuarter.ts";
@@ -86,6 +87,8 @@ export interface RelayLike {
   // bridge's callers all treat a missing echo as "filter on", which is the safe read.
   sendPrivacy?(off: boolean): void;
   sendFile(file: { id?: string; name: string; mediaType: string; base64: string; size: number }): Promise<{ ok: boolean; reason?: string }>;
+  /** The largest file the app takes. Optional: without it, FILE_MAX_DEFAULT. */
+  maxFileBytes?(): number;
   // What is held for the app (heldFiles.ts); it asks for what it lacks. Optional: a
   // transport without it sends files once, as before.
   sendFilesHeld?(files: { id: string; name: string; mediaType: string; size: number }[]): void;
@@ -862,6 +865,11 @@ export class RemoteBridge {
     const res = await this.relay.sendFile({ id, ...file });
     // Held: a link lost half way only means it goes again when the app is back.
     return res.ok || this.held.get(id) ? { ok: true } : res;
+  }
+
+  /** The largest file the app on the other end takes (fileLimits.ts). */
+  maxFileBytes(): number {
+    return this.relay?.maxFileBytes?.() ?? FILE_MAX_DEFAULT;
   }
 
   // The app that sent the last prompt asks for files it missed, and this transport can say

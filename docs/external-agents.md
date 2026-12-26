@@ -190,7 +190,7 @@ Files go the other way too. An agent started from the app (or by another agent) 
 Claude Code and ACP agents, the extension for outside Pi). A call goes over harbor.sock to the
 fleet, which hands the path to that agent's own bridge (`sendFileFromDisk`, the same code as
 Privateer's `send_file_to_client`), so the file lands in the chat of whoever has that agent
-open: images inline, anything else as a chip, 10 MB at most. With nobody attached it refuses
+open: images inline, anything else as a chip, 50 MB at most on desktop and web, 10 MB on phones and older apps. With nobody attached it refuses
 instead of sending into nothing. The gate words it as a write ("Send notes.pdf to the
 Privateer app"), flagged when the file is outside the folder or is a credential. The MCP
 server's instructions also tell the agent it is talking to the person through the app. Without

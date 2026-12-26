@@ -7,8 +7,8 @@
 import { Type } from "typebox";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, isAbsolute, resolve } from "node:path";
+import { FILE_MAX_DEFAULT } from "../remote/fileLimits.ts";
 
-const MAX_SEND_BYTES = 10 * 1024 * 1024; // mirrors the relay's per-file cap
 
 const MEDIA: Record<string, string> = {
   png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp",
@@ -34,6 +34,8 @@ export interface SendFileBridge {
   hasController?(): boolean;
   /** A file sent while the app is away is kept and fetched when it is back. */
   keepsFiles?(): boolean;
+  /** The largest file the app takes. Optional: without it, FILE_MAX_DEFAULT. */
+  maxFileBytes?(): number;
   sendFile(file: { name: string; mediaType: string; base64: string; size: number }): Promise<{ ok: boolean; reason?: string }>;
 }
 
@@ -59,8 +61,9 @@ export async function sendFileFromDisk(
   const stat = statSync(abs);
   if (stat.isDirectory()) return { ok: false, text: `${shown} is a directory — send a single file.` };
   if (stat.size === 0) return { ok: false, text: `${shown} is empty — nothing to send.` };
-  if (stat.size > MAX_SEND_BYTES) {
-    return { ok: false, text: `${shown} is ${(stat.size / 1048576).toFixed(1)} MB; the relay caps at ${MAX_SEND_BYTES / 1048576} MB per file.` };
+  const max = bridge.maxFileBytes?.() ?? FILE_MAX_DEFAULT;
+  if (stat.size > max) {
+    return { ok: false, text: `${shown} is ${(stat.size / 1048576).toFixed(1)} MB; the app the person is using takes at most ${Math.floor(max / 1048576)} MB per file.` };
   }
   const bytes = readFileSync(abs);
   const mediaType = mediaTypeForPath(abs);
@@ -81,7 +84,7 @@ export function makeSendFileTool(bridge: SendFileBridge) {
       "Send a file from disk to the connected Privateer app (the phone/web client driving this terminal " +
       "remotely), where the user can preview it and save/share it on their device. Use when the user asks " +
       "to see, download, or receive a file on their phone or browser. Only works while remote access is on " +
-      "and the app is connected; max 10 MB per file.",
+      "and the app is connected; max 50 MB per file on desktop and web, 10 MB on phones and older apps.",
     parameters: Type.Object({
       path: Type.String({ description: "Path of the file to send, relative to cwd or absolute." }),
     }),

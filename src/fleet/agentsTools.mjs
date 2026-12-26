@@ -53,7 +53,7 @@ function sendFileTool() {
   return {
     name: SEND_FILE_TOOL,
     description:
-      "Send a file from this computer to the person in the Privateer app, where they can open and save it (images show inline). Use when they ask to see, get or be sent a file. Max 10 MB.",
+      "Send a file from this computer to the person in the Privateer app, where they can open and save it (images show inline). Use when they ask to see, get or be sent a file. Max 50 MB on desktop and web, 10 MB on phones and older apps.",
     inputSchema: {
       type: "object",
       properties: {

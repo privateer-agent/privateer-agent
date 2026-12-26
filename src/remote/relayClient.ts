@@ -18,6 +18,7 @@
 import { parseCopilotOpen } from "./copilotOpen.ts";
 import type { CopilotOpenRequest, CopilotOpenResult } from "../harbor/desktopLink.ts";
 import WebSocket from "ws";
+import { FILE_MAX_DEFAULT, FILE_STALL_MS, FILE_WINDOW, readFileMax } from "./fileLimits.ts";
 import { randomUUID } from "node:crypto";
 import { homeCollapsed } from "../util/homePath.ts";
 import { apiRequest, serverBaseUrl } from "../auth/privateer.ts";
@@ -462,7 +463,7 @@ const HANDSHAKE_TIMEOUT_MS = 15_000;
 // File-transfer ceilings for app→CLI attachments. The app enforces its own caps
 // before sending; these are a defensive backstop so a controller can't exhaust
 // memory with a lying `size` or a flood of concurrent transfers.
-const MAX_ATTACH_BYTES = 10 * 1024 * 1024; // 10 MB per file
+const MAX_ATTACH_BYTES = 10 * 1024 * 1024; // 10 MB per file, app→CLI only (CLI→app: fileLimits.ts)
 const MAX_INFLIGHT_ATTACH = 8; // simultaneous transfers
 // Base64 chars per file_chunk frame for agent→app sends (~135 KB decoded), kept
 // under the relay's 256 KB per-frame cap. Mirrors the app's CHUNK_CHARS.
@@ -581,6 +582,10 @@ export class RelayClient {
   // no controller is attached, so without this an unwatched turn writes its answer
   // into a socket nobody is reading. See hasController() and the `handle` note.
   private controllerHere = false;
+  // The largest file the app driving us takes, once it has said (fileLimits.ts).
+  private peerFileMax: number | undefined;
+  // Files going out to an app that confirms chunks: the last one it has, and who to wake.
+  private readonly outgoing = new Map<string, { got: number; wake?: () => void }>();
   // What the account's agents list says of us (sendState), told again on every connect.
   private waitingOn = false;
   private workingOn = false;
@@ -709,6 +714,7 @@ export class RelayClient {
     try { this.ws?.close(); } catch (_) { /* ignore */ }
     this.ws = null;
     this.controllerHere = false;
+    this.wakeOutgoing();
     this.syncHostPromptWatch();
   }
 
@@ -785,6 +791,7 @@ export class RelayClient {
         // A dead socket means no controller is reachable, whatever the last
         // attach/detach frame said. Re-learned on the next attach or inbound frame.
         this.controllerHere = false;
+        this.wakeOutgoing();
         this.syncHostPromptWatch();
         this.cb.onDisconnected?.();
         // A socket that never opened failed for a reason worth reporting; one that
@@ -984,6 +991,7 @@ export class RelayClient {
         // its signed ts strictly increasing, so two real sends never share one.
         if (typeof frame.text !== "string") break;
         if (this.inboundFrame("prompt", { text: frame.text }, frame, { strict: true }) === "refused") break;
+        this.peerFileMax = readFileMax((frame as { fileMax?: unknown }).fileMax);
         this.cb.onPrompt(frame.text, { receipts: (frame as { receipts?: unknown }).receipts === true });
         // Tell every attached app what was asked, the moment it is taken: a device
         // watching while another drives saw the answer stream in with no question
@@ -997,12 +1005,23 @@ export class RelayClient {
       case "turn_seen":
         this.cb.onTurnSeen?.();
         break;
+      case "file_got": {
+        const { id, seq } = frame as { id?: unknown; seq?: unknown };
+        const out = typeof id === "string" ? this.outgoing.get(id) : undefined;
+        if (!out || typeof seq !== "number" || !(seq > out.got)) break;
+        out.got = seq;
+        out.wake?.();
+        break;
+      }
       case "file_want":
       case "files_kept": {
         const ids = (frame as { ids?: unknown }).ids;
         if (!Array.isArray(ids)) break;
         const list = ids.filter((x): x is string => typeof x === "string").slice(0, 16);
-        if (frame.type === "file_want") this.cb.onFileWant?.(list);
+        if (frame.type === "file_want") {
+          this.peerFileMax = readFileMax((frame as { fileMax?: unknown }).fileMax);
+          this.cb.onFileWant?.(list);
+        }
         else this.cb.onFilesKept?.(list);
         break;
       }
@@ -1220,6 +1239,7 @@ export class RelayClient {
       // masquerade as "nobody is watching".
       case "controller_detached":
         this.controllerHere = false;
+        this.wakeOutgoing();
         this.syncHostPromptWatch();
         this.cb.onControllerDetached?.();
         break;
@@ -1711,8 +1731,9 @@ export class RelayClient {
 
   // ── agent → app file transfer (chunked) ─────────────────────────────────────
   // Reverse of the attach_* path: file_begin → file_chunk* → file_end, each frame
-  // under the relay's 256 KB cap. Fire-and-forget past the socket — the server
-  // drops frames when no controller is attached and there is no ack, so "ok" means
+  // under the relay's 256 KB cap. An app that said its limit confirms chunks and the send
+  // is paced by that (fileLimits.ts). For an older one it is fire-and-forget past the
+  // socket — the server drops frames when no controller is attached — so there "ok" means
   // "handed to an open socket", not "the app received it". The payload is base64
   // binary, so no redactSecrets (it would corrupt the bytes) — the caller decides
   // what's safe to send.
@@ -1724,22 +1745,63 @@ export class RelayClient {
     size: number;
   }): Promise<{ ok: boolean; reason?: string }> {
     if (!this.isConnected()) return { ok: false, reason: "relay socket not connected" };
-    if (file.size > MAX_ATTACH_BYTES) {
-      return { ok: false, reason: `exceeds the ${Math.round(MAX_ATTACH_BYTES / (1024 * 1024))} MB relay limit` };
+    if (file.size > this.maxFileBytes()) {
+      return { ok: false, reason: `exceeds the ${Math.floor(this.maxFileBytes() / (1024 * 1024))} MB this app takes` };
     }
     this.flushDeltas(); // land the file in order relative to buffered text
     const id = file.id ?? randomUUID();
-    this.rawSend({ type: "file_begin", id, name: file.name, mediaType: file.mediaType, size: file.size });
-    for (let off = 0, seq = 0; off < file.base64.length; off += FILE_CHUNK_CHARS, seq++) {
-      if (!this.isConnected()) return { ok: false, reason: "connection lost mid-transfer" };
-      this.rawSend({ type: "file_chunk", id, seq, data: file.base64.slice(off, off + FILE_CHUNK_CHARS) });
-      // Yield between frames of a multi-chunk file so a big send doesn't starve
-      // the event loop (ws buffers internally; no drain dance needed at ≤10 MB).
-      if (file.base64.length > FILE_CHUNK_CHARS) await new Promise((r) => setImmediate(r));
+    const ws = this.ws;
+    const paced = this.peerFileMax !== undefined;
+    // The same file asked for again (file_want after a reconnect) replaces this send: two
+    // sets of chunks under one id would be out of order, and the app drops both.
+    const out: { got: number; wake?: () => void } = { got: -1 };
+    this.outgoing.get(id)?.wake?.();
+    this.outgoing.set(id, out);
+    // A reconnect is a new socket: the app dropped its half of the file with the old one.
+    const lost = (): string | undefined =>
+      this.outgoing.get(id) !== out ? "the file was asked for again"
+        : this.ws !== ws || !this.isConnected() ? "connection lost mid-transfer"
+          : undefined;
+    try {
+      this.rawSend({ type: "file_begin", id, name: file.name, mediaType: file.mediaType, size: file.size, ...(paced ? { ack: true } : {}) });
+      for (let off = 0, seq = 0; off < file.base64.length; off += FILE_CHUNK_CHARS, seq++) {
+        while (paced && !lost() && seq - out.got > FILE_WINDOW) {
+          if (!this.controllerHere) return { ok: false, reason: "the app went away mid-transfer" };
+          if (!(await this.chunkConfirmed(out))) return { ok: false, reason: "the app stopped taking the file" };
+        }
+        const why = lost();
+        if (why) return { ok: false, reason: why };
+        this.rawSend({ type: "file_chunk", id, seq, data: file.base64.slice(off, off + FILE_CHUNK_CHARS) });
+        // Yield between frames of a multi-chunk file so a big send doesn't starve
+        // the event loop.
+        if (file.base64.length > FILE_CHUNK_CHARS) await new Promise((r) => setImmediate(r));
+      }
+      const why = lost();
+      if (why) return { ok: false, reason: why };
+      this.rawSend({ type: "file_end", id });
+      return { ok: true };
+    } finally {
+      if (this.outgoing.get(id) === out) this.outgoing.delete(id);
     }
-    if (!this.isConnected()) return { ok: false, reason: "connection lost mid-transfer" };
-    this.rawSend({ type: "file_end", id });
-    return { ok: true };
+  }
+
+  /** The largest file the app takes right now. */
+  maxFileBytes(): number {
+    return this.peerFileMax ?? FILE_MAX_DEFAULT;
+  }
+
+  /** Wait for the app to confirm another chunk (or for the send to be over). False: it went quiet. */
+  private chunkConfirmed(out: { got: number; wake?: () => void }): Promise<boolean> {
+    return new Promise((resolve) => {
+      const done = (ok: boolean) => { clearTimeout(timer); out.wake = undefined; resolve(ok); };
+      const timer = setTimeout(() => done(false), FILE_STALL_MS);
+      out.wake = () => done(true);
+    });
+  }
+
+  /** The link or the app is gone: sends waiting on it look again, and give up. */
+  private wakeOutgoing(): void {
+    for (const o of [...this.outgoing.values()]) o.wake?.();
   }
 
   /** The files held for the app (heldFiles.ts): it answers with `file_want`. */

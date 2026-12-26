@@ -199,6 +199,6 @@ test("held files are bounded, newest kept", () => {
   const h = new HeldFiles();
   for (let i = 0; i < 12; i++) h.hold({ id: `f${i}`, name: "n", mediaType: "m", base64: "", size: 1 });
   assert.equal(h.list().length, 8);
-  h.hold({ id: "big", name: "n", mediaType: "m", base64: "", size: 30 * 1024 * 1024 });
+  h.hold({ id: "big", name: "n", mediaType: "m", base64: "", size: 64 * 1024 * 1024 });
   assert.deepEqual(h.list().map((f) => f.id), ["big"]);
 });

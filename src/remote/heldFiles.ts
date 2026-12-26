@@ -12,7 +12,7 @@
 export interface HeldFile { id: string; name: string; mediaType: string; base64: string; size: number }
 
 const MAX_FILES = 8;
-const MAX_BYTES = 24 * 1024 * 1024;
+const MAX_BYTES = 64 * 1024 * 1024; // the largest file (fileLimits.ts) and a few small ones
 
 export class HeldFiles {
   private readonly files = new Map<string, HeldFile>();
