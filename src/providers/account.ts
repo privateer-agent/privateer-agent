@@ -24,6 +24,7 @@ import {
 } from "../auth/privateer.ts";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { globalDir } from "../config/paths.ts";
 import { canOpenBrowser, openInBrowser } from "../util/openBrowser.ts";
 import { installGzipRequestBodies } from "../util/gzipRequestBody.ts";
@@ -1246,11 +1247,7 @@ export async function armAccountCredential(
 ): Promise<boolean> {
   if (!hasCredentials()) return false;
   try {
-    // `modify` is the store's only write path: it hands us the current entry and
-    // takes the replacement back. We ignore the current one — a freshly minted
-    // child credential always supersedes whatever is on disk.
-    const cred = await accountCredential();
-    await (await piAuthStore()).modify("privateer", async () => ({ type: "oauth", ...cred }));
+    await persistAccountCredential(await accountCredential());
     return true;
   } catch (e) {
     // The account channel is NOT armed: a dead machine login (401 → credentials cleared
@@ -1278,8 +1275,18 @@ export async function armAccountCredential(
 // that property and made the store's only write path an async `modify`, so the poke
 // lives here now — one place that knows the shape, next to the ownership rules that
 // govern the same entry.
+//
+// Only when it differs from what is there. Every new chat arms the channel, usually with
+// the credential the last one saved, and a write takes auth.json's lock: a lock left by an
+// app that was killed mid-write holds up the next writer for 30 seconds. A different entry
+// (another terminal's, an older one) is always replaced: a freshly minted credential
+// supersedes whatever is on disk.
 export async function persistAccountCredential(creds: AccountCredential): Promise<void> {
-  await (await piAuthStore()).modify("privateer", async () => ({ type: "oauth", ...creds }));
+  const store = await piAuthStore();
+  const next = { type: "oauth", ...creds };
+  const saved = await store.read("privateer").catch(() => undefined);
+  if (isDeepStrictEqual(saved, next)) return;
+  await store.modify("privateer", async () => next);
 }
 
 // Drop Pi's PERSISTED account credential (the `privateer` entry in auth.json) — but
