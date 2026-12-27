@@ -52,7 +52,7 @@ import {
   type Display,
 } from "../computer/space.ts";
 import { ToolFocus, toolsUsed } from "../computer/focus.ts";
-import { AutopilotStopped, autopilotInstructions, MODE_NAMES, modeRule, type AppRequest, type AutopilotController, type AutopilotMode } from "../computer/autopilot.ts";
+import { ASK_RULE, ASSUME_RULE, AutopilotStopped, autopilotInstructions, MODE_NAMES, modeRule, type AppRequest, type AutopilotController, type AutopilotMode } from "../computer/autopilot.ts";
 import { assessAction, DECLARABLE_INTENTS, type TargetInfo } from "../computer/consequence.ts";
 import { FOLLOW_TYPE, FollowThrough } from "../computer/followThrough.ts";
 import { tipFor } from "../computer/knowhow.ts";
@@ -329,10 +329,17 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
   // or by a notice since. The person can change it from the bar mid-turn, and the
   // prompt is only rebuilt for the next message, so the next screen tool result says so.
   let toldMode: AutopilotMode | null = null;
+  /** …and "Ask fewer questions", which they can switch from the bar as well. */
+  let toldAssuming = false;
   const modeNotice = (): string | null => {
-    if (!autopilot?.isArmed() || toldMode === null || autopilot.mode === toldMode) return null;
+    if (!autopilot?.isArmed() || toldMode === null) return null;
+    const said: string[] = [];
+    if (autopilot.mode !== toldMode) said.push(`The user switched Copilot to ${MODE_NAMES[autopilot.mode]}. From now on: ${modeRule(autopilot.mode)}`);
     toldMode = autopilot.mode;
-    return `The user switched Copilot to ${MODE_NAMES[autopilot.mode]}. From now on: ${modeRule(autopilot.mode)}`;
+    const assuming = autopilot.assuming && autopilot.mode !== "teach";
+    if (assuming !== toldAssuming) said.push(assuming ? ASSUME_RULE : autopilot.assuming ? "" : ASK_RULE);
+    toldAssuming = assuming;
+    return said.filter(Boolean).join("\n") || null;
   };
   let watching = false;
   let wasArmed = false;
@@ -2009,7 +2016,7 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
       pi.on?.("agent_end", (event: any) => {
         abandon();
         if (!autopilot.isArmed()) return;
-        const more = pursuit.next(lastAssistant(event?.messages), autopilot.mode);
+        const more = pursuit.next(lastAssistant(event?.messages), autopilot.mode, autopilot.assuming);
         // Queued from here, Pi goes on in the same run (as engine/truncationRecovery.ts does).
         if (more) (pi as any).sendMessage?.({ customType: FOLLOW_TYPE, content: more, display: false }, { deliverAs: "followUp", triggerTurn: true });
       });
@@ -2021,6 +2028,7 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
         tools.set(autopilot.isArmed(), autopilot.isArmed() ? toolsUsed(ctx) : []);
         if (!autopilot.isArmed() || typeof event?.systemPrompt !== "string") return;
         toldMode = autopilot.mode;
+        toldAssuming = autopilot.assuming && autopilot.mode !== "teach";
         thinkFast(pi as any, true);
         // Only for something they said: a resend or a recovery note of ours has its screen already.
         const screen = event.messageType === "custom" ? undefined : await glanceInTime(ctx);
@@ -2030,7 +2038,7 @@ export function makeComputerTools(preview?: ComputerPreviewSink, autopilot?: Aut
         if (screen) leftover = undefined;
         return {
           // Pi's own manuals are about two thousand characters, and no help on screen.
-          systemPrompt: `${event.systemPrompt.replace(/\n*<docs>\n[^]*?<\/docs>/, "")}\n\n${autopilotInstructions(autopilot.mode, autopilot.startedFrom, !!screen, tools.sleeping)}`,
+          systemPrompt: `${event.systemPrompt.replace(/\n*<docs>\n[^]*?<\/docs>/, "")}\n\n${autopilotInstructions(autopilot.mode, autopilot.startedFrom, !!screen, tools.sleeping, autopilot.assuming)}`,
           ...(screen ? { message: { customType: GLANCE_TYPE, content: screen, display: false } } : {}),
         };
       });
