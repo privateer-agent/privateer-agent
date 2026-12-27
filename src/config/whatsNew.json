@@ -1,7 +1,11 @@
 {
   "$comment": "The banner's What's New list, newest first: the two to four things a returning user should notice, not a changelog. `reviewedFor` is the release this list was last looked at for. A release can't ship until it equals package.json's version (scripts/check-whats-new.mjs, run by `npm test` and by release.yml before anything builds), so every release, patches included, is a deliberate look at this list. If nothing new is worth a line, bumping `reviewedFor` alone is the answer. `since` is the release an entry arrived in. `cmd` is shown in the accent colour.",
-  "reviewedFor": "1.7.0",
+  "reviewedFor": "1.8.0",
   "items": [
+    {
+      "text": "Copilot can ask fewer questions: a switch in the desktop app has it make a sensible guess and finish. Approvals are unchanged",
+      "since": "1.8.0"
+    },
     {
       "text": "Copilot carries a request through to its end instead of stopping partway to ask. Approvals for paying, sending and deleting are unchanged",
       "since": "1.7.0"
@@ -12,10 +16,6 @@
     },
     {
       "text": "\"Verified\" now means this computer checked the hardware's own signature, for the address your prompts really go to",
-      "since": "1.6.0"
-    },
-    {
-      "text": "Copilot on Windows and Linux reads buttons, pages and tabs instead of working from pictures alone",
       "since": "1.6.0"
     }
   ]
