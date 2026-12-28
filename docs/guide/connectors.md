@@ -19,8 +19,8 @@ tools, gated like the built-ins.
 privateer mcp list       the same from the shell (also: login, logout, add, remove)
 ```
 
-`/connect` opens a catalog of 70 connectors (GitHub, GitLab, Slack, Notion, Linear, Atlassian,
-Sentry, Stripe, Asana, Supabase, Figma, Gmail, Google Drive, PostgreSQL, Playwright,
+`/connect` opens a catalog of 81 connectors (GitHub, GitLab, Slack, Notion, Linear, Atlassian,
+Sentry, Stripe, Supabase, Figma, Gmail, Google Drive, PostgreSQL, Playwright,
 Filesystem and more) plus a **Custom connector** for any stdio command or `https://` URL.
 New tools are live in the session you're already in. The app and desktop app edit the same
 config.
