@@ -27,6 +27,8 @@ import {
   Input,
   Spacer,
   Text,
+  getCapabilities,
+  hyperlink,
 } from "@earendil-works/pi-tui";
 import {
   makeMcpControl,
@@ -275,6 +277,9 @@ function buildCustomDraft(answers: Record<string, string>): McpDraft {
   return draft;
 }
 
+/** A long address, still clickable whole where it wraps, in terminals that have links. */
+const link = (url: string) => (getCapabilities().hyperlinks ? hyperlink(url, url) : url);
+
 // Expand a catalog entry into its wizard. needs:"none"/"oauth" produce zero steps —
 // the panel saves immediately and shows the note.
 //
@@ -284,6 +289,18 @@ function pendingFromCatalog(e: CatalogEntry, googleClientSaved = false): Pending
   const steps: Step[] = [];
   if (e.needs === "token" && !(googleClientSaved && isGoogleMcp(e.url))) {
     for (const key of promptOrder(e)) {
+      if (isGoogleMcp(e.url)) {
+        const id = key === GOOGLE_CLIENT_ID;
+        steps.push({
+          key: `env:${key}`,
+          prompt: id ? "Google client ID" : "Google client secret",
+          hint: id
+            ? `Google needs you to create your own keys, once. All the Google connectors share them.\n  1. Open ${link(e.credUrl!)}\n  2. Keep "Desktop app" and create the client.\n  3. Copy the client ID and paste it here.`
+            : "From the same page as the client ID.",
+          secret: !id,
+        });
+        continue;
+      }
       steps.push({
         key: `env:${key}`,
         prompt: `Paste your ${key}`,
@@ -369,7 +386,7 @@ function catalogRows(): CatalogRow[] {
     entry: e,
     label: e.label,
     blurb: e.blurb,
-    needsLabel: NEEDS_LABEL[e.needs] ?? "",
+    needsLabel: isGoogleMcp(e.url) ? "one-time Google setup" : NEEDS_LABEL[e.needs] ?? "",
   }));
   rows.push({
     label: "Custom…",

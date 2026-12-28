@@ -31,7 +31,7 @@ const GOOGLE = MCP_CATALOG.filter((e) => isGoogleMcp(e.url));
 const projection = () => JSON.parse(readFileSync(join(HOME, "agent", "mcp.json"), "utf8")).mcpServers;
 
 test("the catalog's Google entries are remote, need keys, and are never hosted", () => {
-  assert.deepEqual(GOOGLE.map((e) => e.id), ["gmail", "google-calendar", "google-drive", "google-docs"]);
+  assert.deepEqual(GOOGLE.map((e) => e.id), ["gmail", "google-calendar", "google-drive", "google-docs", "google-sheets", "google-slides"]);
   for (const e of GOOGLE) {
     assert.equal(hostedCapable(e), false);
     assert.equal(draftFromCatalog(e, { env: KEYS }).auth, "oauth");
@@ -204,4 +204,9 @@ test("a confirmation the server asks for mid-call reaches the person, and no ans
     server.closeAllConnections();
     server.close();
   }
+});
+
+test("Google's six connectors lead the catalog", () => {
+  assert.deepEqual(MCP_CATALOG.slice(0, 6).map((e) => e.id), GOOGLE.map((e) => e.id));
+  assert.equal(GOOGLE.length, 6);
 });

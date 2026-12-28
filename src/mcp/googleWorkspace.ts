@@ -32,6 +32,8 @@ const SCOPES: Record<string, string[]> = {
   ],
   "drivemcp.googleapis.com": ["drive.readonly", "drive.file"],
   "docsmcp.googleapis.com": ["documents"],
+  "sheetsmcp.googleapis.com": ["spreadsheets"],
+  "slidesmcp.googleapis.com": ["presentations"],
 };
 
 export const GOOGLE_CLIENT_ID = "GOOGLE_OAUTH_CLIENT_ID";

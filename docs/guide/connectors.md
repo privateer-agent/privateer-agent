@@ -28,16 +28,18 @@ config.
 > **Upgrading from 0.14?** OAuth connectors need signing in once more on the new MCP client.
 > Run `/mcp` and sign each one back in.
 
-## Google (Gmail, Calendar, Drive, Docs)
+## Google (Gmail, Calendar, Drive, Docs, Sheets, Slides)
 
 These use Google's own MCP servers. Google doesn't let apps register themselves, so you create
-the keys once, for your own account. One set of keys covers all four.
+the keys once, for your own account. One set of keys covers all six.
 
 1. Open [Google Cloud's Personal mode](https://console.cloud.google.com/auth/overview/personal?apis=ws,wsmcp,tasksmcp&clientType=desktop&isAgent=true).
    Keep the type as **Desktop app** and "Use this client for an AI-powered agent" on.
 2. Copy the client ID and client secret.
 3. In `/connect`, pick Gmail (or another) and paste both. The other Google connectors reuse them.
 4. Sign in: `/mcp login gmail`. Each connector has its own sign-in and asks only for its own access.
+
+Docs, Sheets and Slides open a file by its link. Add Drive as well to find files by name.
 
 Sending, replying to or forwarding an email, sharing a file, asking for access, replying to a
 comment and deleting an event **always ask you first**, even in bypass mode, and show what will

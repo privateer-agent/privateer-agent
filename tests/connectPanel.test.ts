@@ -64,6 +64,7 @@ const { default: privateerConnect } = await import("../extensions/privateer-conn
 // keystroke → mcpControl → mcp.json path with no terminal involved.
 interface Driver {
   send(...keys: string[]): void;
+  screen(width?: number): string;
   done: Promise<any>;
   notices: string[];
   reloads: number;
@@ -121,6 +122,7 @@ function openPanel(): Driver {
 
   return {
     send: (...keys: string[]) => keys.forEach((k) => panel.handleInput(k)),
+    screen: (width = 90) => panel.render(width).join("\n"),
     done,
     notices,
     reloads,
@@ -169,6 +171,27 @@ test("connect: a token wizard masks the secret and writes it to disk", async () 
     "ghp_livetoken",
     "arrow-key bytes must not corrupt the token",
   );
+});
+
+test("connect: Google is first, explains its keys in plain words, and asks for them once", async () => {
+  freshHome();
+  const d = openPanel();
+  d.send("a", ENTER); // the first row
+  assert.match(d.screen(), /Google client ID/);
+  assert.match(d.screen(), /1\. Open[\s\S]*https:\/\/console\.cloud\.google\.com/);
+  assert.doesNotMatch(d.screen(), /GOOGLE_OAUTH/);
+  d.send(paste("id.apps.googleusercontent.com"));
+  assert.match(d.screen(), /id\.apps\.googleusercontent\.com/);
+  d.send(ENTER, paste("s3cret-value"));
+  assert.match(d.screen(), /Google client secret/);
+  assert.doesNotMatch(d.screen(), /s3cret-value/);
+  d.send(ENTER);
+  d.send("a", ..."sheets", ENTER); // saved outright with the same keys
+  d.send(ESC);
+  await d.done;
+  const { gmail, "google-sheets": sheets } = readProj().mcpServers;
+  assert.equal(gmail.oauth.clientId, "id.apps.googleusercontent.com");
+  assert.equal(sheets.oauth.clientSecret, "s3cret-value");
 });
 
 test("connect: a pasted token lands in the masked field", async () => {
