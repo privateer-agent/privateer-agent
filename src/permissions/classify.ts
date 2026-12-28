@@ -5,6 +5,7 @@ import { resolveAgent } from "../external/catalog.ts";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { isProtectedPath, isCredentialStorePath } from "./protected.ts";
+import { googleApproval } from "../mcp/googleWorkspace.ts";
 import type { PermissionRequest } from "./gate.ts";
 
 // NEW glue for the Pi rewrite. In 0.2 each tool built its own PermissionRequest
@@ -336,6 +337,9 @@ export function classifyToolCall(
     const sep = rest.indexOf("__");
     const server = sep > 0 ? rest.slice(0, sep) : "a connector";
     const tool = sep > 0 ? rest.slice(sep + 2) : rest;
+    // Sending mail, sharing files, deleting events: a person decides each one, in any mode.
+    const google = googleApproval(server, tool, obj);
+    if (google) return { tool: toolName, kind: "bash", ...google, alwaysAsk: true };
     return { tool: toolName, kind: "bash", title: `Run ${tool} on ${server}`, detail: safeJson(obj) };
   }
 

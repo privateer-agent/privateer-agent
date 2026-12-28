@@ -86,6 +86,12 @@ export function hostedCapable(e: CatalogEntry): boolean {
   return e.transport === "http" && e.oauth === true;
 }
 
+// Google Cloud's "Personal mode": creates a Desktop app client for the user's own account
+// and turns on the Workspace APIs, with no app review.
+const GOOGLE_CLIENT_URL =
+  "https://console.cloud.google.com/auth/overview/personal?apis=ws,wsmcp,tasksmcp&clientType=desktop&isAgent=true";
+const GOOGLE_GUIDE_URL = "https://developers.google.com/workspace/guides/configure-mcp-servers";
+
 export const MCP_CATALOG: CatalogEntry[] = [
   {
     id: "github",
@@ -759,61 +765,68 @@ export const MCP_CATALOG: CatalogEntry[] = [
     fill: "FIGMA_API_KEY",
     credUrl: "https://www.figma.com/developers/api#access-tokens",
   },
-  // ── Google Workspace (needs a Google Cloud OAuth client, then browser sign-in) ─
-  // One server (workspace-mcp) scoped per service via --tools. Runs on uv (uvx),
-  // not npx. Create an OAuth client in Google Cloud once and paste its ID + secret;
-  // the first request opens Google's consent screen on THIS machine.
+  // ── Google Workspace (the user's own OAuth client, then browser sign-in) ────────
+  // Google's own MCP servers. See googleWorkspace.ts for why they need a client id and
+  // secret. `hosted: false`: the secret would have to rest on a hosted agent. One client serves all of them.
   {
     id: "gmail",
     name: "gmail",
     label: "Gmail",
-    blurb: "Read, search, and send email. Google sign-in.",
-    transport: "stdio",
-    command: "uvx",
-    args: ["workspace-mcp", "--tools", "gmail"],
+    blurb: "Read, search, draft, and send email. Google sign-in.",
+    transport: "http",
+    url: "https://gmailmcp.googleapis.com/mcp/v1",
     env: { GOOGLE_OAUTH_CLIENT_ID: "", GOOGLE_OAUTH_CLIENT_SECRET: "" },
+    oauth: true,
+    hosted: false,
     needs: "token",
     fill: "GOOGLE_OAUTH_CLIENT_ID",
-    credUrl: "https://console.cloud.google.com/apis/credentials",
+    credUrl: GOOGLE_CLIENT_URL,
+    docsUrl: GOOGLE_GUIDE_URL,
   },
   {
     id: "google-calendar",
     name: "google-calendar",
     label: "Google Calendar",
     blurb: "Events and scheduling. Google sign-in.",
-    transport: "stdio",
-    command: "uvx",
-    args: ["workspace-mcp", "--tools", "calendar"],
+    transport: "http",
+    url: "https://calendarmcp.googleapis.com/mcp/v1",
     env: { GOOGLE_OAUTH_CLIENT_ID: "", GOOGLE_OAUTH_CLIENT_SECRET: "" },
+    oauth: true,
+    hosted: false,
     needs: "token",
     fill: "GOOGLE_OAUTH_CLIENT_ID",
-    credUrl: "https://console.cloud.google.com/apis/credentials",
+    credUrl: GOOGLE_CLIENT_URL,
+    docsUrl: GOOGLE_GUIDE_URL,
   },
   {
     id: "google-drive",
     name: "google-drive",
     label: "Google Drive",
     blurb: "Files and folders in your Drive. Google sign-in.",
-    transport: "stdio",
-    command: "uvx",
-    args: ["workspace-mcp", "--tools", "drive"],
+    transport: "http",
+    url: "https://drivemcp.googleapis.com/mcp/v1",
     env: { GOOGLE_OAUTH_CLIENT_ID: "", GOOGLE_OAUTH_CLIENT_SECRET: "" },
+    oauth: true,
+    hosted: false,
     needs: "token",
     fill: "GOOGLE_OAUTH_CLIENT_ID",
-    credUrl: "https://console.cloud.google.com/apis/credentials",
+    credUrl: GOOGLE_CLIENT_URL,
+    docsUrl: GOOGLE_GUIDE_URL,
   },
   {
     id: "google-docs",
     name: "google-docs",
     label: "Google Docs",
     blurb: "Read and edit your documents. Google sign-in.",
-    transport: "stdio",
-    command: "uvx",
-    args: ["workspace-mcp", "--tools", "docs"],
+    transport: "http",
+    url: "https://docsmcp.googleapis.com/mcp/v1",
     env: { GOOGLE_OAUTH_CLIENT_ID: "", GOOGLE_OAUTH_CLIENT_SECRET: "" },
+    oauth: true,
+    hosted: false,
     needs: "token",
     fill: "GOOGLE_OAUTH_CLIENT_ID",
-    credUrl: "https://console.cloud.google.com/apis/credentials",
+    credUrl: GOOGLE_CLIENT_URL,
+    docsUrl: GOOGLE_GUIDE_URL,
   },
   {
     id: "sequential-thinking",

@@ -28,6 +28,25 @@ config.
 > **Upgrading from 0.14?** OAuth connectors need signing in once more on the new MCP client.
 > Run `/mcp` and sign each one back in.
 
+## Google (Gmail, Calendar, Drive, Docs)
+
+These use Google's own MCP servers. Google doesn't let apps register themselves, so you create
+the keys once, for your own account. One set of keys covers all four.
+
+1. Open [Google Cloud's Personal mode](https://console.cloud.google.com/auth/overview/personal?apis=ws,wsmcp,tasksmcp&clientType=desktop&isAgent=true).
+   Keep the type as **Desktop app** and "Use this client for an AI-powered agent" on.
+2. Copy the client ID and client secret.
+3. In `/connect`, pick Gmail (or another) and paste both. The other Google connectors reuse them.
+4. Sign in: `/mcp login gmail`. Each connector has its own sign-in and asks only for its own access.
+
+Sending, replying to or forwarding an email, sharing a file, asking for access, replying to a
+comment and deleting an event **always ask you first**, even in bypass mode, and show what will
+be sent. A routine with nobody there to ask can't do them. Only `--no-quarter` (and the app's
+no quarter switch) turns that off.
+
+A Google connector added in 1.8 or earlier runs a local program instead (`uvx workspace-mcp`)
+and keeps working. To switch, remove it and add it again.
+
 ## Config files
 
 ```

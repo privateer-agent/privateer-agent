@@ -141,7 +141,7 @@ test("catalog: hostedCapable admits exactly the remote OAuth connectors", () => 
     assert.deepEqual(Object.keys(e.env ?? {}), [], `${e.id} needs a stored credential`);
   }
   for (const e of MCP_CATALOG.filter((x) => !hostedCapable(x))) {
-    assert.ok(e.transport === "stdio" || e.oauth !== true, `${e.id} was excluded for no reason`);
+    assert.ok(e.transport === "stdio" || e.oauth !== true || Object.keys(e.env ?? {}).length > 0, `${e.id} was excluded for no reason`);
   }
 });
 

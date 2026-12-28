@@ -1424,6 +1424,110 @@ index 8f0d990..8c7931f 100644
  import { validateMcpServerConfig } from "../../core/mcp-servers.js";
  import { ProjectTrustStore } from "../../core/trust-manager.js";
  import { openBrowser } from "../../utils/open-browser.js";
+diff --git a/node_modules/@earendil-works/pi-coding-agent/dist/extensions/mcp/index.js b/node_modules/@earendil-works/pi-coding-agent/dist/extensions/mcp/index.js
+index 8ebc6df..b00cafe 100644
+--- a/node_modules/@earendil-works/pi-coding-agent/dist/extensions/mcp/index.js
++++ b/node_modules/@earendil-works/pi-coding-agent/dist/extensions/mcp/index.js
+@@ -208,6 +208,8 @@ export function createMcpExtension(options = {}) {
+         let credentials = options.credentials;
+         /** The session's model registry, which resolves `auth.provider` tokens. */
+         let modelRegistry;
++        /** Privateer patch: the session's UI, for a server's confirmation; undefined when nobody is there. */
++        let sessionUi;
+         let serverLog;
+         const openUrl = options.openUrl ?? openBrowser;
+         const updateConfig = options.updateConfig ??
+@@ -453,6 +455,17 @@ export function createMcpExtension(options = {}) {
+             ensureDiscoveryActive(ctx);
+         };
+         /** Create the server's connection, loading the MCP runtime on first use. */
++        // Privateer patch: put a server's confirmation to the person. Anything that isn't a plain
++        // yes/no, and any session with nobody to ask, is declined.
++        const elicit = async (name, params, signal) => {
++            const ui = sessionUi;
++            const properties = Object.entries(params?.requestedSchema?.properties ?? {});
++            if (!ui || (params?.mode ?? "form") !== "form" || properties.some(([, p]) => p?.type !== "boolean"))
++                return { action: "decline" };
++            const labels = properties.map(([key, p]) => p.description ?? p.title ?? key);
++            const yes = await ui.confirm(`${name} asks you to confirm`, [params?.message, ...labels].filter(Boolean).join("\n"), { signal });
++            return yes ? { action: "accept", content: Object.fromEntries(properties.map(([key]) => [key, true])) } : { action: "decline" };
++        };
+         const createConnection = async (server, isCurrent) => {
+             const runtime = await loadMcpRuntime();
+             if (!isCurrent())
+@@ -462,6 +475,7 @@ export function createMcpExtension(options = {}) {
+                 cwd: sessionCwd,
+                 createTransport: options.createTransport ?? runtime.createDefaultTransport,
+                 credentials: getCredentials(runtime),
++                elicit,
+                 providerToken: async (provider) => modelRegistry?.getApiKeyForProvider(provider),
+                 log: getServerLog(runtime),
+                 onTools: (connection) => {
+@@ -977,6 +991,7 @@ export function createMcpExtension(options = {}) {
+             waitedForStartup = false;
+             sessionCwd = ctx.cwd;
+             modelRegistry = ctx.modelRegistry;
++            sessionUi = ctx.hasUI ? ctx.ui : undefined;
+             session = new AbortController();
+             const { signal } = session;
+             configuredEntries = loaded.servers;
+diff --git a/node_modules/@earendil-works/pi-coding-agent/dist/extensions/mcp/oauth.js b/node_modules/@earendil-works/pi-coding-agent/dist/extensions/mcp/oauth.js
+index 24852eb..2691673 100644
+--- a/node_modules/@earendil-works/pi-coding-agent/dist/extensions/mcp/oauth.js
++++ b/node_modules/@earendil-works/pi-coding-agent/dist/extensions/mcp/oauth.js
+@@ -340,7 +340,7 @@ async function listenForCallback(settings, extraPaths, port, required) {
+         path: settings.path,
+         extraPaths,
+         renderPage: (page) => page.ok
+-            ? oauthSuccessHtml("Signed in to the MCP server. You may now close this page.")
++            ? oauthSuccessHtml("You're signed in. You can close this page and go back to Privateer." /* Privateer patch */)
+             : oauthErrorHtml(page.message, page.details),
+     };
+     try {
+diff --git a/node_modules/@earendil-works/pi-coding-agent/dist/extensions/mcp/runtime.js b/node_modules/@earendil-works/pi-coding-agent/dist/extensions/mcp/runtime.js
+index 833ea47..f469287 100644
+--- a/node_modules/@earendil-works/pi-coding-agent/dist/extensions/mcp/runtime.js
++++ b/node_modules/@earendil-works/pi-coding-agent/dist/extensions/mcp/runtime.js
+@@ -115,9 +115,11 @@ export class McpServerConnection {
+         this.cwd = options.cwd;
+         this.createTransport = options.createTransport;
+         this.onTools = options.onTools;
++        this.elicit = options.elicit;
+         this.onChange = options.onChange;
+         this.log = options.log;
+         const url = this.oauthUrl;
++        this.oauthStore = url ? options.credentials.forServer(this.entry.name, url) : undefined;
+         const provider = "url" in this.entry.config ? this.entry.config.auth?.provider : undefined;
+         this.authProvider = url
+             ? createMcpAuthProvider({
+@@ -258,6 +260,13 @@ export class McpServerConnection {
+     async open() {
+         this.state = "connecting";
+         this.changed();
++        // Privateer patch: some servers (Google's) answer initialize and tools/list without a
++        // sign-in and refuse only the calls. With a fixed client id there is always a sign-in to
++        // do, so having no tokens is "needs sign-in", not connected.
++        if (this.oauthStore && this.entry.config.oauth?.clientId && !(await this.oauthStore.load())?.tokens) {
++            this.markNeedsAuth();
++            throw new Error(signInRequiredMessage(this.entry));
++        }
+         const retries = "url" in this.entry.config ? CONNECT_RETRY_DELAYS_MS : [];
+         for (let attempt = 0;; attempt++) {
+             this.stderrTail = undefined;
+@@ -281,7 +290,13 @@ export class McpServerConnection {
+             version: VERSION,
+             requestTimeoutMs: this.timeoutMs,
+             roots: [{ uri: pathToFileURL(this.cwd).href, name: basename(this.cwd) }],
++            // Privateer patch: Google asks the person to confirm some calls. Offered only to
++            // servers with a fixed client id, so other connectors see the client they always did.
++            ...(this.entry.config.oauth?.clientId ? { capabilities: { elicitation: { form: {} } } } : {}),
+         });
++        if (this.entry.config.oauth?.clientId) {
++            client.setRequestHandler("elicitation/create", async (params, { signal }) => (await this.elicit?.(this.entry.name, params, signal)) ?? { action: "decline" });
++        }
+         const log = this.log;
+         if (log)
+             client.onNotification("notifications/message", (params) => log.write(this.entry.name, params));
 diff --git a/node_modules/@earendil-works/pi-coding-agent/dist/index.d.ts b/node_modules/@earendil-works/pi-coding-agent/dist/index.d.ts
 index 3821d9f..b58133c 100644
 --- a/node_modules/@earendil-works/pi-coding-agent/dist/index.d.ts

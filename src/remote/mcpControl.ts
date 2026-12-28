@@ -39,6 +39,7 @@ import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { agentDir } from "../config/paths.ts";
 import { writeFileAtomic } from "../util/atomicWrite.ts";
+import { GOOGLE_CLIENT_ID, googleOAuth, isGoogleMcp, savedGoogleClient } from "../mcp/googleWorkspace.ts";
 
 export type McpTransport = "stdio" | "http";
 
@@ -299,6 +300,13 @@ export function toPiServerEntry(e: SourceEntry): Record<string, unknown> {
       else if (e.bearerTokenEnv && ENV_NAME.test(e.bearerTokenEnv)) headers.Authorization = `Bearer \${${e.bearerTokenEnv}}`;
     }
     if (Object.keys(headers).length > 0) std.headers = headers;
+    // Google's servers: the user's own OAuth client, as Pi's `oauth` config.
+    const google = authOf(e, transport) === "oauth" ? googleOAuth(e) : undefined;
+    if (google) {
+      std.oauth = google.clientSecret
+        ? { ...google, clientSecret: toPiConfigValue(google.clientSecret) }
+        : google;
+    }
   }
   return std;
 }
@@ -506,6 +514,13 @@ export function makeMcpControl(opts?: {
         const merged = mergeSecrets(prev.env, draft.env);
         if (merged) entry.env = merged;
         else delete entry.env;
+      }
+
+      // One Google OAuth client serves every Google connector: reuse the saved one when
+      // this entry has none of its own.
+      if (transport === "http" && isGoogleMcp(entry.url) && !entry.env?.[GOOGLE_CLIENT_ID]) {
+        const shared = savedGoogleClient(Object.values(src.servers));
+        if (shared) entry.env = { ...entry.env, ...shared };
       }
 
       // A brand-new server comes up enabled; an edit preserves the prior flag.

@@ -41,6 +41,7 @@ import {
   promptOrder,
   type CatalogEntry,
 } from "../src/mcp/catalog.ts";
+import { GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, isGoogleMcp } from "../src/mcp/googleWorkspace.ts";
 import { isHosted } from "../src/config/hosted.ts";
 
 // Minimal views of Pi's theme + TUI handle, mirroring privateer-models.ts — enough to
@@ -276,17 +277,21 @@ function buildCustomDraft(answers: Record<string, string>): McpDraft {
 
 // Expand a catalog entry into its wizard. needs:"none"/"oauth" produce zero steps —
 // the panel saves immediately and shows the note.
-function pendingFromCatalog(e: CatalogEntry): Pending {
+//
+// `googleClientSaved`: another Google connector already holds the user's OAuth client,
+// which mcpControl.save() reuses, so there is nothing left to ask for.
+function pendingFromCatalog(e: CatalogEntry, googleClientSaved = false): Pending {
   const steps: Step[] = [];
-  if (e.needs === "token") {
+  if (e.needs === "token" && !(googleClientSaved && isGoogleMcp(e.url))) {
     for (const key of promptOrder(e)) {
       steps.push({
         key: `env:${key}`,
         prompt: `Paste your ${key}`,
         hint: e.credUrl ? `Get one at ${e.credUrl}` : undefined,
         secret: true,
-        // Only the primary credential is required; the rest can be filled later.
-        optional: key !== e.fill,
+        // Only the primary credential is required; the rest can be filled later. Except an
+        // OAuth client's id and secret, which are useless apart.
+        optional: key !== e.fill && !e.oauth,
       });
     }
   } else if (e.needs === "path" && e.fill) {
@@ -323,7 +328,7 @@ function pendingFromCatalog(e: CatalogEntry): Pending {
       return draftFromCatalog(e, { env, fill: answers.fill, url: answers.url });
     },
     note:
-      e.needs === "oauth"
+      e.oauth
         ? `Authorize it in a browser on THIS machine: /mcp login ${e.name}`
         : e.localHttp
           // Not a warning — a localHttp connector is correct the moment it saves. But
@@ -505,12 +510,12 @@ class ConnectPanel extends Container {
   // that was never authorized fails only at call time otherwise.
   private statusOf(s: RemoteMcpServer): string {
     const t = this.theme;
+    const missing = s.envKeys.filter((k) => !s.secretsSet.includes(k));
+    if (missing.length > 0) return t.fg("warning", `⚠ needs ${missing.join(", ")}`);
     if (s.transport === "http" && s.oauth) {
       return t.fg("warning", `⚠ authorize: /mcp login ${s.name}`);
     }
     if (s.envKeys.length > 0) {
-      const missing = s.envKeys.filter((k) => !s.secretsSet.includes(k));
-      if (missing.length > 0) return t.fg("warning", `⚠ needs ${missing.join(", ")}`);
       return t.fg("success", "⚿ credentials set");
     }
     return t.fg("muted", s.argsPreview ?? s.url ?? "");
@@ -647,7 +652,12 @@ class ConnectPanel extends Container {
     const row = this.filtered[this.catalogIndex];
     if (!row) return;
     const pending = row.entry
-      ? pendingFromCatalog(row.entry)
+      ? pendingFromCatalog(
+          row.entry,
+          this.servers.some(
+            (s) => isGoogleMcp(s.url) && [GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET].every((k) => s.secretsSet.includes(k)),
+          ),
+        )
       : {
           title: "Custom connector",
           steps: customSteps(),
