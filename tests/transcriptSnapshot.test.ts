@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { transcriptSnapshot, pickSnapshotEntries, markAgentPrompts } from "../src/remote/transcriptSnapshot.ts";
+import { transcriptSnapshot, pickSnapshotEntries, markAgentPrompts, clipPrompt } from "../src/remote/transcriptSnapshot.ts";
 import type { SnapshotEntry } from "../src/remote/transcriptSnapshot.ts";
 
 // What a reattaching app is sent instead of a lone "connected" notice: the session's
@@ -37,14 +37,38 @@ test("a call with no result yet stays running; an error result is an error", () 
   assert.equal(out[1].tool?.running, true);
 });
 
-test("a compaction drops what came before it; blank and redacted text is skipped", () => {
+test("a compaction keeps what came before it; blank and redacted text is skipped", () => {
   const out = transcriptSnapshot([
     msg({ role: "user", content: "old" }),
     { type: "compaction", summary: "…" },
     msg({ role: "user", content: [{ type: "text", text: "  " }] }),
     msg({ role: "assistant", content: [{ type: "thinking", thinking: "x", redacted: true }, { type: "text", text: "new" }] }),
   ]);
-  assert.deepEqual(out.map((e) => e.kind), ["notice", "assistant"]);
+  assert.deepEqual(out.map((e) => e.kind), ["you", "notice", "assistant"]);
+});
+
+test("a message sent with a file is recorded as the person wrote it", async () => {
+  const { attachmentsForPrompt } = await import("../src/util/attachmentPrompt.ts");
+  const { note } = await attachmentsForPrompt([{ n: 1, name: "a.pdf", mediaType: "application/pdf", path: "/nope" } as any]);
+  assert.ok(note);
+  assert.equal(transcriptSnapshot([msg({ role: "user", content: "read this" + note })])[0].text, "read this");
+  const own = "what does [Files attached from the app: #1] mean?";
+  assert.equal(transcriptSnapshot([msg({ role: "user", content: own })])[0].text, own);
+});
+
+test("the message being written is part of the transcript, its tool calls are not", () => {
+  const branch = [msg({ role: "user", content: "write a poem" })];
+  const writing = { role: "assistant", content: [{ type: "text", text: "Roses are" }, { type: "toolCall", id: "t", name: "bash", arguments: {} }] };
+  assert.deepEqual(transcriptSnapshot(branch, writing), [{ kind: "you", text: "write a poem" }, { kind: "assistant", text: "Roses are" }]);
+  // Saved already, and not cleared yet: once.
+  assert.equal(transcriptSnapshot([...branch, msg(writing)], writing).filter((e) => e.kind === "assistant").length, 1);
+});
+
+test("a long prompt keeps its end, where the person's own words are", () => {
+  const cut = clipPrompt("recap ".repeat(2000) + "The new message: fix the build", 4000);
+  assert.ok(cut.length < 4100);
+  assert.ok(cut.startsWith("recap") && cut.endsWith("The new message: fix the build"));
+  assert.equal(clipPrompt("short", 4000), "short");
 });
 
 test("a failed model call leaves its error in the transcript", () => {

@@ -9,6 +9,8 @@
 //
 // Pure (no Pi import) so it can be tested against plain entry objects.
 
+import { withoutAttachmentNote } from "../util/attachmentPrompt.ts";
+
 export interface SnapshotTool {
   id: string;
   name: string;
@@ -32,6 +34,16 @@ export interface SnapshotEntry {
   // agent cut the person's own question off from its answer, and the chat said it
   // "finished without writing a reply" while the work went on (2026-12-17).
   midTurn?: boolean;
+}
+
+/**
+ * A prompt cut to `max`, keeping both ends. The person's own words are at the END of one
+ * that carries a recap of the chat so far, so a cut that kept only the head lost them.
+ */
+export function clipPrompt(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const head = Math.floor(max / 4);
+  return `${text.slice(0, head)}\n… (${text.length - max} more chars) …\n${text.slice(text.length - (max - head))}`;
 }
 
 // How much of a tool's output a tool entry's `text` line repeats (the whole is on `tool`).
@@ -59,8 +71,14 @@ function partsText(content: unknown): string {
  * first. Tool calls are paired with their results by id into one entry, the way the
  * live feed settles a card in place. Entries that carry nothing a reader would see
  * (model/thinking-level changes, labels, custom state) are skipped.
+ *
+ * `writing` is the message the model is in the middle of (agent.state.streamingMessage).
+ * Pi puts a message in the session only once it is complete, so a device that came back
+ * during a long answer got everything but the answer, then its live tail: the chat kept a
+ * reply that began mid-sentence. Its tool calls are left out: they are still being
+ * written, and each is announced on its own when it runs.
  */
-export function transcriptSnapshot(entries: readonly any[]): SnapshotEntry[] {
+export function transcriptSnapshot(entries: readonly any[], writing?: any): SnapshotEntry[] {
   const out: SnapshotEntry[] = [];
   const toolAt = new Map<string, number>();
   // The model still owed an answer (the last message was a prompt, a tool's result, or
@@ -68,8 +86,9 @@ export function transcriptSnapshot(entries: readonly any[]): SnapshotEntry[] {
   let midTurn = false;
   for (const e of entries) {
     if (e?.type === "compaction") {
-      out.length = 0; // what came before is no longer the conversation the agent has
-      toolAt.clear();
+      // The MODEL now works from a summary of what came before, but the person's
+      // conversation did not change. Dropping it here left a device that came back with
+      // the last few lines of a long session, and its chat unable to find its place.
       out.push({ kind: "notice", text: "Earlier conversation was compacted." });
       continue;
     }
@@ -77,7 +96,7 @@ export function transcriptSnapshot(entries: readonly any[]): SnapshotEntry[] {
     const m = e.message;
     switch (m?.role) {
       case "user": {
-        const text = partsText(m.content).trim();
+        const text = withoutAttachmentNote(partsText(m.content)).trim();
         if (text) out.push({ kind: "you", text, ...(midTurn ? { midTurn: true } : {}) });
         midTurn = true;
         break;
@@ -108,7 +127,7 @@ export function transcriptSnapshot(entries: readonly any[]): SnapshotEntry[] {
         midTurn = m.details?.ended !== true;
         const at = toolAt.get(String(m.toolCallId));
         const text = partsText(m.content);
-        if (at === undefined) break; // a result whose call was compacted away
+        if (at === undefined) break; // a result whose call isn't on this branch
         const entry = out[at];
         const tool = { ...entry.tool!, running: false };
         if (m.isError) tool.error = text;
@@ -121,7 +140,22 @@ export function transcriptSnapshot(entries: readonly any[]): SnapshotEntry[] {
       }
     }
   }
+  if (writing?.role === "assistant" && !entries.some((e) => e?.message === writing)) {
+    for (const p of Array.isArray(writing.content) ? writing.content : []) {
+      if (p?.type === "text" && String(p.text ?? "").trim()) out.push({ kind: "assistant", text: String(p.text) });
+      else if (p?.type === "thinking" && !p.redacted && String(p.thinking ?? "").trim()) out.push({ kind: "reasoning", text: String(p.thinking) });
+    }
+  }
   return out;
+}
+
+/** The transcript of a Pi session as it stands this moment; empty before there is one. */
+export function sessionSnapshot(session: any): SnapshotEntry[] {
+  try {
+    return transcriptSnapshot(session?.sessionManager?.getBranch?.() ?? [], session?.agent?.state?.streamingMessage);
+  } catch {
+    return [];
+  }
 }
 
 /**

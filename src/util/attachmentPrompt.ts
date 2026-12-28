@@ -39,6 +39,15 @@ export interface AttachmentPrompt {
   images: MentionImage[];
 }
 
+/** The prompt as the person wrote it: the text without the note above. The app matches a
+ *  chat to a transcript by its last message, and the note made a message sent with a file
+ *  one it had never seen, so nothing said after it was ever added to the chat. */
+export function withoutAttachmentNote(text: string): string {
+  const at = text.lastIndexOf("\n\n[Files attached from the app: #");
+  if (at < 0 || !text.trimEnd().endsWith("Use the save_attachment tool with the ref number to write one to disk.]")) return text;
+  return text.slice(0, at);
+}
+
 export async function attachmentsForPrompt(
   files: readonly Pick<StoredAttachment, "n" | "name" | "mediaType" | "path">[],
   opts: { steer?: boolean } = {},

@@ -17,13 +17,13 @@
 // Pure (no relay import) so it can be tested against plain events.
 
 import type { EngineEvent } from "../engine/events.ts";
-import type { SnapshotEntry } from "../remote/transcriptSnapshot.ts";
+import { clipPrompt, type SnapshotEntry } from "../remote/transcriptSnapshot.ts";
 
 // The conversation (`you`, `assistant`) and the detail (tools, reasoning, notices) are
 // evicted separately, oldest first; detail goes long before the conversation does.
 const MAX_TALK = 400;
 const MAX_DETAIL = 200;
-const MAX_TEXT = 8000;
+const MAX_TEXT = 24_000; // what a snapshot carries at most (relayClient SNAPSHOT_TALK_MAX)
 const MAX_TOOL_TEXT = 2000;
 const STOPPED = "Stopped before it finished.";
 
@@ -55,7 +55,7 @@ export class ExternalTranscript {
   addPrompt(text: string, from?: "agent", midTurn = false): void {
     const t = text.trim();
     if (!t) return;
-    this.push({ kind: "you", text: clip(t, MAX_TEXT), ...(from ? { from } : {}), ...(midTurn ? { midTurn: true } : {}) });
+    this.push({ kind: "you", text: clipPrompt(t, MAX_TEXT), ...(from ? { from } : {}), ...(midTurn ? { midTurn: true } : {}) });
   }
 
   /** Something the session said that isn't the agent's own output. */

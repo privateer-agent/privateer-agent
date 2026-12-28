@@ -27,7 +27,7 @@ import { RelayClient, type TaskSpec } from "./relayClient.ts";
 import { expandSpawnCwd } from "./folderBrowse.ts";
 import { MAX_UNWATCHED_TURN_MS, SpawnLifetime } from "./spawnLifetime.ts";
 import { RemoteBridge } from "./remoteBridge.ts";
-import { markAgentPrompts, transcriptSnapshot, type SnapshotEntry } from "./transcriptSnapshot.ts";
+import { markAgentPrompts, sessionSnapshot } from "./transcriptSnapshot.ts";
 import { AttachmentStore, type StoredAttachment } from "../util/attachmentStore.ts";
 import { attachmentsForPrompt } from "../util/attachmentPrompt.ts";
 import type { MentionImage } from "../util/fileMentions.ts";
@@ -282,8 +282,7 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
       askTrust();
       // The session's transcript, so an app back from sleep catches up (transcriptSnapshot.ts).
       {
-        let entries: SnapshotEntry[] = [];
-        try { entries = markAgentPrompts(transcriptSnapshot(session?.sessionManager?.getBranch?.() ?? []), fromAgent); } catch { /* no session yet */ }
+        const entries = markAgentPrompts(sessionSnapshot(session), fromAgent);
         relay?.sendSnapshot(entries, { full: entries.length > 0, running: turnActive });
       }
       // cwd rides along here (and nowhere else — see RelayClient.sendContext): this
@@ -306,8 +305,7 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
     onControllerDetached: () => lifetime.detached(),
     onRelayReconnected: () => {
       lifetime.presenceUnknown();
-      let entries: SnapshotEntry[] = [];
-      try { entries = markAgentPrompts(transcriptSnapshot(session?.sessionManager?.getBranch?.() ?? []), fromAgent); } catch { /* no session yet */ }
+      const entries = markAgentPrompts(sessionSnapshot(session), fromAgent);
       relay?.sendSnapshot(entries, { full: entries.length > 0, running: turnActive });
       relay?.sendContext({ model: modelSpec, cwd, version: agentVersion(), keepsRunning: true });
     },

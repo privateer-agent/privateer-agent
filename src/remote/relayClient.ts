@@ -30,7 +30,7 @@ import { privacyDisabled } from "../config/privacyDisabled.ts";
 import { authorizeControl } from "./controlAuth.ts";
 import { appSignsFrames, loadAccountSignKey, loadAccountSignPqKey, markAppSignsFrames, pinAccountSignPqKey } from "../crypto/accountTrust.ts";
 import { accountPqPinMessage, verifyMlDsa } from "../crypto/accountVerify.ts";
-import { pickSnapshotEntries, type SnapshotTool } from "./transcriptSnapshot.ts";
+import { clipPrompt, pickSnapshotEntries, type SnapshotTool } from "./transcriptSnapshot.ts";
 import { CARGO_CHUNK_CHARS, type CargoSaveRequest, type CargoSaveResult } from "./cargoSave.ts";
 import {
   LIBRARY_CHUNK_CHARS,
@@ -478,6 +478,16 @@ const PROGRESS_FLUSH_MS = 300;
 // What a catch-up snapshot's entries may add up to, in UTF-8 bytes: well under the
 // relay's 256 KB frame cap with the envelope on top.
 const SNAPSHOT_BUDGET_BYTES = 160 * 1024;
+// How much of one prompt or answer a snapshot carries. The app saves what it reads here
+// into the person's chat, so an answer cut to a few paragraphs stays cut for good: whole
+// for the newest, until they have used this much, then short, so the snapshot still
+// reaches back far enough for a chat to find its place.
+const SNAPSHOT_TALK_MAX = 24_000;
+const SNAPSHOT_OLD_TALK_MAX = 4_000;
+const SNAPSHOT_ROOMY_BYTES = 110 * 1024;
+// The ids of messages and files already taken, so one sent again isn't run again.
+const TAKEN_MAX = 200;
+const FRAME_ID = /^[A-Za-z0-9_-]{8,64}$/;
 
 
 /** What the app may ask a desktop tab's app to do about an update of itself. */
@@ -511,6 +521,11 @@ export function appInfoFrame(raw: unknown): Record<string, unknown> | null {
     };
   }
   return out;
+}
+
+function remember(taken: Set<string>, id: string): void {
+  taken.add(id);
+  if (taken.size > TAKEN_MAX) taken.delete(taken.values().next().value as string);
 }
 
 function clip(s: string, max: number): string {
@@ -990,7 +1005,9 @@ export class RelayClient {
         // signed one (same ts as the watermark) must not run it again. The app makes
         // its signed ts strictly increasing, so two real sends never share one.
         if (typeof frame.text !== "string") break;
+        if (this.sentAgain(frame.id)) break;
         if (this.inboundFrame("prompt", { text: frame.text }, frame, { strict: true }) === "refused") break;
+        this.took(frame.id);
         this.peerFileMax = readFileMax((frame as { fileMax?: unknown }).fileMax);
         this.cb.onPrompt(frame.text, { receipts: (frame as { receipts?: unknown }).receipts === true });
         // Tell every attached app what was asked, the moment it is taken: a device
@@ -1245,8 +1262,10 @@ export class RelayClient {
         break;
       case "command": {
         if (typeof frame.text !== "string") break;
+        if (this.sentAgain(frame.id)) break;
         const status = this.inboundFrame("command", { text: frame.text }, frame, { strict: true });
         if (status === "refused") break;
+        this.took(frame.id);
         this.cb.onCommand?.(frame.text, status === "signed");
         break;
       }
@@ -1476,6 +1495,8 @@ export class RelayClient {
   private beginAttachment(frame: { id?: string; name?: string; mediaType?: string; size?: number }): void {
     const { id } = frame;
     if (!id || typeof frame.name !== "string" || typeof frame.mediaType !== "string") return;
+    // Sent again with its message, by an app that couldn't tell whether it had arrived.
+    if (this.takenFiles.has(id)) return;
     if (this.incoming.size >= MAX_INFLIGHT_ATTACH) {
       this.cb.onStatus?.(`Dropped attachment "${frame.name}" — too many transfers in flight.`);
       return;
@@ -1511,6 +1532,7 @@ export class RelayClient {
     this.incoming.delete(id);
     const base64 = entry.chunks.join("");
     if (!base64) return;
+    if (FRAME_ID.test(id)) remember(this.takenFiles, id);
     this.cb.onAttachment({ name: entry.name, mediaType: entry.mediaType, base64 });
   }
 
@@ -1683,7 +1705,9 @@ export class RelayClient {
   // adopting into an empty feed; `running` says whether a turn is still going, which
   // is how a reattaching app learns that the turn it last saw "Link dropped" on is
   // over. Both absent = the old notice-only snapshot, which the app keeps treating as
-  // such.
+  // such. `live` says the entries are complete up to this very moment, the message being
+  // written included, so nothing the app received before this frame is missing from them.
+  // `prompts` are the messages taken so far (sentAgain above).
   sendSnapshot(
     entries: { kind: string; text: string; tool?: SnapshotTool; from?: "agent"; midTurn?: boolean }[],
     meta?: { full?: boolean; running?: boolean },
@@ -1694,10 +1718,16 @@ export class RelayClient {
     // frame cap is bytes, and CJK or emoji text is up to 3–4 bytes a char.
     type Raw = (typeof entries)[number];
     const shapedOf = new Map<Raw, Record<string, unknown>>();
+    // Text still waiting for its flush is in these entries: sent after them, the app
+    // would show it twice.
+    if (meta?.full) this.dropDeltas();
+    else this.flushDeltas();
+    let roomy = SNAPSHOT_ROOMY_BYTES;
     const shape = (e: Raw): Record<string, unknown> => {
       let out = shapedOf.get(e);
       if (out) return out;
       const t = e.tool;
+      const talkMax = roomy > 0 ? SNAPSHOT_TALK_MAX : SNAPSHOT_OLD_TALK_MAX;
       out = t
         ? {
             kind: e.kind,
@@ -1713,12 +1743,14 @@ export class RelayClient {
           }
         : {
             kind: e.kind,
-            text: safe(String(e.text ?? ""), e.kind === "reasoning" ? 1500 : 4000),
+            text: e.kind === "you" ? clipPrompt(redactSecrets(String(e.text ?? "")), talkMax)
+              : safe(String(e.text ?? ""), e.kind === "assistant" ? talkMax : e.kind === "reasoning" ? 1500 : 4000),
             // Another agent's prompt to this one; the app keeps it out of its chat.
             ...(e.kind === "you" && e.from === "agent" ? { from: "agent" } : {}),
             // Joined a turn already running: not the end of the turn before it.
             ...(e.kind === "you" && e.midTurn ? { midTurn: true } : {}),
           };
+      if (e.kind === "you" || e.kind === "assistant") roomy -= Buffer.byteLength(String(out.text), "utf8");
       shapedOf.set(e, out);
       return out;
     };
@@ -1726,7 +1758,12 @@ export class RelayClient {
     // pickSnapshotEntries: a working turn's tools used to push the prompts out).
     const picked = pickSnapshotEntries(entries, (e) => Buffer.byteLength(JSON.stringify(shape(e)), "utf8"), { budget: SNAPSHOT_BUDGET_BYTES });
     const out = picked.map(shape);
-    this.rawSend({ type: "snapshot", entries: out, ...(meta?.full ? { full: true, running: meta.running === true } : {}) });
+    this.rawSend({
+      type: "snapshot",
+      entries: out,
+      ...(meta?.full ? { full: true, running: meta.running === true, live: true } : {}),
+      ...(meta ? { prompts: [...this.takenPrompts].slice(-50) } : {}),
+    });
   }
 
   // ── agent → app file transfer (chunked) ─────────────────────────────────────
@@ -1891,6 +1928,29 @@ export class RelayClient {
     // can only make the app's frames fail or skip an upgrade, never weaken a pin.
     if (loadAccountSignKey()) frame.accountSignPq = loadAccountSignPqKey() ? "pinned" : "none";
     this.rawSend(frame);
+  }
+
+  // ── messages sent once, acted on once ───────────────────────────────────────
+  // An app whose link died as it sent can't tell whether the message arrived. It gives
+  // each one an id, we answer `prompt_ack` and list the taken ids on every snapshot, and
+  // an app that finds its message missing sends it again. An id already taken is
+  // acknowledged and otherwise ignored: acting on it would run the turn twice, and
+  // refusing it as a replay would tell the person their own message was tampered with.
+  // The ids are unsigned. A relay that abuses them can only make a message not arrive,
+  // which it can do anyway by dropping it; running something still takes a signature.
+  private readonly takenPrompts = new Set<string>();
+  private readonly takenFiles = new Set<string>();
+
+  private sentAgain(id: unknown): boolean {
+    if (typeof id !== "string" || !this.takenPrompts.has(id)) return false;
+    this.rawSend({ type: "prompt_ack", id });
+    return true;
+  }
+
+  private took(id: unknown): void {
+    if (typeof id !== "string" || !FRAME_ID.test(id)) return;
+    remember(this.takenPrompts, id);
+    this.rawSend({ type: "prompt_ack", id });
   }
 
   // Prompts, commands and picker answers: verified when signed. "signed" → it verified
@@ -2557,10 +2617,14 @@ export class RelayClient {
   }
 
   private flushDeltas(): void {
-    if (this.flushTimer) { clearTimeout(this.flushTimer); this.flushTimer = undefined; }
     if (this.bufKind && this.buf) {
       this.rawSend({ type: "event", event: { type: this.bufKind, text: this.buf } });
     }
+    this.dropDeltas();
+  }
+
+  private dropDeltas(): void {
+    if (this.flushTimer) { clearTimeout(this.flushTimer); this.flushTimer = undefined; }
     this.bufKind = null;
     this.buf = "";
   }
