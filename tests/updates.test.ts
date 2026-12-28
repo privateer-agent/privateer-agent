@@ -28,18 +28,10 @@ const { default: privateerUpdate } = await import("../extensions/privateer-updat
 
 const plain = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
 const banner = () =>
-  headerComponent({ background: "dark" }, "privateer")
+  headerComponent("privateer")
     .render(120)
     .map(plain)
     .join("\n");
-
-// Visible width, computed independently of the module under test: strip SGR escapes,
-// then count ⚓ as the two cells a terminal gives it (mirrors tests/banner.test.ts).
-function cells(s: string): number {
-  let w = 0;
-  for (const ch of plain(s)) w += ch === "⚓" ? 2 : 1;
-  return w;
-}
 
 test("update routing: bare `update` still means the CLI", () => {
   assert.equal(routeUpdate([]), "self");
@@ -87,24 +79,15 @@ test("the pack flag is absent until a check finds something, then names it", () 
     { source: "pi-hermes-memory", displayName: "pi-hermes-memory", type: "npm", scope: "user" },
   ]);
   const one = banner();
-  assert.match(one, /⚑ update ready for pi-hermes-memory/);
+  assert.match(one, /Packs\s+Update ready for pi-hermes-memory/);
   assert.ok(one.includes("/update"), "the flag must say how to act on it");
 
-  // More than one and the line counts instead of listing — the banner stays one line.
+  // More than one and the line counts instead of listing — the row stays short.
   setPendingPackUpdates([
     { source: "pi-hermes-memory", displayName: "pi-hermes-memory", type: "npm", scope: "user" },
     { source: "github:owner/repo", displayName: "owner/repo", type: "git", scope: "project" },
   ]);
-  assert.match(banner(), /⚑ 2 tool pack updates ready/);
-});
-
-test("the pack row keeps the frame square", () => {
-  setPendingPackUpdates([
-    { source: "pi-hermes-memory", displayName: "pi-hermes-memory", type: "npm", scope: "user" },
-  ]);
-  const lines = headerComponent({ background: "dark" }, "privateer").render(120);
-  const widths = new Set(lines.map(cells));
-  assert.equal(widths.size, 1, `ragged frame: widths ${[...widths].join(", ")}`);
+  assert.match(banner(), /Packs\s+2 tool pack updates ready/);
 });
 
 // A stand-in for the extension host: collects what the extension registered, so a test

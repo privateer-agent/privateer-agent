@@ -2,8 +2,8 @@
 // live together here because they share one piece of state — whether this terminal
 // is signed in to a Privateer account:
 //
-//   1. A branded startup header — the anchor mark + "✻ PRIVATEER" wordmark + the
-//      "Chart your own course privately." tagline (ported from tree-cli's Banner).
+//   1. A branded startup header — a small anchor beside PRIVATEER in block letters, the
+//      tagline, then labelled rows (account, folder, project, updates, news).
 //   2. A live status-bar badge (⚓ account) showing the sign-in state at a glance.
 //   3. Auth UX — /login, /logout, and a /privateer hub — which drive the
 //      device-code flow the account channel needs.
@@ -26,7 +26,7 @@
 
 import { readFileSync, appendFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import * as priv from "../src/auth/privateer.ts";
 import {
   armAccountCredential,
@@ -54,65 +54,55 @@ const VERSION: string = (() => {
   }
 })();
 
-// The banner paints from Pi's ACTIVE theme (paletteFor, in src/ui/palette.ts) rather
-// than a fixed colour. It used to hardcode everything to white (256-color 231) "because
-// navy is too dark on a dark terminal" — which inverts the problem on a LIGHT terminal
-// (white-on-white → the whole mark, wordmark, and frame vanish). Pi auto-detects the
-// terminal background and picks a light or dark theme; ctx.ui.setHeader hands our factory
-// that live Theme (and ctx.ui.theme exposes it to the sign-in widget), so the banner's
-// colours resolve to dark ink on a light bg and light ink on a dark bg.
+// The header never paints with a theme colour. Those are only readable when the theme matches
+// the terminal, and a saved "light" theme on a dark window (or a background Pi couldn't detect)
+// made it dark-on-dark. So every cell is one of two things:
+//   - the terminal's OWN default ink on its own background, bold for emphasis; or
+//   - a fixed 256-colour ink on a fixed plate (the gold label on a row that needs attention).
+// No dim text, and nothing is told apart by hue alone.
+const RESET = "\x1b[0m";
+const bold = (s: string): string => `\x1b[1m${s}${RESET}`;
+const attention = (s: string): string => `\x1b[1;38;5;16;48;5;220m${s}${RESET}`;
 
-// The Privateer mark: our symbol — a padlock (with a keyhole) fused into an anchor,
-// "bring your own model" meets lock-and-key privacy — drawn from the app's logo. It's
-// rendered with terminal HALF-BLOCKS, so each text row packs TWO pixel rows. The mark is
-// a SINGLE colour (every set pixel is WHITE), so a cell never needs two different
-// colours: both pixels set → a full block "█", top only → "▀", bottom only → "▄", none →
-// a space — all painted with WHITE as FOREGROUND, no background cells at all. That
-// makes the mark inherit the theme's ink (dark on light, light on dark) with one colour,
-// and sidesteps the old bg-bleed hazard entirely. Every built line is MARK_W visible
-// cells wide (SGR escapes don't count), so the text column beside it stays aligned. To
-// redraw: edit PIXELS (each char is "O" ink or "." transparent), keeping every row MARK_W
-// long and the row COUNT even — the builder pairs rows into half-block cells.
-const MARK_W = 12;
-// 12 wide; an EVEN number of rows so they pair cleanly into half-block cells. Two blank
-// leading rows give the lock a little headroom without dropping the whole mark too low.
-// A small padlock rides on top as the anchor's ring: a narrow rounded shackle over an
-// 8-wide body that OVERHANGS the shackle on both sides (matching the logo's proportions,
-// where the body is clearly wider than the shackle), with a small centered 2×2 keyhole
-// knocked out of it — reads clearly as a lock without dominating the anchor. Then a short
-// shank → hooked fluke barbs (a 2-tall blade tip that turns up-and-out) → crown → bill.
-const PIXELS = [
-  "............", "............",
-  "....OOOO....", "...OO..OO...", "...OO..OO...",
-  "..OOOOOOOO..", "..OOOOOOOO..",
-  "..OOO..OOO..", "..OOO..OOO..",
-  "..OOOOOOOO..", "..OOOOOOOO..",
-  ".....OO.....", ".....OO.....",
-  "O....OO....O", "OO...OO...OO", "OO...OO...OO",
-  ".OO..OO..OO.", "..OO.OO.OO..",
-  "..OOOOOOOO..", "...OOOOOO...", "....OOOO....", ".....OO.....",
-];
-// Build the mark for a given palette (WHITE is the ink). Cheap — called once per
-// header factory invocation, i.e. once per theme, not per frame. Each cell resets SGR so
-// the colour can never bleed into the row padding the framer adds after it.
-function buildMark(p: Palette): string[] {
-  const rows: string[] = [];
-  for (let r = 0; r < PIXELS.length; r += 2) {
-    const top = PIXELS[r];
-    const bot = PIXELS[r + 1] ?? ".".repeat(MARK_W);
+// Pixel art, drawn with half-blocks so a text row packs two pixel rows. Only █ ▀ ▄ are used:
+// they are in every console font, legacy Windows included. Keep the row counts even.
+function halfBlocks(rows: string[]): string[] {
+  const out: string[] = [];
+  for (let r = 0; r < rows.length; r += 2) {
     let line = "";
-    for (let x = 0; x < MARK_W; x++) {
-      const t = top[x] === "O";
-      const b = bot[x] === "O";
-      if (t && b) line += `${p.WHITE}█${p.RESET}`;
-      else if (t) line += `${p.WHITE}▀${p.RESET}`;
-      else if (b) line += `${p.WHITE}▄${p.RESET}`;
-      else line += " ";
+    for (let x = 0; x < rows[r].length; x++) {
+      const top = rows[r][x] === "#";
+      const bottom = rows[r + 1][x] === "#";
+      line += top && bottom ? "█" : top ? "▀" : bottom ? "▄" : " ";
     }
-    rows.push(line);
+    out.push(line);
   }
-  return rows;
+  return out;
 }
+
+// Our mark, small: the padlock (with its keyhole) as the ring of an anchor.
+const ANCHOR = halfBlocks([
+  "...###...",
+  "..#...#..",
+  "..#####..",
+  "..##.##..",
+  "..#####..",
+  "#...#...#",
+  "##..#..##",
+  ".#######.",
+]);
+
+const GLYPHS: Record<string, string[]> = {
+  P: ["####.", "#...#", "####.", "#....", "#....", "#...."],
+  R: ["####.", "#...#", "####.", "#.#..", "#..#.", "#...#"],
+  I: ["###", ".#.", ".#.", ".#.", ".#.", "###"],
+  V: ["#...#", "#...#", "#...#", "#...#", ".#.#.", "..#.."],
+  A: [".###.", "#...#", "#...#", "#####", "#...#", "#...#"],
+  T: ["#####", "..#..", "..#..", "..#..", "..#..", "..#.."],
+  E: ["#####", "#....", "####.", "#....", "#....", "#####"],
+};
+const NAME = "PRIVATEER";
+const WORDMARK = halfBlocks([0, 1, 2, 3, 4, 5].map((r) => [...NAME].map((c) => GLYPHS[c][r]).join(".")));
 
 // Code points that terminals render two cells wide. Two groups matter to us: the CJK /
 // fullwidth ranges, and the symbols Unicode gives *emoji presentation by default* — the
@@ -164,30 +154,28 @@ function vlen(s: string): number {
   return w;
 }
 
-// Clip a colored line to `max` cells. The banner caps its inner width to the terminal, so
-// on a narrow window a long row (a deep cwd, a long update notice) would otherwise run
-// past the right border and wrap — the same broken frame, from the other direction. SGR
-// escapes are copied through free of charge and a RESET is appended so the truncation
-// can't leak a color into the border. A wide glyph straddling the boundary is dropped and
-// replaced by a space, so the count still lands exactly on `max`.
-function vclip(s: string, max: number, reset: string): string {
-  if (vlen(s) <= max) return s;
-  const parts = s.split(/(\x1b\[[0-9;]*m)/);
-  let out = "";
-  let w = 0;
-  for (const part of parts) {
-    if (part.startsWith("\x1b[")) {
-      out += part;
+// Word-wrap PLAIN text to `max` cells, breaking a word only when it is longer than a whole
+// line (a deep path). The header wraps rather than clips: a line that is cut off is unreadable.
+function wrap(text: string, max: number): string[] {
+  const lines: string[] = [];
+  let line = "";
+  for (const word of text.split(" ").filter(Boolean)) {
+    if (line && vlen(`${line} ${word}`) <= max) {
+      line += ` ${word}`;
       continue;
     }
-    for (const ch of part) {
-      const cw = vlen(ch);
-      if (w + cw > max) return `${out}${w < max ? " " : ""}${reset}`;
-      out += ch;
-      w += cw;
+    if (line) lines.push(line);
+    line = "";
+    for (const ch of word) {
+      if (line && vlen(line + ch) > max) {
+        lines.push(line);
+        line = "";
+      }
+      line += ch;
     }
   }
-  return `${out}${reset}`;
+  if (line) lines.push(line);
+  return lines;
 }
 
 // Strip ESC/C0/C1 control bytes from any value we did NOT author before it lands in a
@@ -215,156 +203,108 @@ function shortCwd(): string {
   return shortPath(process.cwd());
 }
 
-// The account line under the tagline — three states, ported from tree-cli's Banner:
-//  - signed in                              → "connected as <account>"
-//  - signed out AND the current model bills to a Privateer account → it can't run
-//    until they sign in, so say so plainly (warning)
-//  - signed out on their own key            → a quiet tease that /login adds more
-function accountLine(p: Palette, modelProvider?: string): string {
+// One labelled row under the name. `alert` puts the label on a gold plate.
+type Row = { label: string; text: string; alert?: boolean };
+
+// Signed in → who. Signed out → how to sign in, and an alert when the current model bills to
+// a Privateer account and so can't run until they do.
+function accountRow(modelProvider?: string): Row {
   const u = priv.currentUser();
   if (u) {
-    const label = clean(u.email ?? (u.solanaPublicKey ? u.solanaPublicKey.slice(0, 6) + "…" : u.id));
-    return `${p.GREEN}connected${p.DIM} as ${p.RESET}${p.INK}${label}${p.RESET}`;
+    const text = clean(u.email ?? (u.solanaPublicKey ? u.solanaPublicKey.slice(0, 6) + "…" : u.id));
+    return { label: "Account", text };
   }
-  if (modelProvider === "privateer") {
-    return `${p.YELLOW}not signed in · /login to use this model${p.RESET}`;
-  }
-  return `${p.DIM}not signed in · ${p.INK}/login${p.DIM} to connect your account${p.RESET}`;
+  return modelProvider === "privateer"
+    ? { label: "Account", text: "Not signed in. Type /login to use this model", alert: true }
+    : { label: "Account", text: "Not signed in. Type /login to connect" };
 }
 
-// The "update available" banner line, or "" when we're current / offline / unchecked.
-// Reads the cache the launcher refreshes in the background (see bin/privateer-tui) —
-// never fetches here, so the banner stays synchronous and never blocks on the network.
-function updateNotice(p: Palette): string {
-  const latest = pendingCliUpdate(VERSION);
-  if (!latest) return "";
-  return `${p.YELLOW}↑ v${latest} available${p.DIM} · run ${p.RESET}${p.INK}privateer update${p.RESET}`;
-}
-
-// The tool-pack sibling of that line: a pack (an npm/git package contributing extensions,
-// skills, prompts or themes) has a newer version installed-able. Pi's own surface for this
-// was a warning-bordered box below the banner naming a command that doesn't exist here —
-// see extensions/privateer-update.ts, which owns the check and the /update that acts on it.
-// One line, same rule as the release notice: nothing at all when there's nothing to fetch.
-// Empty at startup and fills in when the background check lands (onPackUpdatesChanged
-// re-renders the header), so a slow registry never holds up the banner.
-function packNotice(p: Palette): string {
-  const packs = pendingPackUpdates();
-  if (packs.length === 0) return "";
-  const what =
-    packs.length === 1
-      ? `update ready for ${clean(packs[0].displayName)}`
-      : `${packs.length} tool pack updates ready`;
-  return `${p.YELLOW}⚑ ${what}${p.DIM} · ${p.RESET}${p.INK}/update${p.RESET}`;
-}
-
-// The PRIVATEER.md line under the block: green anchor when a project-context file is
-// loaded (so the moat's "the agent knows this project" state is visible), otherwise a
-// quiet tease that /init scaffolds one. Reads the filesystem at render time, so it
-// reflects the current cwd and updates after /init (via onContextChanged → refresh).
-function contextLine(p: Palette): string {
+// The project-context file: which one applies, and what it costs on every single turn. That
+// price is charged per request and shown nowhere else, so show it here, and say so loudly when
+// a file was too big to load whole. Read at render time, so it follows /init.
+function contextRow(): Row {
   const { files, loadedBytes, truncated } = contextStats();
-  if (files.length === 0) {
-    return `${p.DIM}no PRIVATEER.md · ${p.INK}/init${p.DIM} to add project context${p.RESET}`;
+  if (files.length === 0) return { label: "Project", text: "No PRIVATEER.md. Type /init to add one" };
+  // The nearest (deepest, wins-last) file; "+N" counts the ancestors that also apply.
+  // Just its name when it sits in the current folder, which the row above already shows.
+  const path = files[files.length - 1].path;
+  const nearest = dirname(path) === process.cwd() ? clean(basename(path)) : shortPath(path);
+  const more = files.length > 1 ? ` +${files.length - 1}` : "";
+  if (truncated) {
+    return { label: "Project", text: `${nearest}${more} is too big, ${fmtBytes(loadedBytes)} loaded. See /context`, alert: true };
   }
-  // Show the nearest (deepest, wins-last) file's path; note any additional ancestors
-  // with a "+N" so the header stays one line but the count isn't hidden.
-  const nearest = shortPath(files[files.length - 1].path);
-  const more = files.length > 1 ? `${p.DIM} +${files.length - 1}${p.RESET}` : "";
-  // What this costs on every single turn. A context file is the one thing a user adds to
-  // the agent whose price is charged per request and shown nowhere — so show it here, and
-  // say so loudly when a file was too big to load whole.
-  const tok = `${(estimateTokens(loadedBytes) / 1000).toFixed(1)}k`;
-  const cost = truncated
-    ? `${p.YELLOW} · too big, ${fmtBytes(loadedBytes)} loaded · ${p.INK}/context${p.RESET}`
-    : `${p.DIM} · ~${tok} tok/turn${p.RESET}`;
-  return `${p.WHITE}⚓${p.DIM} ${p.RESET}${p.INK}${nearest}${p.RESET}${more}${cost}`;
+  return { label: "Project", text: `${nearest}${more}, ~${(estimateTokens(loadedBytes) / 1000).toFixed(1)}k tokens a turn` };
 }
 
-// ── "What's New" — a tiny in-banner changelog ────────────────────────────────
-// A hand-curated highlights list (newest first), kept in src/config/whatsNew.json so the
-// release guard (scripts/check-whats-new.mjs) can read it without loading the TUI. Not the
-// full changelog — just the two to four things a returning user should notice. `cmd`, when
-// present, is rendered in the accent color so the actionable bit stands out from the prose.
-const WHATS_NEW: Array<{ text: string; cmd?: string }> = (() => {
+// Updates. Both read caches filled by background checks (bin/privateer-tui for the CLI,
+// extensions/privateer-update.ts for tool packs), so the header never waits on the network,
+// and neither row exists when there is nothing to fetch.
+function updateRows(): Row[] {
+  const rows: Row[] = [];
+  const latest = pendingCliUpdate(VERSION);
+  if (latest) rows.push({ label: "Update", text: `v${clean(latest)} is ready. Run privateer update`, alert: true });
+  const packs = pendingPackUpdates();
+  if (packs.length > 0) {
+    const what =
+      packs.length === 1
+        ? `Update ready for ${clean(packs[0].displayName)}`
+        : `${packs.length} tool pack updates ready`;
+    rows.push({ label: "Packs", text: `${what}. Type /update`, alert: true });
+  }
+  return rows;
+}
+
+// The newest entry of the hand-curated What's New list, kept in src/config/whatsNew.json so
+// the release guard (scripts/check-whats-new.mjs) can read it without loading the TUI. `short`
+// is the header's wording; without one the full text wraps.
+const NEWS: Row[] = (() => {
   try {
     const list = JSON.parse(readFileSync(new URL("../src/config/whatsNew.json", import.meta.url), "utf8"));
-    return Array.isArray(list?.items) ? list.items : [];
+    const item = Array.isArray(list?.items) ? list.items[0] : undefined;
+    const text = item?.short ?? item?.text;
+    if (!text) return [];
+    return [{ label: "New", text: item.cmd ? `${text} ${item.cmd}` : text }];
   } catch {
-    return []; // a banner without the list beats no banner
+    return []; // a header without the news beats no header
   }
 })();
 
-function whatsNewRows(p: Palette): string[] {
-  if (!WHATS_NEW.length) return [];
-  const head = `${p.BOLD}${p.INK}✦ What's new${p.RESET}`;
-  const items = WHATS_NEW.map(
-    ({ text, cmd }) =>
-      `${p.ACCENT}·${p.RESET} ${p.DIM}${text}${p.RESET}${cmd ? ` ${p.INK}${cmd}${p.RESET}` : ""}`,
-  );
-  return [head, ...items];
-}
+const TAGLINE = "Chart your own course privately.";
+const MARGIN = " "; // lines the header up with the transcript's one-cell padding
+const LABEL_W = 10;
+const GAP = "  ";
 
-// Compose the framed banner: the mark on the left, an independent text column on the
-// right. The two columns have DIFFERENT heights (the text runs longer than the 6-line
-// mark), so we zip by row index and pad the short side — every text-only row lands in
-// the same column as the rows beside the mark. One place owns the left gutter, so
-// spacing can't drift between the mark rows and the trailing rows.
-function renderBanner(width: number, p: Palette, mark: string[], modelProvider?: string): string[] {
-  // Right column, top to bottom. The two leading blanks drop the wordmark down so it
-  // sits beside the lock body (not the shackle); the rest follows in reading order.
-  const text: string[] = [
-    "",
-    `${p.BOLD}${p.SKY}✻ ${p.SKY}P${p.INK}RIVATEER${p.RESET}${p.DIM}   privateer-agent ${p.INK}v${VERSION}${p.RESET}`,
-    `${p.DIM}Chart your own course privately.${p.RESET}`,
-    "",
-    accountLine(p, modelProvider),
-    `${p.INK}${shortCwd()}${p.RESET}`,
-    contextLine(p),
+function renderBanner(width: number, modelProvider?: string): string[] {
+  const inner = Math.max(LABEL_W + 8, width - 2);
+  const out: string[] = [""];
+
+  // The anchor stands one row taller than the letters, so they share a baseline.
+  const large = ANCHOR[0].length + GAP.length + WORDMARK[0].length <= inner;
+  const beside = large ? ["", ...WORDMARK] : ["", bold(NAME), `v${VERSION}`, ""];
+  ANCHOR.forEach((row, i) => out.push(`${row}${GAP}${beside[i]}`));
+  out.push("", ...wrap(large ? `${TAGLINE} v${VERSION}` : TAGLINE, inner), "");
+
+  const rows = [
+    accountRow(modelProvider),
+    { label: "Folder", text: shortCwd() } as Row,
+    contextRow(),
+    ...updateRows(),
+    ...NEWS,
   ];
-  const notice = updateNotice(p);
-  if (notice) text.push(notice);
-  const packs = packNotice(p);
-  if (packs) text.push(packs);
-  // A blank spacer, then the What's New block — set off below the identity lines.
-  const news = whatsNewRows(p);
-  if (news.length) text.push("", ...news);
-
-  // Zip the mark and the text column by row. Rows past the mark's height get a blank
-  // gutter of the mark's width, so the text stays in one column throughout.
-  const gap = "  ";
-  const height = Math.max(mark.length, text.length);
-  const rows: string[] = [];
-  for (let i = 0; i < height; i++) {
-    // The mark lines already carry their own per-pixel colors, so we don't wrap them.
-    const left = i < mark.length ? mark[i] : " ".repeat(MARK_W);
-    rows.push(`${left}${gap}${text[i] ?? ""}`.trimEnd());
+  for (const { label, text, alert } of rows) {
+    wrap(text, inner - LABEL_W).forEach((line, i) => {
+      const left = i > 0 ? " ".repeat(LABEL_W) : (alert ? attention(label) : label) + " ".repeat(LABEL_W - label.length);
+      out.push(`${left}${bold(line)}`);
+    });
   }
-
-  const cap = Math.max(20, width - 4); // 2 border cells + 2 padding
-  const inner = Math.min(cap, Math.max(...rows.map(vlen)));
-  const bar = "─".repeat(inner + 2);
-  const out = [`${p.BORDER}╭${bar}╮${p.RESET}`];
-  for (const row of rows) {
-    const line = vclip(row, inner, p.RESET);
-    const pad = Math.max(0, inner - vlen(line));
-    out.push(`${p.BORDER}│${p.RESET} ${line}${" ".repeat(pad)} ${p.BORDER}│${p.RESET}`);
-  }
-  out.push(`${p.BORDER}╰${bar}╯${p.RESET}`);
-  return out;
+  return out.map((line) => (line ? `${MARGIN}${line}`.trimEnd() : ""));
 }
 
-// A Pi header Component (setHeader factory return). Static banner; captures the model
-// provider so the account line reflects the picked model, and the live theme so every
-// colour tracks the terminal background (dark ink on light, light ink on dark). The
-// palette and mark are resolved once here (per theme), not per frame.
-// Exported for tests/banner.test.ts, which renders the real banner and checks the frame
-// is square — the failure mode is a one-cell drift no typecheck can catch.
-export function headerComponent(theme: any, modelProvider?: string) {
-  const p = paletteFor(theme);
-  const mark = buildMark(p);
+// A Pi header Component (setHeader factory return). Captures the model provider so the account
+// row reflects the picked model. Exported for tests/banner.test.ts.
+export function headerComponent(modelProvider?: string) {
   return {
-    render: (width: number): string[] => renderBanner(width, p, mark, modelProvider),
+    render: (width: number): string[] => renderBanner(width, modelProvider),
     invalidate() {},
   };
 }
@@ -393,12 +333,7 @@ export default function privateerBrand(pi: any): void {
     }
   };
 
-  // Pi calls the factory with (tui, theme) — pass the live theme through so the banner
-  // paints from it. Falls back to ctx.ui.theme when a Pi build hands the factory no theme.
-  const setHeader = (ctx: any) =>
-    ctx?.ui?.setHeader?.((_tui: any, theme: any) =>
-      headerComponent(theme ?? ctx?.ui?.theme, currentModelProvider),
-    );
+  const setHeader = (ctx: any) => ctx?.ui?.setHeader?.(() => headerComponent(currentModelProvider));
 
   const refresh = (ctx: any) => {
     dbg(`refresh: hasUI=${!!ctx?.hasUI} hasSetHeader=${typeof ctx?.ui?.setHeader} user=${priv.currentUser()?.email ?? null}`);

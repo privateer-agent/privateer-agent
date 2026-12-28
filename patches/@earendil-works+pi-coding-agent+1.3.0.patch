@@ -2198,6 +2198,74 @@ index d447db5..8f7de42 100644
          const content = JSON.stringify(this.args, null, 2);
          if (content) {
              text += `\n\n${content}`;
+diff --git a/node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/components/user-message.js b/node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/components/user-message.js
+index 2316e50..d4b699f 100644
+--- a/node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/components/user-message.js
++++ b/node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/components/user-message.js
+@@ -4,6 +4,29 @@ import { createMarkdownTransform } from "./markdown-transform.js";
+ const OSC133_ZONE_START = "\x1b]133;A\x07";
+ const OSC133_ZONE_END = "\x1b]133;B\x07";
+ const OSC133_ZONE_FINAL = "\x1b]133;C\x07";
++// Privateer patch: a "You" tag and bold text instead of a tinted panel. The panel came from the
++// theme, so a theme that didn't match the terminal drew a white box on a dark window. The tag is a
++// fixed ink on a fixed plate, and the text is the terminal's own default ink, so both always read.
++const YOU_TAG = "\x1b[1;38;5;231;48;5;25m You \x1b[0m";
++const YOU_INDENT = 7;
++const plain = (text) => text;
++/** The same rule for markdown inside the message: no theme colours, and code keeps its backticks. */
++function userMarkdownTheme(base) {
++    return {
++        ...base,
++        heading: plain,
++        link: (text) => theme.underline(text),
++        linkUrl: plain,
++        code: (text) => theme.bold(`\`${text}\``),
++        codeBlock: plain,
++        codeBlockBorder: plain,
++        quote: plain,
++        quoteBorder: plain,
++        hr: plain,
++        listBullet: plain,
++        highlightCode: (code) => code.split("\n"),
++    };
++}
+ /**
+  * Component that renders a user message
+  */
+@@ -26,22 +49,24 @@ export class UserMessageComponent extends Container {
+     }
+     rebuild() {
+         this.clear();
+-        // The Markdown pads and colors its own background: a Box around it would keep a second full-width copy of every
+-        // line, with identical output.
+-        this.addChild(new Markdown(this.text, this.outputPad, 1, this.markdownTheme, {
+-            color: (content) => theme.fg("userMessageText", content),
+-            bgColor: (content) => theme.bg("userMessageBg", content),
+-        }, {
++        this.addChild(new Markdown(this.text, 0, 0, userMarkdownTheme(this.markdownTheme), { bold: true }, {
+             preserveOrderedListMarkers: true,
+             preserveBackslashEscapes: true,
+             transform: createMarkdownTransform("user", false, this.markdownTransformers),
+         }));
+     }
+     render(width) {
+-        const lines = super.render(width);
+-        if (lines.length === 0) {
+-            return lines;
++        const margin = " ".repeat(this.outputPad);
++        // Too narrow to indent: the tag goes on a line of its own.
++        const stacked = width < 30;
++        const indent = stacked ? 0 : YOU_INDENT;
++        const body = super.render(Math.max(1, width - this.outputPad * 2 - indent));
++        if (body.length === 0) {
++            return body;
+         }
++        const lines = stacked
++            ? [margin + YOU_TAG, ...body.map((line) => margin + line)]
++            : body.map((line, i) => margin + (i === 0 ? `${YOU_TAG}  ` : " ".repeat(indent)) + line);
+         lines[0] = OSC133_ZONE_START + lines[0];
+         lines[lines.length - 1] = OSC133_ZONE_END + OSC133_ZONE_FINAL + lines[lines.length - 1];
+         return lines;
 diff --git a/node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js b/node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js
 index d2343a5..05e2c39 100644
 --- a/node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js

@@ -36,7 +36,7 @@ notes) with a **`PRIVATEER.md`** in the directory. It's loaded at the start of e
 added to the system prompt, the same way Pi loads `AGENTS.md` and `CLAUDE.md`. All three
 names are recognized and every matching file is included.
 
-**`/init`** scaffolds a starter file. The startup banner shows a **⚓** line with the loaded
+**`/init`** scaffolds a starter file. The startup header's **Project** line shows the loaded
 file, the extra files that also apply, and roughly what the context costs per turn.
 
 Discovery starts at `~/.privateer/agent/PRIVATEER.md`, then walks every directory from the
