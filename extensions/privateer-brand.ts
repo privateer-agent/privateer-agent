@@ -80,13 +80,13 @@ function halfBlocks(rows: string[]): string[] {
   return out;
 }
 
-// Our mark, small: the padlock (with its keyhole) as the ring of an anchor.
+// Our mark, small: the padlock as the ring of an anchor (no room for the keyhole).
 const ANCHOR = halfBlocks([
   "...###...",
-  "..#...#..",
+  "...#.#...",
   "..#####..",
-  "..##.##..",
   "..#####..",
+  "....#....",
   "#...#...#",
   "##..#..##",
   ".#######.",
