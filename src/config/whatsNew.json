@@ -1,7 +1,17 @@
 {
   "$comment": "The banner's What's New list, newest first: the two to four things a returning user should notice, not a changelog. `reviewedFor` is the release this list was last looked at for. A release can't ship until it equals package.json's version (scripts/check-whats-new.mjs, run by `npm test` and by release.yml before anything builds), so every release, patches included, is a deliberate look at this list. If nothing new is worth a line, bumping `reviewedFor` alone is the answer. `since` is the release an entry arrived in. The header shows only the first entry, using `short` when it has one; `cmd` follows it.",
-  "reviewedFor": "1.8.0",
+  "reviewedFor": "1.9.0",
   "items": [
+    {
+      "text": "Gmail, Calendar, Drive, Slack, Obsidian and more connect in a few steps. Sending always asks you first",
+      "short": "Google, Slack and Obsidian connect in a few steps",
+      "cmd": "/connect",
+      "since": "1.9.0"
+    },
+    {
+      "text": "A command that never ends is stopped after 10 minutes, and the agent carries on",
+      "since": "1.9.0"
+    },
     {
       "text": "Copilot can ask fewer questions: a switch in the desktop app has it make a sensible guess and finish. Approvals are unchanged",
       "short": "Copilot can ask fewer questions",
@@ -10,14 +20,6 @@
     {
       "text": "Copilot carries a request through to its end instead of stopping partway to ask. Approvals for paying, sending and deleting are unchanged",
       "since": "1.7.0"
-    },
-    {
-      "text": "Send files of up to 50 MB to the desktop and web apps. Phones still take 10 MB",
-      "since": "1.7.0"
-    },
-    {
-      "text": "\"Verified\" now means this computer checked the hardware's own signature, for the address your prompts really go to",
-      "since": "1.6.0"
     }
   ]
 }
