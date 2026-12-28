@@ -297,6 +297,7 @@ function renderBanner(width: number, modelProvider?: string): string[] {
       out.push(`${left}${bold(line)}`);
     });
   }
+  out.push(""); // Pi puts nothing between the header and the first message
   return out.map((line) => (line ? `${MARGIN}${line}`.trimEnd() : ""));
 }
 
