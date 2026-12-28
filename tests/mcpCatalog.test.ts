@@ -1,9 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MCP_CATALOG, catalogEntry, draftFromCatalog, promptOrder, hostedCapable } from "../src/mcp/catalog.ts";
+import { classifyToolCall } from "../src/permissions/classify.ts";
+import { decideAuto } from "../src/permissions/mode.ts";
 import { makeMcpControl } from "../src/remote/mcpControl.ts";
 
 // The catalog's own header says it: "a broken command in the catalog is worse than an
@@ -35,7 +37,10 @@ test("catalog: every entry is internally consistent", () => {
       assert.equal(e.command, undefined, `${where}: http must not carry a command`);
     }
 
-    if (e.needs === "token") {
+    if (e.tokenAuth) {
+      assert.ok(e.transport === "http" && !e.oauth && !e.env, `${where}: tokenAuth is a bearer token on an http server`);
+      assert.ok(e.credUrl, `${where}: tokenAuth must say where the token comes from`);
+    } else if (e.needs === "token") {
       const keys = Object.keys(e.env ?? {});
       assert.ok(keys.length > 0, `${where}: needs:token must declare env keys`);
       assert.ok(e.fill && keys.includes(e.fill), `${where}: fill must name one of its env keys`);
@@ -69,10 +74,8 @@ test("catalog: every entry is internally consistent", () => {
 });
 
 test("catalog: promptOrder puts the primary credential first", () => {
-  // Slack is the entry with more than one key — the bot token must be asked for
-  // before the incidental team id.
-  const slack = catalogEntry("slack")!;
-  assert.deepEqual(promptOrder(slack), ["SLACK_BOT_TOKEN", "SLACK_TEAM_ID"]);
+  const two = { ...catalogEntry("github")!, env: { TEAM_ID: "", BOT_TOKEN: "" }, fill: "BOT_TOKEN" };
+  assert.deepEqual(promptOrder(two), ["BOT_TOKEN", "TEAM_ID"]);
   // An entry with no env at all yields no prompts rather than throwing.
   assert.deepEqual(promptOrder(catalogEntry("memory")!), []);
 });
@@ -163,7 +166,7 @@ test("catalog: every entry saves cleanly through mcpControl", () => {
       // Fill whatever the entry demands, so nothing fails on a missing required field.
       const env: Record<string, string> = {};
       for (const k of promptOrder(e)) env[k] = `test-${k}`;
-      const res = ctrl.save(draftFromCatalog(e, { env, fill: "/tmp/x" }));
+      const res = ctrl.save(draftFromCatalog(e, { env, fill: "/tmp/x", token: "test-token" }));
       assert.ok(res.ok, `${e.id}: ${res.message}`);
     }
     const listed = ctrl.list();
@@ -182,4 +185,31 @@ test("catalog: every entry saves cleanly through mcpControl", () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("slack: one pasted token, sent as a bearer header, and next in the list after Google", () => {
+  assert.equal(MCP_CATALOG.find((e) => !/^(gmail|google-)/.test(e.id))!.id, "slack");
+  const dir = mkdtempSync(join(tmpdir(), "pv-slack-"));
+  try {
+    const ctrl = makeMcpControl({ dir: () => dir });
+    const slack = catalogEntry("slack")!;
+    assert.equal(ctrl.save(draftFromCatalog(slack)).ok, false, "no token, no connector");
+    assert.equal(ctrl.save(draftFromCatalog(slack, { token: " xoxp-1 " })).ok, true);
+    const proj = () => JSON.parse(readFileSync(join(dir, "mcp.json"), "utf8")).mcpServers.slack;
+    assert.deepEqual(proj(), { url: "https://mcp.slack.com/mcp", headers: { Authorization: "Bearer xoxp-1" } });
+    // What the phone sends when the token is left alone: url + the legacy oauth flag.
+    assert.equal(ctrl.save({ name: "slack", transport: "http", url: slack.url, oauth: false }).ok, true);
+    assert.equal(proj().headers.Authorization, "Bearer xoxp-1", "an edit keeps the token working");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("slack: posting always asks, even in bypass; reading and drafting don't", () => {
+  const ask = (tool: string, input = {}) => classifyToolCall(`mcp__slack__${tool}`, input, { cwd: "/tmp" })!;
+  const send = ask("slack_send_message", { message: "Hi", channel_id: "C1" });
+  assert.equal(send.detail, "channel_id: C1\nmessage:\nHi");
+  for (const t of ["slack_send_message", "slack_schedule_message"]) assert.equal(decideAuto(ask(t), "bypass", [], []), "ask", t);
+  for (const t of ["slack_search_public", "slack_read_channel", "slack_send_message_draft"])
+    assert.equal(decideAuto(ask(t), "bypass", [], []), "allow", t);
 });

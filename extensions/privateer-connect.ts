@@ -287,7 +287,16 @@ const link = (url: string) => (getCapabilities().hyperlinks ? hyperlink(url, url
 // which mcpControl.save() reuses, so there is nothing left to ask for.
 function pendingFromCatalog(e: CatalogEntry, googleClientSaved = false): Pending {
   const steps: Step[] = [];
-  if (e.needs === "token" && !(googleClientSaved && isGoogleMcp(e.url))) {
+  if (e.tokenAuth) {
+    steps.push({
+      key: "bearerToken",
+      prompt: `Paste your ${e.label} token`,
+      hint: e.id === "slack"
+        ? `Open ${e.credUrl} → Create → Install, then copy the User OAuth Token (xoxp-…).`
+        : `Get one at ${e.credUrl}`,
+      secret: true,
+    });
+  } else if (e.needs === "token" && !(googleClientSaved && isGoogleMcp(e.url))) {
     for (const key of promptOrder(e)) {
       if (isGoogleMcp(e.url)) {
         const id = key === GOOGLE_CLIENT_ID;
@@ -342,7 +351,7 @@ function pendingFromCatalog(e: CatalogEntry, googleClientSaved = false): Pending
       for (const [k, v] of Object.entries(answers)) {
         if (k.startsWith("env:")) env[k.slice(4)] = v;
       }
-      return draftFromCatalog(e, { env, fill: answers.fill, url: answers.url });
+      return draftFromCatalog(e, { env, fill: answers.fill, url: answers.url, token: answers.bearerToken });
     },
     note:
       e.oauth

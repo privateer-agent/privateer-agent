@@ -194,6 +194,17 @@ test("connect: Google is first, explains its keys in plain words, and asks for t
   assert.equal(sheets.oauth.clientSecret, "s3cret-value");
 });
 
+test("connect: Slack asks for one token and sends it as a bearer header", async () => {
+  freshHome();
+  const d = openPanel();
+  d.send("a", ..."slack", ENTER);
+  d.send("xoxp-live", ENTER);
+  d.send(ESC);
+  await d.done;
+  assert.equal(readSource().servers.slack.auth, "bearer");
+  assert.deepEqual(readProj().mcpServers.slack, { url: "https://mcp.slack.com/mcp", headers: { Authorization: "Bearer xoxp-live" } });
+});
+
 test("connect: a pasted token lands in the masked field", async () => {
   freshHome();
   const d = openPanel();

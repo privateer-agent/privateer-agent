@@ -146,7 +146,7 @@ test("sending, sharing and deleting ask in every mode, and show all that will be
   for (const t of ["gmail__send_message", "gmail__reply", "gmail__forward", "google_calendar__delete_event", "google_drive__share_file"]) {
     assert.equal(decideAuto(ask(`mcp__${t}`, {}), "bypass", [], []), "ask", t);
   }
-  for (const t of ["gmail__create_draft", "gmail__search_threads", "slack__send_message"]) {
+  for (const t of ["gmail__create_draft", "gmail__search_threads", "linear__send_message"]) {
     assert.equal(decideAuto(ask(`mcp__${t}`, {}), "bypass", [], []), "allow", t);
   }
 });

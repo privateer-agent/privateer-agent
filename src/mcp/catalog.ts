@@ -51,6 +51,8 @@ export interface CatalogEntry {
    * loopback, and hostedCapable()'s derived rule keys on `oauth`, not on this.
    */
   localHttp?: boolean;
+  /** Remote HTTP server that takes a pasted access token, sent as a bearer header. */
+  tokenAuth?: boolean;
   /**
    * Where to learn how to TURN THE SERVER ON — deliberately not `credUrl`, which
    * means "get a credential here" and would be a lie for an entry that has none.
@@ -187,6 +189,22 @@ export const MCP_CATALOG: CatalogEntry[] = [
     docsUrl: GOOGLE_GUIDE_URL,
   },
   {
+    // Slack's own MCP server, with the person's own user token: it acts as them, so there
+    // is no bot to invite to channels. Slack takes no client registration, and only
+    // Marketplace or internal apps, so each person creates a small internal app; credUrl
+    // opens Slack with it filled in (treeview server/data/slackAppManifest.js). Replaced
+    // @modelcontextprotocol/server-slack (deprecated, bot token + team id) 2026-12-28.
+    id: "slack",
+    name: "slack",
+    label: "Slack",
+    blurb: "Search, read, and post messages as you.",
+    transport: "http",
+    url: "https://mcp.slack.com/mcp",
+    tokenAuth: true,
+    needs: "token",
+    credUrl: "https://api.privateer.pro/setup/slack",
+  },
+  {
     id: "github",
     name: "github",
     label: "GitHub",
@@ -256,19 +274,6 @@ export const MCP_CATALOG: CatalogEntry[] = [
     url: "https://mcp.linear.app/mcp",
     oauth: true,
     needs: "oauth",
-  },
-  {
-    id: "slack",
-    name: "slack",
-    label: "Slack",
-    blurb: "Read and post to channels.",
-    transport: "stdio",
-    command: "npx",
-    args: ["-y", "@modelcontextprotocol/server-slack"],
-    env: { SLACK_BOT_TOKEN: "", SLACK_TEAM_ID: "" },
-    needs: "token",
-    fill: "SLACK_BOT_TOKEN",
-    credUrl: "https://api.slack.com/apps",
   },
   {
     id: "postgres",
@@ -1089,7 +1094,7 @@ export function promptOrder(e: CatalogEntry): string[] {
 //                catalog default, so a straight <enter> is the documented port.
 export function draftFromCatalog(
   e: CatalogEntry,
-  input: { env?: Record<string, string>; fill?: string; url?: string } = {},
+  input: { env?: Record<string, string>; fill?: string; url?: string; token?: string } = {},
 ): McpDraft {
   const draft: McpDraft = { name: e.name, transport: e.transport };
 
@@ -1104,7 +1109,8 @@ export function draftFromCatalog(
     // Emit our `auth` vocabulary rather than the legacy boolean. A localHttp entry
     // authenticates to nothing — saying "oauth" there would put a sign-in prompt in
     // front of a server that has no sign-in.
-    draft.auth = e.localHttp ? "none" : (e.oauth ?? true) ? "oauth" : "none";
+    draft.auth = e.localHttp ? "none" : e.tokenAuth ? "bearer" : (e.oauth ?? true) ? "oauth" : "none";
+    if (e.tokenAuth && input.token?.trim()) draft.bearerToken = input.token.trim();
   }
 
   const keys = Object.keys(e.env ?? {});

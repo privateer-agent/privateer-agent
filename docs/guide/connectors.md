@@ -25,6 +25,11 @@ Filesystem and more) plus a **Custom connector** for any stdio command or `https
 New tools are live in the session you're already in. The app and desktop app edit the same
 config.
 
+**Slack** takes one token. Open <https://api.privateer.pro/setup/slack>: Slack shows an app with
+the permissions filled in. Press Create, install it to your workspace, and paste its User OAuth
+Token (`xoxp-…`) into `/connect`. It reads and posts as you, and posting always asks first. Some
+workspaces need an admin to approve the app.
+
 > **Upgrading from 0.14?** OAuth connectors need signing in once more on the new MCP client.
 > Run `/mcp` and sign each one back in.
 
