@@ -84,3 +84,9 @@ against what actually happened and to open its final message with anything it in
 could not verify or lost. That is one extra model call; `PRIVATEER_FINAL_AUDIT=0` turns it
 off. If the provider goes silent mid-run, the request is resent up to twice before the run
 stops with an error.
+
+## Commands that never end
+
+A shell command the model starts without a `timeout` is stopped after 10 minutes, and the
+model is told so and carries on. `PRIVATEER_COMMAND_TIMEOUT` sets another limit in seconds;
+`0` turns it off.

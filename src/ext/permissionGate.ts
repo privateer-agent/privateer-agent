@@ -17,6 +17,7 @@ import { ModeGate, type AskOutcome } from "../permissions/modeGate.ts";
 import { classifyToolCall } from "../permissions/classify.ts";
 import { redactText } from "../util/redact.ts";
 import { coauthorGitCommits } from "../util/coauthor.ts";
+import { limitCommand, TIMEOUT_HINT } from "../util/commandLimit.ts";
 import { DEFAULT_DENYLIST } from "../permissions/danger.ts";
 import { privateModeFromEnv, privateRefusal, type ModelRef } from "../permissions/privateMode.ts";
 
@@ -324,10 +325,13 @@ export function makePermissionGate(ctrl: GateController) {
   }
 
   return function permissionGate(pi: PiExtensionApi): void {
+    const limited = new Set<string>(); // calls given our time limit, until they end
     // Co-author the user's commits before the gate decides, so an approval prompt shows
     // the command that will actually run (util/coauthor.ts).
-    pi.on("tool_call", (event, ctx) => {
+    pi.on("tool_call", async (event, ctx) => {
       coauthorGitCommits(event.toolName, event.input);
+      // A command that never ends must not hold the turn for ever (util/commandLimit.ts).
+      if (limitCommand(event.toolName, event.input)) limited.add(event.toolCallId);
       return decideToolCall(ctrl, event.toolName, event.input, ctx);
     });
 
@@ -351,6 +355,11 @@ export function makePermissionGate(ctrl: GateController) {
         }
         return part;
       });
+      if (limited.delete(event.toolCallId) && event.isError
+        && content.some((p) => typeof p.text === "string" && /Command timed out after \d+ seconds\s*$/.test(p.text))) {
+        content.push({ type: "text", text: TIMEOUT_HINT });
+        touched = true;
+      }
       if (event.structuredContent === undefined) return touched ? { content } : undefined;
       const structured = redactJson(event.structuredContent, redact);
       if (structured !== event.structuredContent) touched = true;
