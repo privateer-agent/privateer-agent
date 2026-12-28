@@ -1175,9 +1175,13 @@ export class Harbor {
       // installed one per extension; the launcher sweeps them, but a daemon can outlive
       // the launch that would have). See config/moat.ts.
       const moat = await moatResourceOptions({ kind: "harbor-session", gate, resultMedia: media });
+      const { folderSettings, notLoadedNotice } = await import("../config/projectTrust.ts");
+      const { settingsManager, trust } = await folderSettings(cwd);
+      if (trust === "undecided") log(notLoadedNotice(cwd));
       return await createAgentSessionServices({
         cwd,
         agentDir: agentDir(),
+        settingsManager,
         resourceLoaderOptions: moat as any,
       });
     }

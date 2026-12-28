@@ -502,9 +502,13 @@ async function main() {
   }
   if (noQuarterActive()) applyNoQuarter(true); // launched with --no-quarter: say so up front
 
+  const { folderSettings, notLoadedNotice } = await import("../config/projectTrust.ts");
+  const { settingsManager, trust } = await folderSettings(cwd);
+  if (trust === "undecided") console.log(`${YELLOW}⚠ ${notLoadedNotice(cwd)}${RESET}`);
   const services = await createAgentSessionServices({
     cwd,
     agentDir: agentDir(),
+    settingsManager,
     resourceLoaderOptions: {
       // The REPL builds its session from an explicit factory list rather than the
       // launcher's shim directory, so config/moat.ts is the only way it gets the gate,

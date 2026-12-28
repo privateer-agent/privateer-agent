@@ -229,9 +229,13 @@ async function main() {
   // it, composition always (local ffmpeg work). Neither joins the default tool list — a
   // channel has to name them in its `tools`, because a message from a chat app is exactly
   // the kind of untrusted prompt that shouldn't be able to bill for video.
+  const { folderSettings, notLoadedNotice } = await import("../config/projectTrust.ts");
+  const { settingsManager, trust } = await folderSettings(cwd);
+  if (trust === "undecided") log(notLoadedNotice(cwd));
   const services = await createAgentSessionServices({
     cwd,
     agentDir: agentDir(),
+    settingsManager,
     resourceLoaderOptions: {
       ...((await moatResourceOptions({ kind: "channels", gate })) as any),
     },

@@ -244,6 +244,7 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
     }
   };
 
+  let askTrust = (): void => {}; // set once the folder's settings are read
   const bridge = new RemoteBridge({
     onPrompt: (text) => void runTurn(text),
     onInterrupt: () => void session?.abort?.(),
@@ -278,6 +279,7 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
     },
     onControllerAttached: () => {
       lifetime.attached();
+      askTrust();
       // The session's transcript, so an app back from sleep catches up (transcriptSnapshot.ts).
       {
         let entries: SnapshotEntry[] = [];
@@ -350,9 +352,22 @@ export async function createLiveTaskSession(spec: TaskSpec, deps: LiveTaskDeps):
   // the model gets (see tools/relayFileTools.ts). Media generation is on for a live spawn:
   // it is driven from the app, so "make me a video of X" is one of the things it is FOR —
   // and the gate still routes each call to the phone for approval like any other write.
+  const { folderSettings, askFolderTrust } = await import("../config/projectTrust.ts");
+  const { settingsManager, trust } = await folderSettings(cwd);
+  // Asked once, when the app opens this agent. The session is already built and may be at
+  // work, so a yes is for the next one here. One another agent started asks nobody.
+  let trustAsked = trust !== "undecided" || !!deps.child;
+  askTrust = () => {
+    if (trustAsked) return;
+    trustAsked = true;
+    void askFolderTrust(bridge, cwd).then((yes) => {
+      if (yes) bridge.sendNotice("This folder's agent files will load in the next agent you start here.");
+    }).catch((e) => deps.log(`live task ${termId} folder trust: ${(e as Error).message}`));
+  };
   const services = await createAgentSessionServices({
     cwd,
     agentDir: agentDir(),
+    settingsManager,
     resourceLoaderOptions: {
       ...((await moatResourceOptions({
         kind: "live-task",

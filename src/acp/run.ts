@@ -144,9 +144,13 @@ export async function runAcp(): Promise<void> {
     },
   };
 
+  const { folderSettings, notLoadedNotice } = await import("../config/projectTrust.ts");
+  const { settingsManager, trust } = await folderSettings(baseCwd);
+  if (trust === "undecided") log(notLoadedNotice(baseCwd));
   const services = await createAgentSessionServices({
     cwd: baseCwd,
     agentDir: agentDir(),
+    settingsManager,
     resourceLoaderOptions: {
       // ⚠️ LOAD THE MOAT ONCE. ~/.privateer/agent/extensions holds shims for the
       // interactive TUI's extensions, which Pi auto-discovers into every session

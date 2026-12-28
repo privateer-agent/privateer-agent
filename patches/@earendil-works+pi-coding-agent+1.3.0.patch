@@ -113,7 +113,7 @@ index 62eb303..887b73e 100644
  //# sourceMappingURL=config.js.map
 \ No newline at end of file
 diff --git a/node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js b/node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js
-index 11ab140..4060b0c 100644
+index 11ab140..c47de9a 100644
 --- a/node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js
 +++ b/node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js
 @@ -46,6 +46,129 @@ import { createAllToolDefinitions } from "./tools/index.js";
@@ -255,7 +255,15 @@ index 11ab140..4060b0c 100644
      /**
       * Failed response that the next request repeats, set by auto-retry and overflow recovery. The
       * retry is routed with it as `failed`, since the context no longer contains it.
-@@ -240,6 +365,14 @@ export class AgentSession {
+@@ -187,6 +312,7 @@ export class AgentSession {
+             this._cacheWarmer.onWarmed = (entry) => this._emit({ type: "entry_appended", entry });
+         }
+         this._extensionRunnerRef = config.extensionRunnerRef;
++        this._extensionUIContext = config.extensionUIContext; // Privateer patch: where a guarded session asks
+         this._initialActiveToolNames = config.initialActiveToolNames;
+         this._usesDefaultTools = config.usesDefaultTools ?? false;
+         this._defaultToolModifiers = config.defaultToolModifiers ?? [];
+@@ -240,6 +366,14 @@ export class AgentSession {
          }
          const isOAuth = this._modelRuntime.isUsingOAuth(model.provider);
          if (isOAuth) {
@@ -270,7 +278,7 @@ index 11ab140..4060b0c 100644
              throw new Error(`Authentication failed for "${model.provider}". ` +
                  `Credentials may have expired or network is unavailable. ` +
                  `Run '/login ${model.provider}' to re-authenticate.`);
-@@ -749,6 +882,16 @@ export class AgentSession {
+@@ -749,6 +883,16 @@ export class AgentSession {
                  }
              }
          }
@@ -287,7 +295,7 @@ index 11ab140..4060b0c 100644
          // Emit to extensions first, then notify public listeners.
          await this._emitExtensionEvent(event);
          this._emit(event.type === "agent_end" ? { ...event, willRetry: this._willRetryAfterAgentEnd(event) } : event);
-@@ -1450,7 +1593,13 @@ export class AgentSession {
+@@ -1450,7 +1594,13 @@ export class AgentSession {
          // Check if we need to compact before sending (catches aborted responses).
          // The starting message is sent below, so do not call agent.continue() here.
          const lastAssistant = this._findLastAssistantMessage();
@@ -302,7 +310,7 @@ index 11ab140..4060b0c 100644
              await this._checkCompaction(lastAssistant, false);
          }
          const selectedToolsBefore = this._baseSystemPromptOptions.selectedTools;
-@@ -1526,6 +1675,33 @@ export class AgentSession {
+@@ -1526,6 +1676,33 @@ export class AgentSession {
                  finalError: message.errorMessage,
              });
              this._retryAttempt = 0;
@@ -336,7 +344,7 @@ index 11ab140..4060b0c 100644
          }
          if (await this._checkCompaction(message, true, toolResults)) {
              return !this._agentRunAbortRequested;
-@@ -1655,6 +1831,14 @@ export class AgentSession {
+@@ -1655,6 +1832,14 @@ export class AgentSession {
          if (!hasConfiguredAuth) {
              const isOAuth = this._modelRuntime.isUsingOAuth(this.model.provider);
              if (isOAuth) {
@@ -351,7 +359,7 @@ index 11ab140..4060b0c 100644
                  throw new Error(`Authentication failed for "${this.model.provider}". ` +
                      `Credentials may have expired or network is unavailable. ` +
                      `Run '/login ${this.model.provider}' to re-authenticate.`);
-@@ -3012,6 +3196,36 @@ export class AgentSession {
+@@ -3012,6 +3197,36 @@ export class AgentSession {
          // Context overflow is handled by compaction, not retry.
          if (isContextOverflow(message, (this._modelForMessage(message) ?? this.model)?.contextWindow ?? 0))
              return false;
@@ -388,7 +396,7 @@ index 11ab140..4060b0c 100644
          return isRetryableAssistantError(message);
      }
      /**
-@@ -3069,7 +3283,10 @@ export class AgentSession {
+@@ -3069,7 +3284,10 @@ export class AgentSession {
              this._retryAttempt--;
              return false;
          }
@@ -519,10 +527,15 @@ index 021c379..12c79ff 100644
      /** List credential metadata without resolving configured key values. */
      async list(options) {
 diff --git a/node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/loader.js b/node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/loader.js
-index f9292e8..07c79da 100644
+index f9292e8..0f74386 100644
 --- a/node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/loader.js
 +++ b/node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/loader.js
-@@ -6,7 +6,7 @@ import * as fs from "node:fs";
+@@ -2,11 +2,12 @@
+  * Extension loader - loads TypeScript extension modules using jiti.
+  *
+  */
++import { AsyncLocalStorage } from "node:async_hooks";
+ import * as fs from "node:fs";
  import { createRequire } from "node:module";
  import * as path from "node:path";
  import { fileURLToPath } from "node:url";
@@ -531,7 +544,132 @@ index f9292e8..07c79da 100644
  import { resolvePath } from "../../utils/paths.js";
  import { createEventBus } from "../event-bus.js";
  import { execCommand } from "../exec.js";
-@@ -468,12 +468,15 @@ async function loadExtensionModule(extensionPath, cacheToken) {
+@@ -83,6 +84,77 @@ function getAliases() {
+     };
+     return _aliases;
+ }
++// --- Privateer patch: a session an extension starts is guarded like its parent ----
++//
++// The permission gate and the privacy filter are extensions, and an extension may start
++// a second AgentSession that loads none. That agent then ran shell commands with nobody
++// asked. So an extension can register a guard (`pi.guardSessions(name, factory)`), and
++// createAgentSession() gives every guard of the session whose extension code is running
++// to the new session, unless that one brought its own.
++//
++// "Whose code is running" is async context, not a global: the desktop app runs one
++// session per window in one process, and a question must reach the right window. Every
++// way into extension code sets it, and timers and promises started there keep it.
++const extensionScope = new AsyncLocalStorage();
++let guardsInUse = false;
++const inScope = (runtime, fn) => typeof fn !== "function" ? fn : function (...args) {
++    return extensionScope.run(runtime, () => fn.apply(this, args));
++};
++/** `tool` with its execute() in scope. A copy, since one definition can serve several sessions. */
++function scopedTool(runtime, tool) {
++    const copy = Object.create(Object.getPrototypeOf(tool), Object.getOwnPropertyDescriptors(tool));
++    Object.defineProperty(copy, "execute", { value: inScope(runtime, tool.execute), enumerable: true, configurable: true, writable: true });
++    return copy;
++}
++/**
++ * The loader a new session should use, and the UI its guards ask through. Throws when
++ * guards are in use here but none can be found for this session: an agent nobody can
++ * refuse is worse than one that does not start.
++ */
++export async function guardedSession(resourceLoader, cwd) {
++    const parent = extensionScope.getStore();
++    const own = resourceLoader.getExtensions();
++    const missing = [...(parent?.sessionGuards ?? [])].filter(([name]) => !own.runtime.sessionGuards?.has(name));
++    if (missing.length === 0) {
++        if (guardsInUse && !own.runtime.sessionGuards?.size) {
++            throw new Error("This agent was not started: it has no permission gate, and the session that started it could not be found.");
++        }
++        return { resourceLoader };
++    }
++    const guard = async (base) => {
++        const extensions = [];
++        for (const [name, factory] of missing) {
++            extensions.push(await loadExtensionFromFactory(factory, cwd, createEventBus(), base.runtime, `<guard:${name}>`));
++        }
++        // Last, so a guard judges the call as every other extension left it.
++        return { ...base, extensions: [...base.extensions, ...extensions] };
++    };
++    let guarded = await guard(own);
++    let ui;
++    try {
++        const ctx = parent.createContext();
++        if (ctx.hasUI)
++            ui = ctx.ui;
++    }
++    catch { /* the parent is gone: its guards still decide, with nobody to ask */ }
++    return {
++        ui,
++        resourceLoader: new Proxy(resourceLoader, {
++            get(target, prop) {
++                if (prop === "getExtensions")
++                    return () => guarded;
++                if (prop === "reload")
++                    return async (options) => {
++                        await target.reload(options);
++                        guarded = await guard(target.getExtensions());
++                    };
++                const value = Reflect.get(target, prop, target);
++                return typeof value === "function" ? value.bind(target) : value;
++            },
++        }),
++    };
++}
++// --- end Privateer patch ------------------------------------------------------------
+ let extensionCacheCwd;
+ let extensionCacheGeneration = 0;
+ const extensionCache = new Map();
+@@ -212,7 +284,7 @@ function createExtensionAPI(extension, runtime, cwd, eventBus) {
+         // Registration methods - write to extension
+         on(event, handler) {
+             assertActive();
+-            const registeredHandler = (...args) => handler(...args);
++            const registeredHandler = inScope(runtime, (...args) => handler(...args));
+             const list = extension.handlers.get(event) ?? [];
+             list.push(registeredHandler);
+             extension.handlers.set(event, list);
+@@ -234,7 +306,7 @@ function createExtensionAPI(extension, runtime, cwd, eventBus) {
+                 throw new Error(`Tool "${tool.name}" registered by extension "${extension.path}" must define an object parameter schema.`);
+             }
+             extension.tools.set(tool.name, {
+-                definition: tool,
++                definition: scopedTool(runtime, tool),
+                 sourceInfo: extension.sourceInfo,
+             });
+             runtime.refreshTools();
+@@ -251,11 +323,18 @@ function createExtensionAPI(extension, runtime, cwd, eventBus) {
+                 name,
+                 sourceInfo: extension.sourceInfo,
+                 ...options,
++                handler: inScope(runtime, options.handler),
+             });
+         },
++        // Privateer patch: see guardSessions above.
++        guardSessions(name, factory) {
++            assertActive();
++            guardsInUse = true;
++            (runtime.sessionGuards ??= new Map()).set(name, factory);
++        },
+         registerShortcut(shortcut, options) {
+             assertActive();
+-            extension.shortcuts.set(shortcut, { shortcut, extensionPath: extension.path, ...options });
++            extension.shortcuts.set(shortcut, { shortcut, extensionPath: extension.path, ...options, handler: inScope(runtime, options.handler) });
+         },
+         registerFlag(name, options) {
+             assertActive();
+@@ -421,7 +500,7 @@ function createExtensionAPI(extension, runtime, cwd, eventBus) {
+             },
+             on(channel, handler) {
+                 assertActive();
+-                const unsubscribe = runtime.trackEventBusSubscription(eventBus.on(channel, handler));
++                const unsubscribe = runtime.trackEventBusSubscription(eventBus.on(channel, inScope(runtime, handler)));
+                 if (state === "loading")
+                     loadingUnsubscribers.push(unsubscribe);
+                 return unsubscribe;
+@@ -468,12 +547,15 @@ async function loadExtensionModule(extensionPath, cacheToken) {
      const createJitiImpl = await getCreateJiti();
      // Compiled binaries and the bundled Node distribution use embedded modules.
      // Source TypeScript reuses host modules and root tsconfig paths. Unbundled
@@ -549,7 +687,16 @@ index f9292e8..07c79da 100644
      const jiti = createJitiImpl(import.meta.url, {
          moduleCache: false,
          ...resolutionOptions,
-@@ -674,9 +677,23 @@ export async function discoverAndLoadExtensions(configuredPaths, cwd, agentDir =
+@@ -511,7 +593,7 @@ async function initializeExtension(factory, extensionPath, resolvedPath, cwd, ev
+     const extension = createExtension(extensionPath, resolvedPath);
+     const load = createExtensionAPI(extension, runtime, cwd, eventBus);
+     try {
+-        await factory(load.api);
++        await extensionScope.run(runtime, () => factory(load.api));
+         load.commit();
+     }
+     catch (error) {
+@@ -674,9 +756,23 @@ export async function discoverAndLoadExtensions(configuredPaths, cwd, agentDir =
              }
          }
      };
@@ -946,6 +1093,36 @@ index 563d7d5..39e61ef 100644
              return projectPath;
          }
          const globalPath = join(this.agentDir, "APPEND_SYSTEM.md");
+diff --git a/node_modules/@earendil-works/pi-coding-agent/dist/core/sdk.js b/node_modules/@earendil-works/pi-coding-agent/dist/core/sdk.js
+index b1d632f..d11efeb 100644
+--- a/node_modules/@earendil-works/pi-coding-agent/dist/core/sdk.js
++++ b/node_modules/@earendil-works/pi-coding-agent/dist/core/sdk.js
+@@ -5,6 +5,7 @@ import { getAgentDir } from "../config.js";
+ import { resolvePath } from "../utils/paths.js";
+ import { AgentSession } from "./agent-session.js";
+ import { formatNoModelsAvailableMessage } from "./auth-guidance.js";
++import { guardedSession } from "./extensions/loader.js";
+ import { CacheWarmer } from "./cache-warmer.js";
+ import { DEFAULT_THINKING_LEVEL } from "./defaults.js";
+ import { createToolNameMatcher } from "./mcp-servers.js";
+@@ -80,6 +81,9 @@ export async function createAgentSession(options = {}) {
+         await resourceLoader.reload();
+         time("resourceLoader.reload");
+     }
++    // Privateer patch: a session started by an extension gets its parent's guards.
++    const guarded = await guardedSession(resourceLoader, cwd);
++    resourceLoader = guarded.resourceLoader;
+     // Check if session has existing data to restore
+     const existingSession = sessionManager.buildSessionContext();
+     const hasExistingSession = existingSession.messages.length > 0;
+@@ -317,6 +321,7 @@ export async function createAgentSession(options = {}) {
+         excludedToolNames,
+         extensionRunnerRef,
+         sessionStartEvent: options.sessionStartEvent,
++        extensionUIContext: guarded.ui,
+     });
+     const extensionsResult = resourceLoader.getExtensions();
+     return {
 diff --git a/node_modules/@earendil-works/pi-coding-agent/dist/core/session-manager.js b/node_modules/@earendil-works/pi-coding-agent/dist/core/session-manager.js
 index 62b469b..7e3c2c1 100644
 --- a/node_modules/@earendil-works/pi-coding-agent/dist/core/session-manager.js

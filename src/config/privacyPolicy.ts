@@ -285,9 +285,60 @@ function gatingPrivacyPi(pi: any): any {
 export function privacyExtension() {
   const privacy = makePiPrivacyExtension(sharedPrivacyOptions());
   return function privateerPrivacyCore(pi: any): void {
+    pi.guardSessions?.("privacy", privacyGuard);
     privacy(gatingPrivacyPi(persistingModelPicks(pi)));
     registerPrivacyCommand(pi);
   };
+}
+
+/** How long a second session's first request waits for its model to be verified. */
+const POSTURE_WAIT_MS = 10_000;
+
+/**
+ * The privacy filter for a session an extension starts (a side chat, a scheduled job).
+ *
+ * Its own instance, not the parent's handlers: the filter judges by the model it last saw,
+ * and a side chat may run on another one. A parent on a verified enclave would otherwise
+ * wave a key through to a model that isn't. Such a session reports no model_select, so the
+ * model is read from each request. Providers, commands and the badge stay the parent's.
+ */
+export function privacyGuard(pi: any): void {
+  pi.guardSessions?.("privacy", privacyGuard); // and the sessions it starts in turn
+  let verified = () => {};
+  const privacy = makePiPrivacyExtension({
+    ...sharedPrivacyOptions(),
+    registerProviders: false,
+    piiCommand: false,
+    showBadge: false,
+    onPosture: () => verified(),
+  });
+  const handlers = new Map<string, (event: any, ctx: any) => any>();
+  let current = "";
+  const on = (event: string, handler: (event: any, ctx: any) => any) => {
+    handlers.set(event, handler);
+    if (event !== "before_provider_request") return pi.on(event, handler);
+    return pi.on(event, async (request: any, ctx: any) => {
+      const model = ctx?.model;
+      const spec = model ? `${model.provider}/${model.id}` : "";
+      if (spec && spec !== current) {
+        current = spec;
+        const known = new Promise<void>((resolve) => { verified = resolve; });
+        await handlers.get("model_select")?.({ model }, ctx);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([known, new Promise<void>((r) => { timer = setTimeout(r, POSTURE_WAIT_MS); })]);
+        clearTimeout(timer);
+      }
+      return handler(request, ctx);
+    });
+  };
+  privacy(gatingPrivacyPi(new Proxy(pi, {
+    get(target, prop, receiver) {
+      if (prop === "on") return on;
+      if (prop === "registerCommand") return () => {};
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  })));
 }
 
 function persistingModelPicks(pi: any): any {

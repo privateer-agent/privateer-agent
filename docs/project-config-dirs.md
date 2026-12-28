@@ -37,7 +37,7 @@ Pi in shared repos. So both names are live instead, implemented in
 | `extensions/` | Union, but a `.pi` file whose **basename** matches one in `.privateer` is skipped — otherwise the same extension would load twice |
 | `SYSTEM.md`, `APPEND_SYSTEM.md` | First one found wins: `.privateer`, then `.pi` |
 | `npm/`, `git/` payloads | Looked up in both dirs; a new download goes to whichever dir already has a payload tree, else `.privateer/` |
-| Project trust | Prompted if **either** dir holds trust-requiring resources |
+| Project trust | Prompted if **either** dir holds trust-requiring resources. Every host of ours decides through `src/config/projectTrust.ts` ([details](project-trust-and-guards.md)) |
 | Writes (`install -l`, `remove -l`, `/settings` project scope) | Always `.privateer/settings.json`, created if absent |
 
 Writes are **reduced against the inherited base**: only keys that actually differ from

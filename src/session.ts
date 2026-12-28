@@ -80,7 +80,7 @@ export async function createSession(opts: CreateSessionOptions): Promise<Private
     );
   }
 
-  const settingsManager = SettingsManager.create(opts.cwd, AGENT_DIR);
+  const settingsManager = SettingsManager.create(opts.cwd, AGENT_DIR, { projectTrusted: false });
   const loader = new DefaultResourceLoader({
     cwd: opts.cwd,
     agentDir: AGENT_DIR,
