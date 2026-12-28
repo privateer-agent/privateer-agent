@@ -1,9 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync, mkdirSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { makeMcpControl, toPiConfigValue, migrateMcpProjection } from "../src/remote/mcpControl.ts";
+import { expandHomeArg, makeMcpControl, toPiConfigValue, migrateMcpProjection } from "../src/remote/mcpControl.ts";
 // Not in the package exports — Pi's own config validation and value expansion, so the
 // projection is checked against what Pi will actually accept and resolve.
 import { validateMcpServerConfig } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/mcp-servers.js";
@@ -458,4 +458,12 @@ test("mcpControl: an adapter-era mcp.json is re-projected once, and a Pi-format 
     assert.equal(migrateMcpProjection(() => dir), false);
     assert.deepEqual(readProj(dir), handWritten);
   });
+});
+
+test("save expands a leading ~ in stdio args, and nothing else", () => {
+  assert.equal(expandHomeArg("~/My Vault"), join(homedir(), "My Vault"));
+  assert.equal(expandHomeArg("~"), homedir());
+  for (const same of ["/Users/me/iCloud~md~obsidian/V", "~bob/V", "-y", "@bitbonsai/mcpvault@0.20.0"]) {
+    assert.equal(expandHomeArg(same), same);
+  }
 });

@@ -118,6 +118,27 @@ export const MCP_CATALOG: CatalogEntry[] = [
     fill: "/path/to/folder",
   },
   {
+    // The vault is a folder of Markdown, so this works on the files directly: no
+    // Obsidian plugin, no API key, and Obsidian need not be open. The alternative is
+    // the Local REST API plugin's own MCP server, which needs all three, plus a
+    // self-signed certificate to trust.
+    //
+    // MCPVault (MIT) rather than the plain filesystem server because it understands
+    // frontmatter, tags and wiki links, and refuses `.obsidian`, dotfiles and paths
+    // outside the vault. PINNED, unlike the vendors' own servers here: it is one
+    // maintainer's package with write access to private notes, so a new release
+    // reaches people only after we have looked at it.
+    id: "obsidian",
+    name: "obsidian",
+    label: "Obsidian",
+    blurb: "Read, search, and write notes in your vault.",
+    transport: "stdio",
+    command: "npx",
+    args: ["-y", "@bitbonsai/mcpvault@0.20.0", "/path/to/vault"],
+    needs: "path",
+    fill: "/path/to/vault",
+  },
+  {
     id: "notion",
     name: "notion",
     label: "Notion",

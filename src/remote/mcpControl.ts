@@ -36,6 +36,7 @@
  * frame plumbing and the sealed-secret open.
  */
 import { readFileSync, existsSync, mkdirSync } from "node:fs";
+import { homedir } from "node:os";
 import { join, dirname } from "node:path";
 import { agentDir } from "../config/paths.ts";
 import { writeFileAtomic } from "../util/atomicWrite.ts";
@@ -164,6 +165,15 @@ function hostOf(url: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * `~/Notes` as typed in a folder field. No shell runs these commands, so nothing else
+ * would expand it, and a server handed a literal "~" may start anyway and just find
+ * nothing (the Obsidian one does). Only a leading `~`; everything else is untouched.
+ */
+export function expandHomeArg(arg: string): string {
+  return arg === "~" || /^~[\\/]/.test(arg) ? join(homedir(), arg.slice(1)) : arg;
 }
 
 function cleanArgs(v: unknown): string[] | undefined {
@@ -449,7 +459,7 @@ export function makeMcpControl(opts?: {
       if (transport === "stdio") {
         if (draft.command !== undefined) entry.command = String(draft.command).trim();
         const args = cleanArgs(draft.args);
-        if (args !== undefined) entry.args = args;
+        if (args !== undefined) entry.args = args.map(expandHomeArg);
         // A stdio server can't reach a url and has nothing to authenticate to — clear
         // every http-only field so a transport flip can't leave a live token behind.
         delete entry.url;
