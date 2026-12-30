@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, rmSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import privateerModels from "../extensions/privateer-models.ts";
+import privateerModels, { sortRows } from "../extensions/privateer-models.ts";
 import { agentDir } from "../src/config/paths.ts";
 import { savedPiDefaultSpec, resolveDefaultModel } from "../src/providers/defaultModel.ts";
 
@@ -264,4 +264,11 @@ test("models command: rejected setModel does not persist", async () => {
   const settingsPath = join(agentDir(), "settings.json");
   assert.ok(!existsSync(settingsPath), "settings.json must not be created on auth failure");
   assert.ok(notices.some((n) => n.level === "warning" && n.text.includes("No API key")));
+});
+
+test("the model in use is listed first, then by privacy", () => {
+  const row = (id: string, tier: string) => ({ provider: "privateer", id, name: id, model: {}, tier }) as any;
+  const rows = [row("near/a", "tee-unverified"), row("openai/z", "standard"), row("anthropic/b", "zdr-enforced")];
+  assert.deepEqual(sortRows(rows, "privateer/openai/z").map((r) => r.id), ["openai/z", "anthropic/b", "near/a"]);
+  assert.deepEqual(sortRows(rows).map((r) => r.id), ["anthropic/b", "near/a", "openai/z"]);
 });

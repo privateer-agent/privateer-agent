@@ -74,6 +74,13 @@ const DEFAULT_MODELS = [
   "tinfoil/gpt-oss-120b",
   "tinfoil/kimi-k2-6",
   "tinfoil/glm-5-2",
+  // The current flagships (2026-12-30), then the ones they followed.
+  "anthropic/claude-opus-5.6",
+  "anthropic/claude-sonnet-5.6",
+  "openai/gpt-6.3-astra",
+  "moonshotai/kimi-k3.1-pro",
+  "z-ai/glm-5.4",
+  "x-ai/grok-4.7",
   "anthropic/claude-opus-5",
   "anthropic/claude-sonnet-5",
   "openai/gpt-5.6-sol",

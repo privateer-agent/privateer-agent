@@ -147,10 +147,12 @@ function searchText(row: Row): string {
   return `${row.provider} ${row.provider}/${row.id} ${row.id} ${row.name} ${TIERS[row.tier].label}`;
 }
 
-// Strongest-privacy-first, then provider, then id — so the safest options surface at
-// the top of an unfiltered list.
-function sortRows(rows: Row[]): Row[] {
+// The model in use, then strongest-privacy-first, then provider, then id — so the
+// safest options surface at the top of an unfiltered list.
+export function sortRows(rows: Row[], currentId?: string): Row[] {
+  const isCurrent = (r: Row) => `${r.provider}/${r.id}` === currentId;
   return [...rows].sort((a, b) => {
+    if (isCurrent(a) !== isCurrent(b)) return isCurrent(a) ? -1 : 1;
     const r = tierRank(a.tier) - tierRank(b.tier);
     if (r !== 0) return r;
     if (a.provider !== b.provider) return a.provider.localeCompare(b.provider);
@@ -190,9 +192,9 @@ class ModelsPicker extends Container {
     super();
     this.tui = opts.tui;
     this.theme = opts.theme;
-    this.rows = sortRows(opts.rows);
-    this.filtered = this.rows;
     this.currentId = opts.current ? `${opts.current.provider}/${opts.current.id}` : undefined;
+    this.rows = sortRows(opts.rows, this.currentId);
+    this.filtered = this.rows;
     this.onSelect = opts.onSelect;
     this.onCancel = opts.onCancel;
 
@@ -223,10 +225,6 @@ class ModelsPicker extends Container {
         0,
       ),
     );
-
-    // Keep selection on the current model if it's in the list.
-    const cur = this.rows.findIndex((r) => `${r.provider}/${r.id}` === this.currentId);
-    if (cur >= 0) this.selectedIndex = cur;
 
     this.updateList();
     void this.attestTeeRows();
@@ -268,7 +266,7 @@ class ModelsPicker extends Container {
     // Re-sort (a newly-verified TEE may move up) and re-render once, preserving the
     // highlighted model across the reshuffle.
     const selected = this.filtered[this.selectedIndex];
-    this.rows = sortRows(this.rows);
+    this.rows = sortRows(this.rows, this.currentId);
     this.applyFilter(this.searchInput.getValue(), selected);
     this.legendText.setText(this.legend());
     this.tui.requestRender();
